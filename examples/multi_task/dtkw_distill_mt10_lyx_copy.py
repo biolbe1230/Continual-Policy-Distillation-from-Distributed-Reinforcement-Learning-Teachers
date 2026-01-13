@@ -110,7 +110,7 @@ def main() -> None:
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         distill_batch_size=128,
-        num_steps=2048*8,
+        num_steps=2048*2,
         # ewc params
         use_ewc=False,
         ewc_lambda=10000,

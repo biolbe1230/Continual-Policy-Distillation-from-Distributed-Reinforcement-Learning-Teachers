@@ -572,7 +572,7 @@ class TestRun:
 
         if self.mt25_only == False:
             accumulated_dataset, demo_data, accumulated_trajectory, ewc_dataset = self._collect_workers_data(
-                mt10_workers, sample_env_names
+                self.workers, sample_env_names
             )
             self.central_model = self.central_model.replace(demo_data=demo_data,task_embed=self.task_embed[:10])
 
