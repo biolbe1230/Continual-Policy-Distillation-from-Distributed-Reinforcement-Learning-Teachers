@@ -38,7 +38,7 @@ def main() -> None:
         mt25_only=False,
         rounds =16,
         env=MetaworldConfig(
-            env_id="MT25",
+            env_id="MT50",
             terminate_on_success=True,
             use_one_hot=False,
         ),

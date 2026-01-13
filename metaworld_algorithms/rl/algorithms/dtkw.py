@@ -1253,11 +1253,11 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
                 shuffled_starts = jax.random.choice(shuffle_key, valid_starts, (curr_valid_start_size,))
                 replay_shuffled_indices = jax.random.choice(shuffle_key, replay_indices, (replay_size,))
                 replay_shuffled_starts = [replay_valid_start[i] for i in replay_shuffled_indices]
-                print(f"[Epoch {epoch+1}] Current valid starts size: {len(shuffled_starts)}, Replay valid starts size: {len(replay_shuffled_starts)}")
+                # print(f"[Epoch {epoch+1}] Current valid starts size: {len(shuffled_starts)}, Replay valid starts size: {len(replay_shuffled_starts)}")
             else:
                 perm = jax.random.permutation(shuffle_key, len(valid_starts))
                 shuffled_starts = valid_starts[perm]
-                print(f"[Epoch {epoch+1}] Valid starts size: {len(shuffled_starts)}")
+                # print(f"[Epoch {epoch+1}] Valid starts size: {len(shuffled_starts)}")
 
             epoch_loss = 0.0
             epoch_raw = 0.0; epoch_aux = 0.0; epoch_ewc = 0.0 ;epoch_reg = 0.0
