@@ -103,7 +103,7 @@ class TestRun:
             print(f"\033[1;33mAttempting to load pretrained Task Embedder parameters...\033[0m")
             try:
                 checkpointer = PyTreeCheckpointer()
-                load_path = f"/tmp/te_final3"
+                load_path = f"/tmp/te_final2"
                 loaded_params = checkpointer.restore(load_path)
                 task_embedder.params = loaded_params
                 new_opt_state = task_embedder.tx.init(loaded_params)
@@ -389,20 +389,20 @@ class TestRun:
         print(f"\033[1;36m=== Evaluating Teachers (Baseline) ===\033[0m")
         baseline_success = {}
         for worker in self.workers:
-            print(f"=== MT1 Evaluation for Worker {worker.worker_id} ===")
-            env_config = MetaworldConfig(
-                env_id="MT1",
-                env_name=worker.task_id,
-                terminate_on_success=False,
-            )
-            worker_env = env_config.spawn(seed=self.seed)
+            # print(f"=== MT1 Evaluation for Worker {worker.worker_id} ===")
+            # env_config = MetaworldConfig(
+            #     env_id="MT1",
+            #     env_name=worker.task_id,
+            #     terminate_on_success=False,
+            # )
+            # worker_env = env_config.spawn(seed=self.seed)
             
-            if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
-                worker_env.autoreset_mode = AutoresetMode.SAME_STEP
-            mean_success_rate, mean_returns, _ = (env_config.evaluate(worker_env, worker.algorithm, 20))
+            # if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
+            #     worker_env.autoreset_mode = AutoresetMode.SAME_STEP
+            # mean_success_rate, mean_returns, _ = (env_config.evaluate(worker_env, worker.algorithm, 20))
             baseline_success[worker.task_id] = 1.0 # mean_success_rate
-            print(f"Worker {worker.worker_id} ({worker.task_id}) - Success Rate: {mean_success_rate:.4f}")
-            worker_env.close()
+            # print(f"Worker {worker.worker_id} ({worker.task_id}) - Success Rate: {mean_success_rate:.4f}")
+            # worker_env.close()
 
         # Define 5 stages (10 tasks each)
         all_tasks = ENVLIST["MT25"]
@@ -437,7 +437,7 @@ class TestRun:
                 }
 
             # Update Task Embeddings (if used)
-            sorted_env_names = sorted(current_tasks)
+            sorted_env_names = [w.task_id for w in current_workers]
             task_embed_list = [self.task_embed.get(name) for name in sorted_env_names]
             self.central_model = self.central_model.replace(task_embed=task_embed_list)
 

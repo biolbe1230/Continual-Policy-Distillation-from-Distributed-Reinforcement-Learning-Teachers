@@ -80,7 +80,7 @@ class TestRun:
     def _get_data_dir(self) -> pathlib.Path:
         return self.data_dir.absolute() / f"{self.run_name}_42"
     def _get_local_dir(self) -> pathlib.Path:
-        return f"/tmp/metaworld_data"
+        return pathlib.Path("/tmp/metaworld_data")
     def _init_central_model(self) -> Algorithm:
         algorithm_cls = get_algorithm_for_config(self.central_algorithm_config)
         central_model = algorithm_cls.initialize(
