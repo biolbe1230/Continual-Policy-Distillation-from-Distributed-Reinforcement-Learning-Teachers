@@ -15,7 +15,7 @@ from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.rl import OnPolicyTrainingConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import WorkerPPOConfig
-from metaworld_algorithms.test_run3 import TestRun
+from metaworld_algorithms.mt25_ours import TestRun
 # from metaworld_algorithms.test_run import TestRun
 from metaworld_algorithms.rl.algorithms import DTKWConfig, TEConfig
 from metaworld_algorithms.config.rl import KickstartConfig
@@ -38,7 +38,7 @@ def main() -> None:
         mt25_only=False,
         rounds =10,
         env=MetaworldConfig(
-            env_id="MT50",
+            env_id="MT25",
             terminate_on_success=True,
             use_one_hot=False,
         ),
@@ -73,7 +73,7 @@ def main() -> None:
             hidden_size= 256,
             distill_num_epochs = 3,
             seq_len = 20,
-            test_envs = 50,
+            test_envs = 25,
             use_one_hot = False,
             use_action =False,
             use_demo = False,
@@ -110,7 +110,7 @@ def main() -> None:
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         distill_batch_size=128,
-        num_steps=2048*2,
+        num_steps=2048*32,
         # ewc params
         use_ewc=True,
         ewc_lambda=10000,
