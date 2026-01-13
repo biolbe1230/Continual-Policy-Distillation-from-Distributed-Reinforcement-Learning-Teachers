@@ -80,6 +80,9 @@ class TestRun:
     def _get_data_dir(self) -> pathlib.Path:
         return self.data_dir.absolute() / f"{self.run_name}_42"
 
+    def _get_local_dir(self) -> pathlib.Path:
+        return pathlib.Path("/tmp/metaworld_data")
+
     def _init_central_model(self) -> Algorithm:
         algorithm_cls = get_algorithm_for_config(self.central_algorithm_config)
         central_model = algorithm_cls.initialize(
@@ -298,7 +301,7 @@ class TestRun:
 
     def _save_params(self, save_name: str) -> None:
         """保存当前中心模型参数到指定目录"""
-        save_path = self._get_data_dir() / save_name
+        save_path = self._get_local_dir() / save_name
         if save_path.exists():
             shutil.rmtree(save_path)  
         PyTreeCheckpointer().save(save_path.absolute(), self.central_model.policy.params)
@@ -306,7 +309,7 @@ class TestRun:
 
     def _load_params(self, save_name: str) -> None:
         """读取指定目录的参数并覆盖当前中心模型"""
-        save_path = self._get_data_dir() / save_name
+        save_path = self._get_local_dir() / save_name
         if not save_path.exists():
             print(f"\033[1;31m[Error] Checkpoint {save_name} not found!\033[0m")
             return
