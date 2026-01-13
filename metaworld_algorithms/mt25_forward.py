@@ -405,8 +405,8 @@ class TestRun:
             # worker_env.close()
 
         # Define 5 stages (10 tasks each)
-        all_tasks = ENVLIST["MT25"]
-        stages = [set(all_tasks[i:i+5]) for i in range(0, 25, 5)]
+        all_tasks = ENVLIST["MT50"]
+        stages = [set(all_tasks[i:i+10]) for i in range(0, 50, 10)]
         accumulated_gating_buffer = None
         accumulated_dataset_for_buffer = None # To store all data for generating gating buffer
         accumulated_replay_buffer = {}
