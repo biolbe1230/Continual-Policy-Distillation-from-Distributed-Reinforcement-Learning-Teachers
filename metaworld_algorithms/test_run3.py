@@ -130,13 +130,8 @@ class TestRun:
             # file addr refer to distribute_run.py
             # worker_params = checkpointer.restore(self._get_data_dir() / f"worker_{worker_id}")  
 
-            if not load_path.exists():
-                print(f"Warning: Worker checkpoint not found at {load_path}, using random init.")
-                # worker_algorithm is already initialized with random params above
-                worker_params = worker_algorithm.policy.params
-            else:
-                 worker_params = checkpointer.restore(self._get_data_dir() / f"worker_{worker_id}")
-                 worker_algorithm = worker_algorithm.replace(policys=worker_algorithm.policy.replace(params=worker_params))
+            worker_params = checkpointer.restore(self._get_data_dir() / f"worker_{worker_id}")
+            worker_algorithm = worker_algorithm.replace(policys=worker_algorithm.policy.replace(params=worker_params))
 
 
             worker = Worker(
