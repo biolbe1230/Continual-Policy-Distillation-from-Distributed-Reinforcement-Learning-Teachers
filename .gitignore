@@ -189,11 +189,11 @@ run_results/*
 run_results/ppo25_Baseline_42/*
 
 # 4. 【例外】只保留以 worker_ 开头的文件夹
-!run_results/ppo25_Baseline_42/worker_*/jax_dt/
+!run_results/ppo25_Baseline_42/worker_*/
+jax_dt/
 jax_dt_dist/
 distilled_moe_model/
 tmp/
 img/
 img2/
-jax_dt/
 *.sh
