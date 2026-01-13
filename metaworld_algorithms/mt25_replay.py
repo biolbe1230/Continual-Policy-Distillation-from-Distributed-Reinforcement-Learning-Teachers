@@ -244,7 +244,7 @@ class TestRun:
             # Accumulate replay buffer
             replay_buffer[env_name] = self.traj2dataset(best_traj)
             print(f"[Collect Workers] Dataset shape: {replay_buffer[env_name]['observations'].shape}")
-            print(f"[Collect Workers] Add {len(best_traj)} trajs to replay buffer.")
+            # print(f"[Collect Workers] Add {len(best_traj)} trajs to replay buffer.")
 
             if accumulated_trajectory is None:
                 accumulated_trajectory = cur_trajs[:-1]
@@ -283,7 +283,7 @@ class TestRun:
             print(f"\033[1;36m[Info] 待保存参 数的总大小: {total_mb:.2f} MB (约 {total_gb:.4f} GB)\033[0m")
 
             # 只保存核心的模型参数 (PyTree)
-            checkpoint_path = f"/tmp/te_final2"
+            checkpoint_path = f"/tmp/te_final3"
             if os.path.exists(checkpoint_path):
                 print(f"\033[1;33mWarning: 路径 {checkpoint_path} 已存在，将执行覆盖。\033[0m")
                 # 递归删除已存在的目录
@@ -874,7 +874,7 @@ class TestRun:
 @dataclass
 class TrajectorySelector:
     def select_topk_trajs(input_trajs: List[dict], k: int, score_method: str="", emb_method: str="base") -> List[dict]:
-        print(f"[EDER] Building features for {len(input_trajs)} trajectory...")
+        # print(f"[EDER] Building features for {len(input_trajs)} trajectory...")
         
         # embed for trajectories
         if emb_method == 'keyframe':

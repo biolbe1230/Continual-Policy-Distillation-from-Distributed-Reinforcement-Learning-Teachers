@@ -244,7 +244,7 @@ class TestRun:
             # Accumulate replay buffer
             replay_buffer[env_name] = self.traj2dataset(best_traj)
             print(f"[Collect Workers] Dataset shape: {replay_buffer[env_name]['observations'].shape}")
-            print(f"[Collect Workers] Add {len(best_traj)} trajs to replay buffer.")
+            # print(f"[Collect Workers] Add {len(best_traj)} trajs to replay buffer.")
 
             if accumulated_trajectory is None:
                 accumulated_trajectory = cur_trajs[:-1]
@@ -450,7 +450,7 @@ class TestRun:
                 # Expand Experts
 
                 current_experts = self.central_model.num_experts
-                num_experts_to_add = 2
+                num_experts_to_add = 1
                 new_experts = current_experts + num_experts_to_add
                 print(f"\033[1;33mExpanding experts from {current_experts} to {new_experts} (adding {num_experts_to_add})...\033[0m")
                 
@@ -884,7 +884,7 @@ class TestRun:
 @dataclass
 class TrajectorySelector:
     def select_topk_trajs(input_trajs: List[dict], k: int, score_method: str="", emb_method: str="base") -> List[dict]:
-        print(f"[EDER] Building features for {len(input_trajs)} trajectory...")
+        # print(f"[EDER] Building features for {len(input_trajs)} trajectory...")
         
         # embed for trajectories
         if emb_method == 'keyframe':

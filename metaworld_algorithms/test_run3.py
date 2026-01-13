@@ -529,20 +529,20 @@ class TestRun:
 
         
 
-        # baseline_success = {}
-        # for worker in self.workers:
-        #     print(f"=== MT1 Evaluation for Worker {worker.worker_id} ===")
-        #     env_config = MetaworldConfig(
-        #         env_id="MT1",
-        #         env_name=worker.task_id,
-        #         terminate_on_success=False,
-        #     )
-        #     worker_env = env_config.spawn(seed=self.seed)
+        baseline_success = {}
+        for worker in self.workers:
+            print(f"=== MT1 Evaluation for Worker {worker.worker_id} ===")
+            env_config = MetaworldConfig(
+                env_id="MT1",
+                env_name=worker.task_id,
+                terminate_on_success=False,
+            )
+            worker_env = env_config.spawn(seed=self.seed)
             
-        #     if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
-        #         worker_env.autoreset_mode = AutoresetMode.SAME_STEP
-        #     mean_success_rate, mean_returns, _ = (env_config.evaluate(worker_env, worker.algorithm,20))
-        #     print(f"Worker {worker.worker_id} ({worker.task_id}) - Success Rate: {mean_success_rate:.4f}, Returns: {mean_returns:.4f}")
+            if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
+                worker_env.autoreset_mode = AutoresetMode.SAME_STEP
+            mean_success_rate, mean_returns, _ = (env_config.evaluate(worker_env, worker.algorithm,20))
+            print(f"Worker {worker.worker_id} ({worker.task_id}) - Success Rate: {mean_success_rate:.4f}, Returns: {mean_returns:.4f}")
 
         ###########################
         #  First Distill process  #

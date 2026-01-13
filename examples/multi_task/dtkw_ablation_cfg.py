@@ -15,7 +15,7 @@ from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.rl import OnPolicyTrainingConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import WorkerPPOConfig
-from metaworld_algorithms.mt50_ewc import TestRun
+from metaworld_algorithms.mt25_ewc import TestRun
 # from metaworld_algorithms.test_run import TestRun
 from metaworld_algorithms.rl.algorithms import DTKWConfig, TEConfig
 from metaworld_algorithms.config.rl import KickstartConfig
@@ -113,7 +113,7 @@ def main() -> None:
         num_steps=2048*16,
         # ewc params
         use_ewc=True,
-        ewc_lambda=5000,
+        ewc_lambda=10000,
         num_fisher_samples=1000,
         # replay params
         use_replay=True,
