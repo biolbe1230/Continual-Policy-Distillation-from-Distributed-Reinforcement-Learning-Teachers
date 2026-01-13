@@ -196,3 +196,4 @@ tmp/
 img/
 img2/
 jax_dt/
+*.sh
