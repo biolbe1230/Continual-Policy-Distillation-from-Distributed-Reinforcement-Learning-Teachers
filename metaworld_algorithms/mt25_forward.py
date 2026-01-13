@@ -494,6 +494,7 @@ class TestRun:
                 # Update stats for evaluation
                 # Ensure the order of task embeddings matches the order of workers (and thus task_ids in data)
                 sorted_env_names = [w.task_id for w in current_workers]
+                stats = dict(self.central_model.stats)
                 stats['current_test_envs'] = len(sorted_env_names)
                 self.central_model = self.central_model.replace(stats=stats)
 
