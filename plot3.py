@@ -1,5 +1,6 @@
 import numpy as np
 import matplotlib.pyplot as plt
+import os
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 from sklearn.metrics.pairwise import cosine_similarity
@@ -53,12 +54,12 @@ task_names_raw = [
 # 加上序号 (如 "1.reach-v3") 以方便查找
 labels = [f"{i+1}.{name}" for i, name in enumerate(task_names_raw)]
 
-# --- 3. 绘图 (2x2 布局) ---
-plt.figure(figsize=(22, 18))
-plt.rcParams.update({'font.size': 8}) # 调小字体防止重叠
+# --- 3. 绘图 (分开保存) ---
+os.makedirs('img2', exist_ok=True)
+plt.rcParams.update({'font.size': 10})
 
 # === A. PCA 2D (主成分分析) ===
-plt.subplot(2, 2, 1)
+plt.figure(figsize=(12, 10))
 pca = PCA(n_components=2)
 X_pca = pca.fit_transform(data_np)
 plt.scatter(X_pca[:, 0], X_pca[:, 1], c='blue', alpha=0.6, s=100)
@@ -69,9 +70,13 @@ plt.title(f"PCA Projection (Var: {np.sum(pca.explained_variance_ratio_):.2%})")
 plt.xlabel("PC1")
 plt.ylabel("PC2")
 plt.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.savefig('img2/pca.png', dpi=300)
+print(f"PCA图已保存为: img2/pca.png")
+plt.close()
 
 # === B. t-SNE (非线性聚类) ===
-plt.subplot(2, 2, 2)
+plt.figure(figsize=(12, 10))
 # Perplexity=5 适合小数据集
 tsne = TSNE(n_components=2, perplexity=5, random_state=42, init='pca', learning_rate='auto')
 X_tsne = tsne.fit_transform(data_np)
@@ -82,9 +87,13 @@ plt.title("t-SNE Non-linear Clustering")
 plt.xlabel("Dim 1")
 plt.ylabel("Dim 2")
 plt.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.savefig('img2/tsne.png', dpi=300)
+print(f"t-SNE图已保存为: img2/tsne.png")
+plt.close()
 
 # === C. 树状图 (Hierarchical Clustering) ===
-plt.subplot(2, 2, 3)
+plt.figure(figsize=(12, 10))
 linked = linkage(data_np, 'ward')
 dendrogram(linked,
            orientation='right', # 横向放置，名字在Y轴，方便阅读
@@ -92,9 +101,13 @@ dendrogram(linked,
            leaf_font_size=9)
 plt.title("Hierarchical Clustering Dendrogram")
 plt.xlabel("Distance")
+plt.tight_layout()
+plt.savefig('img2/dendrogram.png', dpi=300)
+print(f"树状图已保存为: img2/dendrogram.png")
+plt.close()
 
 # === D. 相似度热力图 (Heatmap) ===
-plt.subplot(2, 2, 4)
+plt.figure(figsize=(12, 10))
 cos_sim = cosine_similarity(data_np)
 # 简化名字：去掉v3后缀，避免拥挤
 short_labels = [name.replace('-v3', '') for name in task_names_raw]
@@ -104,9 +117,7 @@ sns.heatmap(cos_sim, cmap="RdBu_r", center=0,
 plt.xticks(rotation=90, fontsize=8)
 plt.yticks(rotation=0, fontsize=8)
 plt.title("Task Similarity Heatmap")
-
-# 保存和显示
 plt.tight_layout()
-filename = 'task_analysis_named.png'
-plt.savefig(filename, dpi=300)
-print(f"带名字的分析大图已保存为: {filename}")
+plt.savefig('img2/heatmap.png', dpi=300)
+print(f"热力图已保存为: img2/heatmap.png")
+plt.close()
