@@ -130,11 +130,7 @@ class TestRun:
                 self.test_worker_config, worker_env, seed=self.seed + worker_id
             )
             # file addr refer to distribute_run.py
-            # worker_params = checkpointer.restore(self._get_data_dir() / f"worker_{worker_id}")  
-
-            worker_params = checkpointer.restore(self._get_data_dir() / f"worker_{worker_id}")
-            worker_algorithm = worker_algorithm.replace(policys=worker_algorithm.policy.replace(params=worker_params))
-
+            worker_params = checkpointer.restore(self._get_data_dir() / f"worker_{worker_id}")  
 
             worker = Worker(
                 worker_id=worker_id,
