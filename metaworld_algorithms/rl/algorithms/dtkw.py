@@ -977,7 +977,7 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
             self.stats['dropout_key'] = jax.random.PRNGKey(42)
 
         if 'aux_loss_coef' not in self.stats:
-            self.stats['aux_loss_coef'] = 0.05  
+            self.stats['aux_loss_coef'] = 0.00
 
         if 'reg_loss_coef' not in self.stats:
             self.stats['reg_loss_coef'] = 0.00001
