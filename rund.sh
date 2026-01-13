@@ -21,7 +21,7 @@
 git add -A
 git commit -m "auto: $(date +'%F %T') update"
 
-CUDA_VISIBLE_DEVICES=4 XLA_PYTHON_CLIENT_PREALLOCATE=false  PYTHONWARNINGS="ignore::UserWarning" \
+CUDA_VISIBLE_DEVICES=5 XLA_PYTHON_CLIENT_PREALLOCATE=false  PYTHONWARNINGS="ignore::UserWarning" \
 python examples/multi_task/dtkw_distill_mt10_lyx_copy.py \
     --wandb_project metaworld \
     --wandb_entity biolbe041230-zhejiang-university\
