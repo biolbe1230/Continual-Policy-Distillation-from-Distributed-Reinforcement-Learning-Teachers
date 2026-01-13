@@ -72,6 +72,8 @@ class TestRun:
         self._timestamp = str(int(time.time()))
         # assert isinstance(self.central_algorithm_config, DTKWConfig) # only support DTKW
         assert isinstance(self.test_worker_config, WorkerPPOConfig) # only support WorkerPPO
+    def _get_data_dir(self) -> pathlib.Path:
+        return self.data_dir.absolute() / f"{self.run_name}_42"
 
     def _get_local_dir(self) -> pathlib.Path:
         return pathlib.Path("/tmp/metaworld_data/ppo50")
