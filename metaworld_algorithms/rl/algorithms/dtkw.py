@@ -977,7 +977,7 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
             self.stats['dropout_key'] = jax.random.PRNGKey(42)
 
         if 'aux_loss_coef' not in self.stats:
-            self.stats['aux_loss_coef'] = 0.00
+            self.stats['aux_loss_coef'] = 0.01
 
         if 'reg_loss_coef' not in self.stats:
             self.stats['reg_loss_coef'] = 0.00001
@@ -1026,7 +1026,7 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
             aux_loss = aux_info.get("aux_loss", 0.0)
             expert_assign = aux_info.get("expert_assignments", None)
             expert_weight = aux_info.get("expert_weights", None)
-            aux_loss_coefficient = jnp.maximum(0.000, self.stats['aux_loss_coef'] - (jnp.array(self.stats.get('round_step', 0)) * 0.05 / 1000))
+            aux_loss_coefficient = jnp.maximum(0.0001, self.stats['aux_loss_coef'] - (jnp.array(self.stats.get('round_step', 0)) * 0.05 / 1000))
             # aux_loss_coefficient = 0.01
             
             # 计算EWC正则项
