@@ -183,7 +183,7 @@ class TestRun:
             onehot_vec = self.onehot_encoder.encode(env_name) if self.env.use_one_hot else None
             print(f"Collecting {steps} steps of distillation data from worker {worker_id}...")
             start = time.time()
-            distillation_dataset, _ = worker.algorithm._collect_expert_data(
+            distillation_dataset, _ = worker.algorithm._collect_distillation_data(
                 worker_env, num_steps=steps, onehot_vec=onehot_vec, worker_id=worker.worker_id, env_name = env_name# 采样步数可配置
             )
             end = time.time()
