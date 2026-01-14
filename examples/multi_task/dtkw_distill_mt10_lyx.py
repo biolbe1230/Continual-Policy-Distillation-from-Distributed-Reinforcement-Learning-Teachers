@@ -36,9 +36,9 @@ def main() -> None:
         seed=args.seed,
         data_dir=args.data_dir,
         mt25_only=False,
-        rounds =10,
+        rounds =8,
         env=MetaworldConfig(
-            env_id="MT50",
+            env_id="MT25",
             terminate_on_success=True,
             use_one_hot=False,
         ),
