@@ -390,21 +390,21 @@ class TestRun:
         print(f"\033[1;36m=== Evaluating Teachers (Baseline) ===\033[0m")
         baseline_success = {}
         for worker in self.workers:
-            # print(f"=== MT1 Evaluation for Worker {worker.worker_id} ===")
-            # env_config = MetaworldConfig(
-            #     env_id="MT1",
-            #     env_name=worker.task_id,
-            #     terminate_on_success=False,
-            # )
-            # worker_env = env_config.spawn(seed=self.seed)
+            print(f"=== MT1 Evaluation for Worker {worker.worker_id} ===")
+            env_config = MetaworldConfig(
+                env_id="MT1",
+                env_name=worker.task_id,
+                terminate_on_success=False,
+            )
+            worker_env = env_config.spawn(seed=self.seed)
             
-            # if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
-            #     worker_env.autoreset_mode = AutoresetMode.SAME_STEP
-            # mean_success_rate, mean_returns, _ = (env_config.evaluate(worker_env, worker.algorithm, 20))
-            baseline_success[worker.task_id] = 1.0 # mean_success_rate
-            # print(f"Worker {worker.worker_id} ({worker.task_id}) - Success Rate: {mean_success_rate:.4f}")
-            # worker_env.close()
-
+            if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
+                worker_env.autoreset_mode = AutoresetMode.SAME_STEP
+            mean_success_rate, mean_returns, _ = (env_config.evaluate(worker_env, worker.algorithm, 20))
+            baseline_success[worker.task_id] = mean_success_rate
+            print(f"Worker {worker.worker_id} ({worker.task_id}) - Success Rate: {mean_success_rate:.4f}")
+            worker_env.close()
+            
         # Define 5 stages (10 tasks each)
         all_tasks = ENVLIST["MT25"]
         stages = [set(all_tasks[i:i+5]) for i in range(0, 25, 5)]
