@@ -15,7 +15,7 @@ from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.rl import OnPolicyTrainingConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import WorkerPPOConfig
-from metaworld_algorithms.mt25_replay import TestRun
+from metaworld_algorithms.mt25_forward import TestRun
 # from metaworld_algorithms.test_run import TestRun
 from metaworld_algorithms.rl.algorithms import DTKWConfig, TEConfig
 from metaworld_algorithms.config.rl import KickstartConfig

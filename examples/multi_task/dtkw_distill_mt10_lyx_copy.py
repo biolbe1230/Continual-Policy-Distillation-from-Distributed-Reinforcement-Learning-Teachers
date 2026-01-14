@@ -15,7 +15,7 @@ from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.rl import OnPolicyTrainingConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import WorkerPPOConfig
-from metaworld_algorithms.test_run3 import TestRun
+from metaworld_algorithms.mt25_forward import TestRun
 # from metaworld_algorithms.test_run import TestRun
 from metaworld_algorithms.rl.algorithms import DTKWConfig, TEConfig
 from metaworld_algorithms.config.rl import KickstartConfig
@@ -71,7 +71,7 @@ def main() -> None:
                 use_tanh = False,
             ),
             hidden_size= 256,
-            distill_num_epochs = 3,
+            distill_num_epochs = 2,
             seq_len = 20,
             test_envs = 50,
             use_one_hot = False,
