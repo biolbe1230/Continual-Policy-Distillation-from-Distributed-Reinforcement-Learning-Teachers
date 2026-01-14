@@ -15,7 +15,7 @@ from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.rl import OnPolicyTrainingConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import WorkerPPOConfig
-from metaworld_algorithms.mt25_forward import TestRun
+from metaworld_algorithms.mt25_kl import TestRun
 # from metaworld_algorithms.test_run import TestRun
 from metaworld_algorithms.rl.algorithms import DTKWConfig, TEConfig
 from metaworld_algorithms.config.rl import KickstartConfig
@@ -60,7 +60,7 @@ def main() -> None:
         central_algorithm_config = DTKWConfig(
             num_tasks=1,
             learning_rate=1e-4,
-            distill_loss = "pureMSE",
+            distill_loss = "RegKL",
             policy_config=SeqTransformerPolicyConfig(
                 network_config=SwitchTransformerBlockConfig(
                     dim=256, use_aux_loss=True, 

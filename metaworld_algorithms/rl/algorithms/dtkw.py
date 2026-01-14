@@ -1152,7 +1152,7 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
                     # 计算 KL(Old || New) 
                     # 含义：在旧模型认为概率高的地方，新模型概率也要高 -> 保持记忆
                     kl_values = distrax.Distribution.kl_divergence(old_dist, center_dist)
-                    print(f"[RegMSE] KL values: {kl_values}")
+                    # print(f"[RegMSE] KL values: {kl_values}")
                     reg_kl_loss = jnp.mean(kl_values)
 
                 reg_coef = self.stats['reg_loss_coef']
@@ -1372,7 +1372,7 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
             
             if self.distill_loss == "RegKL":
                 epoch_avg_reg = epoch_reg / max(1, len(shuffled_starts) // batch_size)
-                log_str += f", RegKL: {epoch_avg_reg:.6f}"
+                log_str += f", KL_Reg_loss: {epoch_avg_reg:.6f}"
             elif self.distill_loss == "gatingRegMSE":
                 epoch_avg_reg = epoch_reg / max(1, len(shuffled_starts) // batch_size)
                 log_str += f", GatingReg: {epoch_avg_reg:.6f}"
