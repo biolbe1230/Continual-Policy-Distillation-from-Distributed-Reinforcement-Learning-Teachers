@@ -60,7 +60,7 @@ def main() -> None:
         central_algorithm_config = DTKWConfig(
             num_tasks=1,
             learning_rate=1e-4,
-            distill_loss = "pureMSE",
+            distill_loss = "RegKL",
             policy_config=SeqTransformerPolicyConfig(
                 network_config=SwitchTransformerBlockConfig(
                     dim=256, use_aux_loss=True, 
@@ -110,7 +110,7 @@ def main() -> None:
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         distill_batch_size=128,
-        num_steps=2048*1,
+        num_steps=2048*16,
         # ewc params
         use_ewc=True,
         ewc_lambda=10000,
