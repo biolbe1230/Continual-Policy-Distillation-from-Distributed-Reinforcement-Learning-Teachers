@@ -1144,7 +1144,7 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
                 
                 kl_loss = jnp.mean(distrax.Distribution.kl_divergence(center_dist, teacher_dist))
                 
-                reg_kl_loss = 0.0
+                reg_kl_loss = 0.1
                 if old_params is not None:
                     frozen_old_params = jax.lax.stop_gradient(old_params)
                     print("has old ones")
