@@ -388,19 +388,18 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
                 params=params,
                 tx=optimizer,
             )
-        elseoptimizer = optax.adam(learning_rate=config.learning_rate)
-            if config.use_trac:
-                optimizer = start_trac(optimizer)
 
-            policy = TrainState.create(
-                apply_fn=policy_net.apply,
-                params=policy_net.init(policy_init_key, dummy_obs),
-                tx=optimizerrConfig) and not isinstance(config.policy_config, DecisionTransformerConfig):
-            policy = TrainState.create(
-                apply_fn=policy_net.apply,
-                params=policy_net.init(policy_init_key, dummy_obs),
-                tx=optax.adam(learning_rate=config.learning_rate),
-            )        
+            
+        optimizer = optax.adam(learning_rate=config.learning_rate)
+        if config.use_trac:
+            print("Using trac initialize")
+            optimizer = start_trac(optimizer)
+
+        policy = TrainState.create(
+            apply_fn=policy_net.apply,
+            params=policy_net.init(policy_init_key, dummy_obs),
+            tx=optimizer,
+        )
 
         histories = [deque(maxlen=config.seq_len) for _ in range(config.test_envs)]
         action_histories = [deque(maxlen=config.seq_len) for _ in range(config.test_envs)]
