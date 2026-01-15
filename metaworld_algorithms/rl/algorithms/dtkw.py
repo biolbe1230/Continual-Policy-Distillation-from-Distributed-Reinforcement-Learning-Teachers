@@ -25,6 +25,7 @@ import numpy.typing as npt
 from flax import struct
 from flax.core import FrozenDict
 from collections.abc import Callable
+from trac_optimizer.experimental.jax.trac import start_trac
 
 from flax.training.train_state import TrainState
 from jaxtyping import Array, Float, PRNGKeyArray, PyTree
@@ -220,7 +221,8 @@ class DTKWConfig(AlgorithmConfig):
     moe_vis: bool = False
     use_tanh: bool = False
     te_len: int = 16
-    # TODO: other configs
+    use_trac: bool = False
+        # TODO: other configs
 
 
 class DTKW(OnPolicyAlgorithm[DTKWConfig]):
@@ -348,10 +350,14 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
                 task_ids=dummy_task_ids,
             )['params']
 
+            optimizer = optax.adam(learning_rate=config.learning_rate)
+            if config.use_trac:
+                optimizer = start_trac(optimizer)
+
             policy = TrainState.create(
                 apply_fn=policy_net.apply,
                 params=params,
-                tx=optax.adam(learning_rate=config.learning_rate),
+                tx=optimizer,
             )
         elif isinstance(config.policy_config, DecisionTransformerConfig):
             policy_net = DecisionTransformer(
@@ -373,15 +379,23 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
                 states=dummy_states,
                 actions=dummy_actions,
             )['params']
+            optimizer = optax.adam(learning_rate=config.learning_rate)
+            if config.use_trac:
+                optimizer = start_trac(optimizer)
+
             policy = TrainState.create(
                 apply_fn=policy_net.apply,
                 params=params,
-                tx=optax.adam(learning_rate=config.learning_rate),
+                tx=optimizer,
             )
-        else:
-            raise ValueError("Unsupported policy config type.")
+        elseoptimizer = optax.adam(learning_rate=config.learning_rate)
+            if config.use_trac:
+                optimizer = start_trac(optimizer)
 
-        if not isinstance(config.policy_config, ContextTransformerConfig) and not isinstance(config.policy_config, DecisionTransformerConfig):
+            policy = TrainState.create(
+                apply_fn=policy_net.apply,
+                params=policy_net.init(policy_init_key, dummy_obs),
+                tx=optimizerrConfig) and not isinstance(config.policy_config, DecisionTransformerConfig):
             policy = TrainState.create(
                 apply_fn=policy_net.apply,
                 params=policy_net.init(policy_init_key, dummy_obs),
@@ -655,6 +669,9 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
         teacher_stds = distillation_dataset["action_stds"]
 
         distill_optimizer = optax.adam(learning_rate)
+        if self.DTKW_config_copy.use_trac:
+            distill_optimizer = start_trac(distill_optimizer)
+
         distill_policy_state = TrainState.create(
             apply_fn=self.policy.apply_fn,
             params=self.policy.params,
@@ -988,11 +1005,15 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
         # print(f"Teacher Stds shape: {teacher_stds.shape}")
         # print("-" * 20)
 
-        # 创建蒸馏用的 optimizer
+        #
         distill_optimizer = optax.adamw(
             learning_rate=learning_rate,
             weight_decay=1e-4
         )
+        if self.DTKW_config_copy.use_trac:
+            print("Using TRAC optimizer for Sequpdate")
+            distill_optimizer = start_trac(distill_optimizer)
+
         distill_policy_state = TrainState.create(
             apply_fn=self.policy.apply_fn,
             params=self.policy.params,
@@ -2262,6 +2283,10 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
             optax.adam(learning_rate=new_config.learning_rate),
             element_wise_masking(param_mask)
         )
+
+        if new_config.use_trac:
+            print("\033[34m[DTKW Expand] Using TRAC optimizer.\033[0m")
+            optimizer_chain = start_trac(optimizer_chain)
 
         new_policy_state = TrainState.create(
             apply_fn=new_policy_net.apply,
