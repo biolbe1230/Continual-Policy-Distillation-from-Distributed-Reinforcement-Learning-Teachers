@@ -2237,7 +2237,7 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
                     
                     # 3. 掩码：只训练新专家行 (后 num_experts_to_add 行设为 1.0)
                     mask_val = jnp.zeros_like(merged_val, dtype=jnp.float32)
-                    mask_val = mask_val.at[:old_num_experts, ...].set(0.0)
+                    mask_val = mask_val.at[:old_num_experts, ...].set(1.0)
                     mask_val = mask_val.at[old_num_experts:, ...].set(1.0)
                     mask_flat[key] = mask_val
                     
