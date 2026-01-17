@@ -630,11 +630,14 @@ class TestRun:
                     self.central_model.freeze_params(type='gating')
                     self.central_model = self.central_model.replace(distill_epoch=3, distill_loss='pureMSE')
                     # Save Best Model
-                    total_score = (avg_current + avg_prev*(stage_idx))/stage_idx if stage_idx > 0 else avg_current
+                    total_score = (avg_current + avg_prev*(stage_idx))/(stage_idx+1) if stage_idx > 0 else avg_current
                     if total_score > best_stage_score:
                         best_stage_score = total_score
                         self._save_params(f"{safe_time}_stage_{stage_idx+1}_best_ckpt")
-                        print(f"\033[1;32m[Checkpoint] New best model saved with score: {best_stage_score:.4f}\033[0m")
+                        print(f"\033[1;32m[Checkpoint] New best model saved with score {best_stage_score:.4f} (Cur: {avg_current:.4f}, Prev: {avg_prev:.4f})\033[0m")
+
+            # Unfreeze everything for next stage
+            self.central_model.freeze_params(type='unfreeze')
 
             # Update accumulated replay buffer
             #NOTE: 使用累积重放缓冲区

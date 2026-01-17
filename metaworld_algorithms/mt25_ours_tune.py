@@ -636,8 +636,6 @@ class TestRun:
                     # 过第一轮，冻结gating，只更新专家进行pureMSE蒸馏
                     print("\033[1;33mFreezing gating network parameters for subsequent rounds...\033[0m")
                     self.central_model.freeze_params(type='gating')
-                    # 解冻专家，让其学习
-                    # self.central_model.freeze_params(type='unfreeze')
                     self.central_model = self.central_model.replace(distill_epoch=3, distill_loss='pureMSE')
 
             # Unfreeze everything for next stage
