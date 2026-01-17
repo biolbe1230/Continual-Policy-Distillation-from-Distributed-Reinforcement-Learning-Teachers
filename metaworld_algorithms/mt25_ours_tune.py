@@ -626,7 +626,7 @@ class TestRun:
                     print(f"  \033[1;35mAverage Previous Stages: {avg_prev:.4f} ({avg_prev_baseline:.4f},{avg_prev_ratio*100:.0f}%)\033[0m")
                 
                 # Save Best Model
-                total_score = (avg_current + avg_prev*(stage_idx-1))/stage_idx if stage_idx > 0 else avg_current
+                total_score = (avg_current + avg_prev*(stage_idx))/stage_idx if stage_idx > 0 else avg_current
                 if total_score > best_stage_score:
                     best_stage_score = total_score
                     self._save_params(f"{safe_time}_stage_{stage_idx+1}_best_ckpt")
