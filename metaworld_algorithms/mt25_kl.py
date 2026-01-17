@@ -539,11 +539,6 @@ class TestRun:
                 avg_ratio = avg_current / avg_baseline if avg_baseline > 0 else 0.0
                 print(f"  \033[1;35mAverage Current Stage: {avg_current:.4f} ({avg_baseline:.4f},{avg_ratio*100:.0f}%)\033[0m")
 
-                # Save Best Model
-                if avg_current > best_stage_score:
-                    best_stage_score = avg_current
-                    self._save_params(f"{safe_time}_stage_{stage_idx+1}_best_ckpt")
-                    print(f"\033[1;32m[Checkpoint] New best model saved with score: {best_stage_score:.4f}\033[0m")
                 
                 # Save Latest Model
                 self._save_params(f"{safe_time}_stage_{stage_idx+1}_latest_ckpt")
@@ -630,7 +625,12 @@ class TestRun:
                     avg_prev_baseline = np.mean(prev_stage_baseline) if prev_stage_baseline else 0.0
                     avg_prev_ratio = avg_prev / avg_prev_baseline if avg_prev_baseline > 0 else 0.0
                     print(f"  \033[1;35mAverage Previous Stages: {avg_prev:.4f} ({avg_prev_baseline:.4f},{avg_prev_ratio*100:.0f}%)\033[0m")
-                
+                                # Save Best Model
+                    total_score = (avg_current + avg_prev*(stage_idx))/stage_idx if stage_idx > 0 else avg_current
+                    if total_score > best_stage_score:
+                        best_stage_score = total_score
+                        self._save_params(f"{safe_time}_stage_{stage_idx+1}_best_ckpt")
+                        print(f"\033[1;32m[Checkpoint] New best model saved with score: {best_stage_score:.4f}\033[0m")
             # Update accumulated replay buffer
             #NOTE: 目前不使用累积重放缓冲区
             # if self.use_replay:
