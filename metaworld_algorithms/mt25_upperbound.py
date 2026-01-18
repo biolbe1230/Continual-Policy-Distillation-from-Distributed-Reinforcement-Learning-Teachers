@@ -642,21 +642,22 @@ class TestRun:
         # Final Evaluation
         print(f"\033[1;36m=== Final Evaluation on MT50 ===\033[0m")
         
+
         # Restore full task embeddings
-        mt50_tasks = ENVLIST["MT50"]
-        full_task_embed_list = [self.task_embed[name] for name in mt50_tasks]
+        mt25_tasks = ENVLIST["MT25"]
+        full_task_embed_list = [self.task_embed[name] for name in mt25_tasks]
         
         stats = dict(self.central_model.stats)
-        stats['current_test_envs'] = len(mt50_tasks)
+        stats['current_test_envs'] = len(mt25_tasks)
         self.central_model = self.central_model.replace(
             task_embed=full_task_embed_list,
             stats=stats
         )
 
-        env_config = MetaworldConfig(env_id="MT50", terminate_on_success=False, use_one_hot=self.env.use_one_hot)
-        env_mt50 = env_config.spawn(seed=self.seed + 42)
-        self.central_model.evaluate(env_mt50, env_config, f"test_MT50_after_distill", num_episodes = 20)
-        env_mt50.close()
+        env_config = MetaworldConfig(env_id="MT25", terminate_on_success=False, use_one_hot=self.env.use_one_hot)
+        env_mt25 = env_config.spawn(seed=self.seed + 42)
+        self.central_model.evaluate(env_mt25, env_config, f"test_MT25_after_distill", num_episodes = 20)
+        env_mt25.close()
 
         local_time = time.localtime()
         formatted_end_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
