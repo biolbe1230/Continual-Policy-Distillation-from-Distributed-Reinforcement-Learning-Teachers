@@ -2235,7 +2235,6 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
                     
                     merged_params_flat[key] = merged_val
                     
-                    # 3. 掩码：只训练新专家行 (后 num_experts_to_add 行设为 1.0)
                     mask_val = jnp.zeros_like(merged_val, dtype=jnp.float32)
                     mask_val = mask_val.at[:old_num_experts, ...].set(1.0)
                     mask_val = mask_val.at[old_num_experts:, ...].set(1.0)
@@ -2244,7 +2243,6 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
                 # === Case C: 共享层 (Embed, Attention, LN) ===
                 else:
                     merged_params_flat[key] = old_val
-                    # 输出头 (fc, log_head) 需要可训练，其他共享层冻结
                     if 'fc' in key or 'log_head' in key:
                         mask_flat[key] = jnp.zeros_like(old_val, dtype=jnp.float32)  # 可训练
                     else:
@@ -2256,6 +2254,7 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
 
         merged_params = freeze(unflatten_dict(merged_params_flat))
         param_mask = freeze(unflatten_dict(mask_flat)) 
+
 
         # --- 4. 自定义元素级掩码变换 (Element-wise Masking) ---
         # 它可以替代 optax.masked，并且支持 Tensor 内部的部分冻结
