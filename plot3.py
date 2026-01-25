@@ -1,14 +1,14 @@
 import numpy as np
 import matplotlib.pyplot as plt
-import os
-from sklearn.decomposition import PCA
-from sklearn.manifold import TSNE
-from sklearn.metrics.pairwise import cosine_similarity
-from scipy.cluster.hierarchy import dendrogram, linkage
 import seaborn as sns
 import re
+from sklearn.decomposition import PCA
 
-# --- 1. 数据准备 ---
+
+from adjustText import adjust_text
+
+
+# --- 1. 数据准备 (保持不变) ---
 raw_data_str = """
 [Array([-1.3629571e-01,  9.4589539e-02,  1.2570021e-01, -3.2441266e-02, -3.9449257e-01,  2.4591342e-01,  4.6197288e-02, -5.0722587e-01, 3.4897885e-01, -3.1335112e-02, -3.3501768e-01, -4.0378715e-04, 9.8366968e-02, -1.7710969e-01, -4.5135549e-01,  1.8510258e-02], dtype=float32), 
 Array([-0.06518149,  0.37659192,  0.26140556, -0.00074323,  0.00801781, 0.05321024, -0.04036332,  0.03850189, -0.03772475, -0.33253768, 0.05339926, -0.5133329 , -0.53011554, -0.04617484,  0.05908675, -0.33849198], dtype=float32), 
@@ -36,11 +36,11 @@ Array([ 0.3590768 , -0.4688637 , -0.02910022, -0.4120922 , -0.04052922, 0.093324
 Array([ 0.31091622,  0.0338174 , -0.39365834, -0.3902845 , -0.02672904, -0.00321938, -0.17306174, -0.22844581, -0.0703501 , -0.04261594, 0.24138029, -0.6158538 ,  0.08693866,  0.23595671, -0.0402674 , -0.05361927], dtype=float32), 
 Array([ 0.21021691, -0.35389027,  0.00929315, -0.09684324,  0.03391792, -0.24855205, -0.565424  ,  0.04105398, -0.05363514, -0.02434348, -0.02069166,  0.5758874 ,  0.13104092,  0.19471678, -0.21278389, 0.0296677 ], dtype=float32)]
 """
-# 提取数字
 numbers = re.findall(r"[-+]?\d*\.\d+(?:[eE][-+]?\d+)?", raw_data_str)
 data_np = np.array(numbers, dtype=np.float32).reshape(25, -1)
 
-# --- 2. 配置标签 (Task Names) ---
+# --- 2. 严格的官方分类映射 (Taxonomy) ---
+# 参考: Meta-World: A Benchmark and Evaluation for Multi-Task and Meta Reinforcement Learning
 task_names_raw = [
     "reach-v3", "push-v3", "pick-place-v3", "door-open-v3",
     "drawer-open-v3", "drawer-close-v3", "button-press-topdown-v3",
@@ -51,73 +51,52 @@ task_names_raw = [
     "lever-pull-v3", "sweep-into-v3", "faucet-close-v3",
     "coffee-button-v3", "button-press-topdown-wall-v3", "dial-turn-v3",
 ]
-# 加上序号 (如 "1.reach-v3") 以方便查找
-labels = [f"{i+1}.{name}" for i, name in enumerate(task_names_raw)]
 
-# --- 3. 绘图 (分开保存) ---
-os.makedirs('img2', exist_ok=True)
-plt.rcParams.update({'font.size': 10})
+# 清洗标签
+labels_clean = [t.replace("-v3", "").replace("-", " ").title() for t in task_names_raw]
 
-# === A. PCA 2D (主成分分析) ===
-plt.figure(figsize=(12, 10))
+# --- 3. 绘图设置 ---
+plt.rcParams.update({
+    'font.family': 'Times New Roman',
+    'font.size': 34,
+    'axes.labelsize': 38,
+    'xtick.labelsize': 34,
+    'ytick.labelsize': 34
+})
+
+# --- 4. PCA 计算 ---
 pca = PCA(n_components=2)
 X_pca = pca.fit_transform(data_np)
-plt.scatter(X_pca[:, 0], X_pca[:, 1], c='blue', alpha=0.6, s=100)
-for i, label in enumerate(labels):
-    # 稍微偏移一点文本位置
-    plt.text(X_pca[i, 0]+0.02, X_pca[i, 1]+0.02, label, fontsize=9)
-plt.title(f"PCA Projection (Var: {np.sum(pca.explained_variance_ratio_):.2%})")
-plt.xlabel("PC1")
-plt.ylabel("PC2")
-plt.grid(True, alpha=0.3)
-plt.tight_layout()
-plt.savefig('img2/pca.png', dpi=300)
-print(f"PCA图已保存为: img2/pca.png")
-plt.close()
 
-# === B. t-SNE (非线性聚类) ===
-plt.figure(figsize=(12, 10))
-# Perplexity=5 适合小数据集
-tsne = TSNE(n_components=2, perplexity=5, random_state=42, init='pca', learning_rate='auto')
-X_tsne = tsne.fit_transform(data_np)
-plt.scatter(X_tsne[:, 0], X_tsne[:, 1], c='purple', alpha=0.6, s=100)
-for i, label in enumerate(labels):
-    plt.text(X_tsne[i, 0], X_tsne[i, 1], label, fontsize=9)
-plt.title("t-SNE Non-linear Clustering")
-plt.xlabel("Dim 1")
-plt.ylabel("Dim 2")
-plt.grid(True, alpha=0.3)
-plt.tight_layout()
-plt.savefig('img2/tsne.png', dpi=300)
-print(f"t-SNE图已保存为: img2/tsne.png")
-plt.close()
+# --- 5. 绘制优化后的图 ---
+plt.figure(figsize=(16, 12))
 
-# === C. 树状图 (Hierarchical Clustering) ===
-plt.figure(figsize=(12, 10))
-linked = linkage(data_np, 'ward')
-dendrogram(linked,
-           orientation='right', # 横向放置，名字在Y轴，方便阅读
-           labels=labels,       # 直接使用任务名
-           leaf_font_size=9)
-plt.title("Hierarchical Clustering Dendrogram")
-plt.xlabel("Distance")
-plt.tight_layout()
-plt.savefig('img2/dendrogram.png', dpi=300)
-print(f"树状图已保存为: img2/dendrogram.png")
-plt.close()
+# 使用 Seaborn 绘制
+sns.scatterplot(
+    x=X_pca[:, 0], y=X_pca[:, 1],
+    color='steelblue', s=500, alpha=0.9, edgecolor='black', linewidth=1.5
+)
 
-# === D. 相似度热力图 (Heatmap) ===
-plt.figure(figsize=(12, 10))
-cos_sim = cosine_similarity(data_np)
-# 简化名字：去掉v3后缀，避免拥挤
-short_labels = [name.replace('-v3', '') for name in task_names_raw]
-sns.heatmap(cos_sim, cmap="RdBu_r", center=0, 
-            xticklabels=short_labels, yticklabels=short_labels,
-            square=True, cbar_kws={"shrink": .8})
-plt.xticks(rotation=90, fontsize=8)
-plt.yticks(rotation=0, fontsize=8)
-plt.title("Task Similarity Heatmap")
+# 添加标签 (使用 adjust_text)
+texts = []
+for i, label in enumerate(labels_clean):
+    texts.append(plt.text(X_pca[i, 0], X_pca[i, 1], label, color='black', size=22, weight='normal'))
+
+# 自动调整
+adjust_text(texts, arrowprops=dict(arrowstyle='-', color='gray', lw=1.0))
+
+# 装饰
+plt.title(f"Task Embedding PCA", pad=20)
+plt.xlabel("Principal Component 1")
+plt.ylabel("Principal Component 2")
+sns.despine()
+
 plt.tight_layout()
-plt.savefig('img2/heatmap.png', dpi=300)
-print(f"热力图已保存为: img2/heatmap.png")
-plt.close()
+plt.savefig('pca_no_taxonomy.png', dpi=300, bbox_inches='tight')
+print("图表已保存为: pca_no_taxonomy.png")
+plt.show()
+
+
+
+
+
