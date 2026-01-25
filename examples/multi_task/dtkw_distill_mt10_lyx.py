@@ -59,7 +59,7 @@ def main() -> None:
         ),
         central_algorithm_config = DTKWConfig(
             num_tasks=1,
-            learning_rate=1e-3,
+            learning_rate=1e-4,
             distill_loss = "pureMSE",
             policy_config=SeqTransformerPolicyConfig(
                 network_config=SwitchTransformerBlockConfig(
@@ -77,7 +77,7 @@ def main() -> None:
             use_one_hot = False,
             use_action =False,
             use_demo = False,
-            use_trac = True,
+            use_trac = False,
             use_te = True,
             use_tanh = False,
             moe_vis = False,
