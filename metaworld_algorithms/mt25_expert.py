@@ -448,7 +448,7 @@ class TestRun:
                 # Expand Experts
 
                 current_experts = self.central_model.num_experts
-                num_experts_to_add = 2
+                num_experts_to_add = 1
                 new_experts = current_experts + num_experts_to_add
                 print(f"\033[1;33mExpanding experts from {current_experts} to {new_experts} (adding {num_experts_to_add})...\033[0m")
                 
