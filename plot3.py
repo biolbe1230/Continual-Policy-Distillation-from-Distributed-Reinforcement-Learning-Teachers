@@ -58,10 +58,10 @@ labels_clean = [t.replace("-v3", "").replace("-", " ").title() for t in task_nam
 # --- 3. 绘图设置 ---
 plt.rcParams.update({
     'font.family': 'Times New Roman',
-    'font.size': 34,
-    'axes.labelsize': 38,
-    'xtick.labelsize': 34,
-    'ytick.labelsize': 34
+    'font.size': 38,
+    'axes.labelsize': 40,
+    'xtick.labelsize': 38,
+    'ytick.labelsize': 38
 })
 
 # --- 4. PCA 计算 ---
@@ -80,7 +80,7 @@ sns.scatterplot(
 # 添加标签 (使用 adjust_text)
 texts = []
 for i, label in enumerate(labels_clean):
-    texts.append(plt.text(X_pca[i, 0], X_pca[i, 1], label, color='black', size=22, weight='normal'))
+    texts.append(plt.text(X_pca[i, 0], X_pca[i, 1], label, color='black', size=32, weight='normal'))
 
 # 自动调整
 adjust_text(texts, arrowprops=dict(arrowstyle='-', color='gray', lw=1.0))
