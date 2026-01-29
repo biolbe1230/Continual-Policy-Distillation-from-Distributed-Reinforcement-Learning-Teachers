@@ -197,3 +197,5 @@ tmp/
 img/
 img2/
 *.sh
+plot2.py
+plot3.py
