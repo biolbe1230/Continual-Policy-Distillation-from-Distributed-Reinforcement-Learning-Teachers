@@ -2,11 +2,8 @@
 This script is used for testing distillation.
 If you save workers' params, then you can use this to directly distill a central model.
 """
-import sys
-import os
-
 import jax
-os.environ["MUJOCO_GL"] = "egl"
+import os
 import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
@@ -26,7 +23,6 @@ from metaworld_algorithms.config.envs import EnvConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import DTKWConfig, TEConfig,TE
 from gymnasium.vector.vector_env import AutoresetMode
-from gymnasium.wrappers import RecordVideo
 from metaworld_algorithms.config.rl import (
     AlgorithmConfig,
 )
@@ -40,7 +36,6 @@ from metaworld_algorithms.rl.algorithms import (
 )
 from metaworld_algorithms.types import ENCODERS,ENVLIST
 from .distribute_run import Worker, WorkerStatus
-import gymnasium as gym
 
 @dataclass
 class TestRun:
@@ -69,7 +64,9 @@ class TestRun:
     use_ewc: bool = False
     ewc_lambda: float = 1000
     num_fisher_samples: int = 1000
-    
+    use_replay: bool = True
+    replay_lambda: float = 2.0
+
     def __post_init__(self) -> None:
         self._timestamp = str(int(time.time()))
         # assert isinstance(self.central_algorithm_config, DTKWConfig) # only support DTKW
@@ -100,7 +97,7 @@ class TestRun:
             print(f"\033[1;33mAttempting to load pretrained Task Embedder parameters...\033[0m")
             try:
                 checkpointer = PyTreeCheckpointer()
-                load_path = f"/tmp/te_final2"
+                load_path = f"/tmp/te_final3"
                 loaded_params = checkpointer.restore(load_path)
                 task_embedder.params = loaded_params
                 new_opt_state = task_embedder.tx.init(loaded_params)
@@ -175,8 +172,8 @@ class TestRun:
             onehot_vec = self.onehot_encoder.encode(env_name) if self.env.use_one_hot else None
             print(f"Collecting {steps} steps of distillation data from worker {worker_id}...")
             start = time.time()
-            distillation_dataset, _ = worker.algorithm._collect_distillation_data(
-                worker_env, num_steps=steps, onehot_vec=onehot_vec, worker_id=worker.worker_id  # 采样步数可配置
+            distillation_dataset, _ = worker.algorithm._collect_expert_data(
+                worker_env, num_steps=steps, onehot_vec=onehot_vec, env_name = env_name, worker_id=worker.worker_id  # 采样步数可配置
             )
             end = time.time()
             print(f"Collect finish using {end - start}s. Start update...")
@@ -202,30 +199,24 @@ class TestRun:
                     selection_strategy="topk_score"
                 )
             # print(f"    被选中轨迹(best_traj[0])的obs形状: {best_traj[0]['observations'].shape}")
-            if self.use_te:
-                self.task_embed[worker_id] = self.task_embedder.get_embedding(best_traj[0])
+            # if self.use_te:
+                # self.task_embed[worker_id] = self.task_embedder.get_embedding(best_traj[0])
             # print(f"Worker {worker_id} Task Embedding: {self.task_embed[worker_id]}")
 
-            if self.use_te:
-                embedding_array = jnp.broadcast_to(self.task_embed[worker_id][None, None, :], (distillation_dataset['observations'].shape[0], 1, self.task_embed[worker_id].shape[-1]))
-                distillation_dataset['observations'] = jnp.concatenate([embedding_array, distillation_dataset['observations']], axis=-1)
+            # if self.use_te:
+            #     embedding_array = jnp.broadcast_to(self.task_embed[worker_id][None, None, :], (distillation_dataset['observations'].shape[0], 1, self.task_embed[worker_id].shape[-1]))
+            #     distillation_dataset['observations'] = jnp.concatenate([embedding_array, distillation_dataset['observations']], axis=-1)
 
-                # print(distillation_dataset['observations'].shape)
+            #     # print(distillation_dataset['observations'].shape)
 
-                # Also add task embed to the selected best trajectory's observations
-                bt_obs = best_traj[0]['observations']
-                # print(bt_obs.shape)
-                # handle both (T, 1, D) and (T, D) shapes
-                emb_bt = jnp.broadcast_to(self.task_embed[worker_id][None, None, :], (bt_obs.shape[0], bt_obs.shape[1], self.task_embed[worker_id].shape[-1]))
-                best_traj[0]['observations'] = jnp.concatenate([emb_bt, bt_obs], axis=-1)
-
-            context_data = {
-                'observations': best_traj[0]['observations'][:, :self.central_algorithm_config.seq_len],
-                'actions': best_traj[0]['action_means'][:, :self.central_algorithm_config.seq_len]
-            }
+            #     # Also add task embed to the selected best trajectory's observations
+            #     bt_obs = best_traj[0]['observations']
+            #     # print(bt_obs.shape)
+            #     # handle both (T, 1, D) and (T, D) shapes
+            #     emb_bt = jnp.broadcast_to(self.task_embed[worker_id][None, None, :], (bt_obs.shape[0], bt_obs.shape[1], self.task_embed[worker_id].shape[-1]))
+            #     best_traj[0]['observations'] = jnp.concatenate([emb_bt, bt_obs], axis=-1)
 
 
-            demo_data.append(context_data)
             # === 2. 采样轨迹 ===
             # num_cur_traj = int(len(cur_trajs) * current_ratio)
             # num_old_traj = max(1, len(cur_trajs) - num_cur_traj)
@@ -273,7 +264,7 @@ class TestRun:
             # print(f"Worker {worker_id} ({task_name}) - Success Rate: {mean_success_rate:.4f}")
             print()
 
-        return accumulated_dataset, demo_data, accumulated_trajectory, ewc_dataset
+        return accumulated_dataset, accumulated_trajectory, ewc_dataset
 
     def enable_wandb(self, project: str, entity: str, **wandb_kwargs) -> None:
         self._wandb_enabled = True
@@ -295,7 +286,7 @@ class TestRun:
             print(f"\033[1;36m[Info] 待保存参 数的总大小: {total_mb:.2f} MB (约 {total_gb:.4f} GB)\033[0m")
 
             # 只保存核心的模型参数 (PyTree)
-            checkpoint_path = f"/tmp/te_final2"
+            checkpoint_path = f"/tmp/te_final3"
             if os.path.exists(checkpoint_path):
                 print(f"\033[1;33mWarning: 路径 {checkpoint_path} 已存在，将执行覆盖。\033[0m")
                 # 递归删除已存在的目录
@@ -411,114 +402,21 @@ class TestRun:
         print(f"\033[1;32mSeparated workers: {len(mt10_workers)} MT10 workers and {len(other_workers)} other workers.\033[0m")
 
         
-        self._load_params(f"2025-12-11_03-02-59_best_ckpt")
-        ###########################
-        #  First Distill process  #
-        ###########################
 
-        self.task_embed = [
-        jnp.zeros((self.task_embedding_config.policy_config.embedding_dim,))
-        for _ in range(len(self.workers))
-        ]
+  
+        accumulated_dataset, accumulated_trajectory, ewc_dataset = self._collect_workers_data(
+            self.workers, sample_env_names
+        )
 
-        # accumulated_dataset, demo_data, accumulated_trajectory, ewc_dataset = self._collect_workers_data(
-        #     self.workers, sample_env_names
-        # )
+        if self.use_te:
+            for i in range(self.rounds):
+                print(f"\n=== Task Embedding Update Round {i+1}/{self.rounds} ===")
+                self.task_embedder, log_dict = self.task_embedder.update(
+                    accumulated_trajectory,
+                )
+        self.save_task_embedder()
 
-        self._task_embed_dir = pathlib.Path("/tmp/task_embed")
-        self._task_embed_dir.mkdir(parents=True, exist_ok=True)
-        self._task_embed_path = self._task_embed_dir / f"{self.run_name}_seed{self.seed}.npy"
-
-        if self._task_embed_path.exists():
-            loaded = np.load(self._task_embed_path)
-            if loaded.shape[0] != len(self.workers):
-                print("\033[1;33m[TaskEmbed] Saved embeddings count mismatch, reinitializing.\033[0m")
-                loaded = None
-            self.task_embed = [jnp.asarray(vec) for vec in loaded]
-            print("\033[1;32m[TaskEmbed] Loaded existing embeddings.\033[0m")
-        else:
-            loaded = None
-
-        if loaded is None:
-            self.task_embed = [
-            jnp.zeros((self.task_embedding_config.policy_config.embedding_dim,))
-            for _ in range(len(self.workers))
-            ]
-
-        class _TaskEmbedStore(list):
-            def __init__(self, initial, path):
-                super().__init__(initial)
-                self._path = path
-                self._persist()
-
-            def _persist(self):
-                np.save(self._path, np.stack([np.asarray(v) for v in self], axis=0))
-
-            def __setitem__(self, index, value):
-                super().__setitem__(index, value)
-                self._persist()
-
-
-        # self.task_embed = _TaskEmbedStore(self.task_embed, self._task_embed_path)
-        # print(f"\033[1;34m[TaskEmbed] Persisting embeddings at {self._task_embed_path}\033[0m")
-        # if self.use_te:
-        #     for i in range(self.rounds):
-        #         print(f"\n=== Task Embedding Update Round {i+1}/{self.rounds} ===")
-        #         self.task_embedder, log_dict = self.task_embedder.update(
-        #             accumulated_trajectory,
-        #         )
-
-        # ====== Fist Stage，Learn 10 workers =======
-        # self.test(self.env.env_id, 5) # FIXME: test before distill
-        # self.test("MT10", 5)
-        best_mt10_score = -1.0
-
-
-        self.central_model = self.central_model.replace(task_embed=self.task_embed[:25])
-
-
-        # for i in range(self.rounds):
-        #     print(f"\n=== MT25 Distillation Update Round {i+1} ===")
-            
-        #     start = time.time()
-        #     if isinstance(self.central_algorithm_config.policy_config, ContextTransformerConfig):
-        #         self.central_model, log_dict = self.central_model.CTupdate(
-        #             accumulated_dataset, # distillation_dataset,
-        #             learning_rate=self.central_algorithm_config.learning_rate,
-        #             batch_size=self.distill_batch_size,
-        #         )
-        #     elif isinstance(self.central_algorithm_config.policy_config, DecisionTransformerConfig):
-        #         self.central_model, log_dict = self.central_model.DTupdate(
-        #             accumulated_dataset, # distillation_dataset,
-        #             learning_rate=self.central_algorithm_config.learning_rate,
-        #             batch_size=self.distill_batch_size,
-        #         )
-        #     else:
-        #         self.central_model, log_dict = self.central_model.Sequpdate(
-        #             accumulated_dataset,  # distillation_dataset,
-        #             learning_rate=self.central_algorithm_config.learning_rate,
-        #             batch_size=self.distill_batch_size,
-        #         )
-
-
-        mean_success_per_task = self.test("MT25", 1)
-        
-        # # Saving    
-        # current_avg_score = np.mean(list(mean_success_per_task.values()))
-        # if current_avg_score > best_mt10_score:
-        #     best_mt10_score = current_avg_score
-        #     self._save_params(f"{safe_time}_best_ckpt")
-
-        # print(f"\nUpdate finish using {time.time() - start}s.")
-        # print()
-
-        # print("\n=== Loading Best MT10 Model for Stage 2 ===")
-        # self._load_params(f"2025-12-11_03-02-59_best_ckpt")
-        # self.test("MT25",10)
-
-   
-
-
+        print("\n=== Finish Training Task Embedder ===")
 
         
     def test(self, env_id: str = "MT25", num_episodes: int = 10):
@@ -531,43 +429,11 @@ class TestRun:
             env_id=env_id,
             terminate_on_success=False,
             use_one_hot=self.env.use_one_hot,
-            
         )
 
-        import inspect
-        print(f"MetaworldConfig file: {inspect.getfile(MetaworldConfig)}")
-        
-
-        # Should now accept camera_name
-        camera_name = "corner2"  # one of: ['corner', 'corner2', 'corner3', 'corner4', 'topview', 'behindGripper', 'gripperPOV']
-        env_test = env_config.spawn(seed=self.seed + 42, render_mode="rgb_array", vector_strategy="sync", camera_name=camera_name)
-        
-        video_folder = f"/tmp/metaworld_videos/{env_id}/test_{self.seed}_{int(time.time())}"
-        if hasattr(env_test, "envs"):
-            try:
-                task_names = env_test.get_attr("task_name")
-            except Exception as e:
-                print(f"Warning: Could not get task names: {e}")
-                task_names = [f"env_{i}" for i in range(len(env_test.envs))]
-
-            for i, sub_env in enumerate(env_test.envs):
-                task_name = task_names[i]
-                # Sanitize task name
-                safe_task_name = task_name.replace(" ", "_").replace("/", "_")
-                
-                env_test.envs[i] = RecordVideo(
-                    sub_env,
-                    video_folder=video_folder,
-                    episode_trigger=lambda x: x < num_episodes,
-                    disable_logger=True,
-                    name_prefix=safe_task_name
-                )
-        else:
-            print("Warning: Could not wrap env for video recording (not a SyncVectorEnv?)")
-
-        mean_success = self.central_model.evaluate(env_test, env_config, f"test_MT25_after_distill", num_episodes = num_episodes)
+        env_test = env_config.spawn(seed=self.seed + 42)
+        mean_success = self.central_model.evaluate(env_test, env_config, f"test_MT10_after_distill", num_episodes = num_episodes)
         env_test.close()
-        print(f"Videos saved to {video_folder}")
         return mean_success
 
     @staticmethod

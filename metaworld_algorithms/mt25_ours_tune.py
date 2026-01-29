@@ -27,7 +27,7 @@ from metaworld_algorithms.config.rl import (
     AlgorithmConfig,
 )
 from metaworld_algorithms.config.networks import SeqTransformerPolicyConfig,ContextTransformerConfig,DecisionTransformerConfig
-from metaworld_algorithms.types import CheckpointMetadata, GymVectorEnv, METAWORLD_ENV_NAMES
+from metaworld_algorithms.types import CheckpointMetadata, GymVectorEnv, TrajectorySelector, METAWORLD_ENV_NAMES
 from metaworld_algorithms.rl.algorithms import (
     get_algorithm_for_config, 
     Algorithm, 
@@ -35,9 +35,9 @@ from metaworld_algorithms.rl.algorithms import (
     WorkerPPO, WorkerPPOConfig,
 )
 from metaworld_algorithms.types import ENCODERS,ENVLIST
-from sklearn.decomposition import PCA
-from sklearn.cluster import KMeans
-from sklearn.metrics.pairwise import rbf_kernel
+# from sklearn.decomposition import PCA
+# from sklearn.cluster import KMeans
+# from sklearn.metrics.pairwise import rbf_kernel
 from .distribute_run import Worker, WorkerStatus
 
 @dataclass
@@ -103,7 +103,7 @@ class TestRun:
             print(f"\033[1;33mAttempting to load pretrained Task Embedder parameters...\033[0m")
             try:
                 checkpointer = PyTreeCheckpointer()
-                load_path = f"/tmp/te_final3"
+                load_path = f"/data/models/te_final3"
                 loaded_params = checkpointer.restore(load_path)
                 task_embedder.params = loaded_params
                 new_opt_state = task_embedder.tx.init(loaded_params)
@@ -452,19 +452,20 @@ class TestRun:
                 # Expand Experts
 
                 current_experts = self.central_model.num_experts
-                num_experts_to_add = 1
+                num_experts_to_add = 2
                 new_experts = current_experts + num_experts_to_add
                 print(f"\033[1;33mExpanding experts from {current_experts} to {new_experts} (adding {num_experts_to_add})...\033[0m")
                 
                 self.central_model = self.central_model.expand_experts(num_experts_to_add)
-                self.central_model.freeze_params(type='experts') 
+                self.central_model.freeze_params(type='experts')
+                self.central_model = self.central_model.replace(distill_epoch=2)
                 
                 # # Expand Gating Buffer
                 # if accumulated_gating_buffer is not None:
                 #     accumulated_gating_buffer = self._expand_gating_buffer(accumulated_gating_buffer, current_experts, new_experts)
                 
                 # # Set Distill Config
-                # self.central_model = self.central_model.replace(distill_epoch=2, distill_loss='gatingRegMSE')
+                # self.central_model = self.central_model.replace(distill_loss='gatingRegMSE')
             
             # Distill Loop
             for j in range(self.rounds):
@@ -997,168 +998,3 @@ class TrajectorySelector:
             selected.append(best_idx)
             remaining.remove(best_idx)
         return selected
-
-
-class AttnWeightAllocator:
-    """
-    已训练完毕的任务及其最大成功率
-    """
-    previous_tasks: List[str]
-    max_per_task_success: dict[str, float] = defaultdict(float)
-    last_step_per_task_success: dict[str, float] = defaultdict(float)
-
-    """
-    控制阈值参数
-    """
-    _lambda: float
-
-    seed: int = 42
-
-    def __init__(
-            self, trained_tasks: List[str], 
-            origin_success_rate: dict[str, float], 
-            replay_lambda: float = 2.0,
-        ) -> None:
-        self.previous_tasks = trained_tasks
-        self.last_step_per_task_success = origin_success_rate.copy()
-        self._lambda = replay_lambda
-        for task in trained_tasks:
-            self.max_per_task_success[task] = 0.0
-
-    def test(self, model: Algorithm) -> dict[str, float]:
-        """
-        Test for tasks that is already trained.
-        """
-        test_env_config = MetaworldConfig(
-            env_id="custom-mt-envs",
-            terminate_on_success=True,
-            envs_list=self.previous_tasks,
-        )
-
-        rng = jax.random.PRNGKey(self.seed)
-        rng, test_key = jax.random.split(rng)
-        seed_int = int(jax.random.randint(test_key, (), 0, 2**30))
-        test_env = test_env_config.spawn(seed=seed_int)
-
-        stats = dict(model.stats)
-        if stats.get('current_test_envs') != len(self.previous_tasks):
-            # tmp_test_envs = stats.get('current_test_envs')
-            stats['current_test_envs'] = len(self.previous_tasks)
-            model = model.replace(stats=stats)
-
-        _, _, mean_success_per_task = test_env_config.evaluate(
-            test_env, model, num_episodes=20
-        )
-        print(mean_success_per_task)
-        return mean_success_per_task
-
-    def update_and_compute_attention(self, model: Algorithm, update_only: bool=False) -> dict[str, float]:
-        """
-        Renew replay attention by testing current model's performance on previous tasks. Return attention weights including previous tasks and current task.
-        
-        :param model: Current model
-        :type model: Algorithm
-        :param update_only: Whether use updated max_success to calculate attention weights. If true, only return full attention to new task and lowest attention to previous tasks.
-        :type update_only: bool
-        :return: Attention weights.
-        :rtype: dict[str, float]
-        """
-        mean_success_per_task = self.test(model)
-        
-        # 计算旧任务遗忘率
-        prev_forgetting = {
-            task: max(0.0, self.max_per_task_success[task] - mean_success_per_task[task])
-            for task in self.previous_tasks
-        }
-
-        # 更新最大成功率记录
-        for k, v in mean_success_per_task.items():
-            assert k in self.max_per_task_success.keys()
-            if v > self.max_per_task_success[k]:
-                self.max_per_task_success[k] = v
-
-        if update_only:
-            # default return
-            attn = {
-                task: 1e-6 for task in self.previous_tasks
-            }
-            attn['curr_weight'] = 1.0
-            return attn
-
-        # 计算新任务干扰率
-        prev_exp_acc = {
-            task: np.exp(max(0.0, self.last_step_per_task_success[task] - mean_success_per_task[task]))
-            for task in self.previous_tasks
-        }
-        sum_prev_exp_acc = float(sum((prev_exp_acc.values()))) + 1e-8
-        prev_task_interference = {
-            task: prev_exp_acc[task] / sum_prev_exp_acc
-            for task in self.previous_tasks
-        }
-
-        # 更新上一步旧任务成功率
-        for k, v in mean_success_per_task.items():
-            assert k in self.last_step_per_task_success.keys()
-            self.last_step_per_task_success[k] = v
-
-        # 计算注意力权重
-        attention_weights = {
-            task: -np.log(1.0 - min(0.999, prev_forgetting[task]))
-            for task in self.previous_tasks
-        }
-        f_i = 0.0
-        for task in self.previous_tasks:
-            f_i += prev_forgetting[task] * prev_task_interference[task]
-        attention_weights['curr_weight'] = -np.log(1.0 - min(0.999, f_i))
-        print(f"\033[36m[AttnWeightAllocator] Attentions: {attention_weights}\033[0m")
-
-        return attention_weights
-    
-    
-    def get_replay_weights(
-        self, 
-        curr_task: int,
-        attention_weights: dict[str, float]
-    ) -> dict[str, float]:
-        P = curr_task + len(self.previous_tasks)  # 当前总任务数
-        attn_thres = 1.0 / (self._lambda * P)
-        prop_storage = 1.0
-
-        # 注意力归一化
-        attention_weights['curr_weight'] = attention_weights['curr_weight'] * curr_task
-        attention_sum = sum(attention_weights.values())
-        if attention_sum <= 0.0:
-            # FIXME: suppose all old tasks have zero attention(rare case, if happen, there maybe some bug)
-            attention_weights = {
-                task: 0.0 if task != 'curr_weight' else 1.0
-                for task in attention_weights.keys()
-            }
-            print(f"\033[36m[AttnWeightAllocator] Replay Attentions: {attention_weights}\033[0m")
-            return attention_weights
-        attention_weights = {
-            task: attention_weights[task] / attention_sum
-            for task in attention_weights.keys()
-        }
-        
-        for task in self.previous_tasks:
-            if attention_weights[task] <= attn_thres:
-                attention_weights[task] = attn_thres
-                prop_storage -= attn_thres
-        if attention_weights['curr_weight'] <= attn_thres * curr_task:
-            # current task attn lower than thres
-            attention_weights['curr_weight'] = attn_thres * curr_task
-            prop_storage -= attention_weights['curr_weight'] 
-            P_tr = sum(attention_weights[t] for t in self.previous_tasks if attention_weights[t] > attn_thres)
-            for task in self.previous_tasks:
-                if attention_weights[task] > attn_thres:
-                    attention_weights[task] = attention_weights[task] / P_tr * prop_storage
-        else:
-
-            P_tr = sum(attention_weights[t] for t in self.previous_tasks if attention_weights[t] > attn_thres) + attention_weights['curr_weight']
-            for task in self.previous_tasks:
-                if attention_weights[task] > attn_thres:
-                    attention_weights[task] = attention_weights[task] / P_tr * prop_storage
-
-            attention_weights['curr_weight'] = attention_weights['curr_weight'] / P_tr * prop_storage
-        
-        return attention_weights

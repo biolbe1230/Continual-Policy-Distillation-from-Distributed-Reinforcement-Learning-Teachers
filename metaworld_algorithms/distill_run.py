@@ -27,7 +27,7 @@ from metaworld_algorithms.config.rl import (
     AlgorithmConfig,
 )
 from metaworld_algorithms.config.networks import SeqTransformerPolicyConfig,ContextTransformerConfig,DecisionTransformerConfig
-from metaworld_algorithms.types import CheckpointMetadata, GymVectorEnv, METAWORLD_ENV_NAMES
+from metaworld_algorithms.types import CheckpointMetadata, GymVectorEnv, TrajectorySelector, METAWORLD_ENV_NAMES
 from metaworld_algorithms.rl.algorithms import (
     get_algorithm_for_config, 
     Algorithm, 
@@ -39,7 +39,6 @@ from sklearn.decomposition import PCA
 from sklearn.cluster import KMeans
 from sklearn.metrics.pairwise import rbf_kernel
 from .distribute_run import Worker, WorkerStatus
-from metaworld.policies import *
 
 @dataclass
 class TestRun:
@@ -133,12 +132,11 @@ class TestRun:
                 self.test_worker_config, worker_env, seed=self.seed + worker_id
             )
             # file addr refer to distribute_run.py
-            # worker_params = checkpointer.restore(self.data_dir.absolute() / f"{self.run_name}_42" / f"worker_{worker_id}")  
-            # worker_algorithm = worker_algorithm.replace(policy=worker_algorithm.policy.replace(params=worker_params))
+            worker_params = checkpointer.restore(self.data_dir.absolute() / f"{self.run_name}_42" / f"worker_{worker_id}")  
 
             worker = Worker(
                 worker_id=worker_id,
-                algorithm=worker_algorithm,
+                algorithm=worker_algorithm.replace(policy=worker_algorithm.policy.replace(params=worker_params)),
                 task_id=sample_env[worker_id % len(sample_env)],
                 env_config=self.env,
                 status=WorkerStatus.IDLE,
@@ -146,7 +144,7 @@ class TestRun:
             workers.append(worker)
         return workers
 
-    def _collect_workers_data(self, workers: List[Worker], env_names: List[str]):
+    def _collect_workers_data(self, workers: List[Worker], env_names: List[str]) -> None:
         # 初始化累积的数据集
         accumulated_dataset = None
         accumulated_trajectory = None
@@ -178,8 +176,8 @@ class TestRun:
             onehot_vec = self.onehot_encoder.encode(env_name) if self.env.use_one_hot else None
             print(f"Collecting {steps} steps of distillation data from worker {worker_id}...")
             start = time.time()
-            distillation_dataset, _ = worker.algorithm._collect_expert_data(
-                worker_env, num_steps=steps, onehot_vec=onehot_vec, worker_id=worker.worker_id, env_name=env_name  # 采样步数可配置
+            distillation_dataset, _ = worker.algorithm._collect_distillation_data(
+                worker_env, num_steps=steps, onehot_vec=onehot_vec, worker_id=worker.worker_id  # 采样步数可配置
             )
             end = time.time()
             print(f"Collect finish using {end - start}s. Start update...")
@@ -334,6 +332,127 @@ class TestRun:
             policy=self.central_model.policy.replace(params=loaded_params)
         )
         print(f"\033[1;34m[Checkpoint] Loaded model from {save_path}\033[0m")
+    
+
+    def _collect_gating_buffer(self, dataset: dict, batch_size: int = 256) -> dict:
+        """
+        收集 gating buffer 数据，用于第二阶段的正则化。
+        对数据集做 forward pass，收集每个样本的 gate scores。
+        """
+        print("\033[1;33m[GatingBuffer] Collecting gating buffer from dataset...\033[0m")
+        
+        observations = dataset["observations"]
+        dones = dataset["dones"]
+        
+        # 如果 observations 是 (N, 1, D)，先 squeeze 成 (N, D)
+        if observations.ndim == 3 and observations.shape[1] == 1:
+            observations = observations.squeeze(axis=1)
+            
+        seq_len = self.central_algorithm_config.seq_len
+        
+        # 找到有效的起始位置
+        total_size = observations.shape[0]
+        valid_starts = []
+        for i in range(total_size - (seq_len + 1)):
+            if not dones[i:i + seq_len + 1].any():
+                valid_starts.append(i)
+        valid_starts = np.array(valid_starts)
+        
+        # 收集 gate scores
+        all_obs = []
+        all_gate_scores = []
+        
+        num_batches = max(1, len(valid_starts) // batch_size)
+        for batch_idx in range(num_batches):
+            start_idx = batch_idx * batch_size
+            end_idx = min(start_idx + batch_size, len(valid_starts))
+            batch_indices = valid_starts[start_idx:end_idx]
+            
+            # 构建 batch
+            batch_obs = np.stack([observations[i:i + seq_len] for i in batch_indices])
+            
+            # Forward pass 获取 gate scores
+            _, aux_info = self.central_model.policy.apply_fn(
+                self.central_model.policy.params, 
+                jnp.array(batch_obs), 
+                deterministic=True
+            )
+            
+            # expert_weights shape: (num_layers, batch, seq_len, topk)
+            # 我们需要把它转换为完整的 gate scores
+            expert_weights = aux_info.get("expert_weights", None)
+            expert_assignments = aux_info.get("expert_assignments", None)
+            
+            if expert_weights is not None and expert_assignments is not None:
+                num_layers = expert_weights.shape[0]
+                batch_sz = expert_weights.shape[1]
+                seq_l = expert_weights.shape[2]
+                num_experts = self.central_algorithm_config.policy_config.network_config.num_experts
+                
+                # 构建完整的 gate scores: (batch, num_layers, seq_len, num_experts)
+                full_gate_scores = np.zeros((batch_sz, num_layers, seq_l, num_experts))
+                
+                for layer_idx in range(num_layers):
+                    layer_weights = np.array(expert_weights[layer_idx])  # (batch, seq_len, topk)
+                    layer_indices = np.array(expert_assignments[layer_idx])  # (batch, seq_len, topk)
+                    
+                    # 将 topk weights 放到对应的 expert 位置
+                    # 使用高级索引一次性赋值，避免三层循环
+                    # layer_indices: (batch, seq_len, topk) -> 对应 full_gate_scores 的最后一维索引
+                    # 我们需要构造前三个维度的索引网格
+                    
+                    # b_idx: (batch, 1, 1) -> (batch, seq_len, topk)
+                    b_idx = np.arange(batch_sz)[:, None, None]
+                    # s_idx: (1, seq_len, 1) -> (batch, seq_len, topk)
+                    s_idx = np.arange(seq_l)[None, :, None]
+                    # k_idx: (1, 1, topk) -> (batch, seq_len, topk) (实际上不需要k_idx，因为我们是对最后一维赋值)
+                    
+                    # 直接赋值
+                    full_gate_scores[:, layer_idx, :, :][b_idx, s_idx, layer_indices] = layer_weights
+                
+                # # 打印前几个样本的 gate scores
+                # if batch_idx == 0:
+                #     print(f"\033[1;36m[GatingBuffer] Sample gate scores (Layer 0, Batch 0, Step 0): {full_gate_scores[0, 0, 0, :]}\033[0m")
+                #     print(f"\033[1;36m[GatingBuffer] Sample gate scores (Layer 0, Batch 0, Step 1): {full_gate_scores[0, 0, 1, :]}\033[0m")
+
+                all_obs.append(batch_obs)
+                all_gate_scores.append(full_gate_scores)
+        
+        if len(all_obs) > 0:
+            gating_buffer = {
+                "observations": np.concatenate(all_obs, axis=0),
+                "gate_scores": np.concatenate(all_gate_scores, axis=0)
+            }
+            print(f"\033[1;32m[GatingBuffer] Collected {gating_buffer['observations'].shape[0]} samples\033[0m")
+            return gating_buffer
+        else:
+            print("\033[1;31m[GatingBuffer] No valid samples collected!\033[0m")
+            return None
+
+    def _expand_gating_buffer(self, gating_buffer: dict, old_num_experts: int, new_num_experts: int) -> dict:
+        """
+        扩展 gating buffer 的专家维度，在后面补零。
+        gate_scores shape: (N, num_layers, seq_len, old_num_experts) 
+                        -> (N, num_layers, seq_len, new_num_experts)
+        """
+        if gating_buffer is None:
+            return None
+        
+        gate_scores = gating_buffer["gate_scores"]
+        num_experts_to_add = new_num_experts - old_num_experts
+        
+        if num_experts_to_add <= 0:
+            return gating_buffer
+        
+        # 在最后一维（专家维度）后面补零
+        pad_shape = gate_scores.shape[:-1] + (num_experts_to_add,)
+        padding = np.zeros(pad_shape, dtype=gate_scores.dtype)
+        expanded_gate_scores = np.concatenate([gate_scores, padding], axis=-1)
+        
+        return {
+            "observations": gating_buffer["observations"],
+            "gate_scores": expanded_gate_scores
+        }
 
 
     def start(self):
@@ -384,11 +503,13 @@ class TestRun:
         other_workers = [w for w in self.workers if w.task_id not in mt10_env_names]
         
         # set distilled workers in round 1/2
-        workers_round1 = [w for w in self.workers if w.task_id in sample_env_names[:10]]
-        workers_round2 = [w for w in self.workers if w.task_id in sample_env_names[10:20]]
-        workers_round3 = [w for w in self.workers if w.task_id in sample_env_names[20:30]]
+        workers_round1 = mt10_workers
+        workers_round2 = other_workers
 
-        # print(f"\033[1;32mSeparated workers: {len(mt10_workers)} MT10 workers and {len(other_workers)} other workers.\033[0m")
+        print(f"\033[1;32mSeparated workers: {len(mt10_workers)} MT10 workers and {len(other_workers)} other workers.\033[0m")
+
+        difficulty =   {}
+        baseline_success = {}
 
         ###########################
         #  First Distill process  #
@@ -398,6 +519,13 @@ class TestRun:
             sample_env_names[w.worker_id]: jnp.zeros((self.task_embedding_config.policy_config.embedding_dim,))
             for w in self.workers
         }
+
+        # if self.use_te:
+        #     for i in range(self.rounds):
+        #         print(f"\n=== Task Embedding Update Round {i+1}/{self.rounds} ===")
+        #         self.task_embedder, log_dict = self.task_embedder.update(
+        #             accumulated_trajectory,
+        #         )
 
         # ====== Fist Stage，Learn 10 workers =======
         best_mt10_score = -1.0
@@ -468,11 +596,24 @@ class TestRun:
                     'lambda': self.ewc_lambda               # EWC正则化系数
                 }
 
+        # 替换第一轮蒸馏配置并收集上一轮数据的 gating buffer
+        self.central_model = self.central_model.replace(distill_epoch=2, distill_loss='gatingRegMSE')
+        if self.mt25_only == False and self.central_model.distill_loss == "gatingRegMSE":
+            print("\n=== Collecting Gating Buffer from MT10 dataset ===")
+            gating_buffer = self._collect_gating_buffer(accumulated_dataset, batch_size=self.distill_batch_size)
+        else:
+            gating_buffer = None
+
+
         # 扩展专家数量
         old_params = self.central_model.policy.params
         old_num_experts = self.central_model.num_experts
-        # self.central_model = self.central_model.expand_experts(8)
-        # self.test(env_id="custom-mt-envs", num_episodes=20, envs_list=prev_task_names)
+        self.central_model = self.central_model.expand_experts(8)
+        self.central_model.freeze_params(type='experts')
+        self.test(env_id="custom-mt-envs", num_episodes=20, envs_list=prev_task_names)
+
+        if gating_buffer is not None:
+            gating_buffer = self._expand_gating_buffer(gating_buffer, old_num_experts, self.central_model.num_experts)
 
 
         ###########################
@@ -486,21 +627,29 @@ class TestRun:
         # 收集第二轮任务的数据
         if self.mt25_only:
             accumulated_dataset, replay_buffer2, accumulated_trajectory, _ = self._collect_workers_data(self.workers, sample_env_names)
-            task_embed_list = list(self.task_embed.values())
+            task_embed_list = list(self.task_embed.values())[:25]
             self.central_model = self.central_model.replace(task_embed=task_embed_list)
         else:
             accumulated_dataset, replay_buffer2, accumulated_trajectory, _ = self._collect_workers_data(workers_round2, sample_env_names)  # FIXME: 改动
-            task_embed_list = list(self.task_embed.values())[:20]  # FIXME: 改动
+            task_embed_list = list(self.task_embed.values())[:25]  # FIXME: 改动
             self.central_model = self.central_model.replace(task_embed=task_embed_list)
+
+        # if self.use_te:
+        #     for i in range(self.rounds):
+        #         print(f"\n=== Task Embedding Update Round {i+1}/{self.rounds} ===")
+        #         self.task_embedder, log_dict = self.task_embedder.update(
+        #             accumulated_trajectory,
+        #         )
+        # self.save_task_embedder()
 
 
         # ====== Second Stage，Learn 15 workers =======
         best_mt25_score = -1.0
+        change_frozen = False  # 一次性修改冻结参数
 
         for i in range(self.rounds):
             print(f"\n=== MT25 Distillation Update Round {i+1} ===")
             start = time.time()
-
             # 更新
             self.central_model, log_dict = self.central_model.Sequpdate(
                 accumulated_dataset, # distillation_dataset,
@@ -509,11 +658,22 @@ class TestRun:
                 replay_dataset=replay_buffer if self.use_replay else None,
                 old_params=old_params if self.use_ewc else None,
                 ewc_params=ewc_params if self.use_ewc else None,
+                gating_buffer=gating_buffer if self.central_model.distill_loss == "gatingRegMSE" else None,
             )
 
             mean_success_per_task = self.test(env_id="custom-mt-envs", num_episodes=10, envs_list=prev_task_names + curr_task_names)
 
             print(f"\nUpdate finish using {time.time() - start}s.")
+
+            # 修改冻结参数
+            if not change_frozen:
+                assert isinstance(self.central_model, DTKW)
+                self.central_model.freeze_params(type='gating')
+                self.central_model = self.central_model.replace(
+                    distill_epoch=self.central_algorithm_config.distill_num_epochs,
+                    distill_loss=self.central_algorithm_config.distill_loss,
+                )  # 后续轮次只蒸馏3个epoch
+                change_frozen = True
 
             # Saving
             current_avg_score = np.mean(list(mean_success_per_task.values()))
@@ -526,72 +686,30 @@ class TestRun:
         print("\n===== Final test after all distillations =====")
         env_config = MetaworldConfig(env_id="custom-mt-envs", terminate_on_success=False, use_one_hot=self.env.use_one_hot, envs_list=prev_task_names)
 
-        env_prev = env_config.spawn(seed=self.seed)
+        env_mt10 = env_config.spawn(seed=self.seed + 42)
         mt10_pertask_success = self.central_model.evaluate(env_mt10, env_config, f"test_MT10_after_distill", num_episodes = 20)
         env_mt10.close()
 
 
         # 最后评估一次 MT25 来测试整体性能
         env_config = MetaworldConfig(env_id="custom-mt-envs", terminate_on_success=False, use_one_hot=self.env.use_one_hot, envs_list=prev_task_names + curr_task_names)
-        env_mt25 = env_config.spawn(seed=self.seed)
+        env_mt25 = env_config.spawn(seed=self.seed + 42)
         mt25_pertask_success = self.central_model.evaluate(env_mt25, env_config, f"test_MT25_after_distill", num_episodes = 20)
         env_mt25.close()
 
-        ###########################
-        #  Third Distill process  #
-        ###########################
-        stats = dict(self.central_model.stats)
-        stats['round_step'] = 0
-        self.central_model = self.central_model.replace(stats=stats)
+        # # require MT10 = 0.83±0.01, MT25 = 0.76±0.03
+        # if np.mean(list(mt10_pertask_success.values())) > 0.82 and np.mean(list(mt25_pertask_success.values())) > 0.73:
+        #     print(f"\033[0;32mCongratulations! Distillation succeeded!\033[0m")
+        #     self._save_params("best_mt25_ckpt")
+        #     # store final task embedder dict as well
+        #     if self.use_te:
+        #         save_path = self._get_data_dir() / "best_mt25_ckpt" / "task_embedder.npy"
+        #         np.save(save_path, self.task_embed)
+        #     print(f"\033[0;32mBest MT25 model and task embeddings save to 'best_mt25_ckpt'.\033[0m")
+        # else:
+        #     print(f"\033[0;31mDistillation failed to reach target performance.\033[0m")
 
-        prev_task_names = prev_task_names + curr_task_names
-        curr_task_names = [w.task_id for w in workers_round3]
-        accumulated_dataset, replay_buffer3, accumulated_trajectory, _ = self._collect_workers_data(workers_round3, sample_env_names)  # FIXME: 改动
-        replay_buffer.update(replay_buffer2)
 
-        # task embedder
-        task_embed_list = list(self.task_embed.values())[:30]  # FIXME: 改动
-        self.central_model = self.central_model.replace(task_embed=task_embed_list)
-
-        best_mt30_score = -1.0
-        for i in range(self.rounds):
-            print(f"\n=== MT30 Distillation Update Round {i+1} ===")
-            start = time.time()
-
-            # 更新
-            self.central_model, log_dict = self.central_model.Sequpdate(
-                accumulated_dataset, # distillation_dataset,
-                learning_rate=self.central_algorithm_config.learning_rate,
-                batch_size=self.distill_batch_size,
-                replay_dataset=replay_buffer if self.use_replay else None,
-                old_params=old_params if self.use_ewc else None,
-                ewc_params=ewc_params if self.use_ewc else None,
-            )
-
-            mean_success_per_task = self.test(env_id="custom-mt-envs", num_episodes=10, envs_list=prev_task_names + curr_task_names)
-
-            print(f"\nUpdate finish using {time.time() - start}s.")
-
-            # Saving
-            current_avg_score = np.mean(list(mean_success_per_task.values()))
-            if current_avg_score > best_mt30_score:
-                best_mt30_score = current_avg_score
-                self._save_params(f"best_mt30_ckpt_{self.seed}")
-            
-        self._load_params(f"best_mt30_ckpt_{self.seed}")
-        print("\n===== Final test after all distillations =====")
-        env_config = MetaworldConfig(env_id="custom-mt-envs", terminate_on_success=False, use_one_hot=self.env.use_one_hot, envs_list=prev_task_names)
-        env_prev = env_config.spawn(seed=self.seed)
-        mt10_pertask_success = self.central_model.evaluate(env_prev, env_config, f"test_MT10_after_distill", num_episodes = 20)
-        env_prev.close()
-
-        # 最后评估一次 MT30 来测试整体性能
-        env_config = MetaworldConfig(env_id="custom-mt-envs", terminate_on_success=False, use_one_hot=self.env.use_one_hot, envs_list=prev_task_names + curr_task_names)
-        env_whole = env_config.spawn(seed=self.seed)
-        mt30_pertask_success = self.central_model.evaluate(env_whole, env_config, f"test_MT30_after_distill", num_episodes = 20)
-        env_whole.close()
-
-        ### End ###
         local_time = time.localtime()
         formatted_end_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
         print(f"\033[0;32mProgram started at: {formatted_time}, ended at: {formatted_end_time}\033[0m")
@@ -618,7 +736,7 @@ class TestRun:
                 use_one_hot=self.env.use_one_hot,
             )
 
-        env_test = env_config.spawn(seed=self.seed)
+        env_test = env_config.spawn(seed=self.seed + 42)
         mean_success = self.central_model.evaluate(env_test, env_config, num_episodes = num_episodes)
         env_test.close()
         return mean_success
@@ -671,113 +789,3 @@ class TestRun:
                 dataset[key] = jnp.concatenate([traj[key] for traj in trajs], axis=0)
         return dataset
     
-
-@dataclass
-class TrajectorySelector:
-    def select_topk_trajs(input_trajs: List[dict], k: int, score_method: str="", emb_method: str="base") -> List[dict]:
-        print(f"[EDER] Building features for {len(input_trajs)} trajectory...")
-        
-        # embed for trajectories
-        if emb_method == 'keyframe':
-            embs = [TrajectorySelector.keyframe_based_feat(traj) for traj in input_trajs]
-        else:
-            embs = [TrajectorySelector.base_feat(traj) for traj in input_trajs]
-        
-        # select based on algorithms on embedded trajectories
-        if k == 0:
-            print("[EDER] k=0, returning empty list.")
-            return []
-        elif score_method == "dpp":  # greedy DPP select
-            embs = np.array(embs)
-            embs = (embs - embs.mean(axis=0, keepdims=True)) / (embs.std(axis=0, keepdims=True) + 1e-8)  # normalize
-            L = embs @ embs.T
-            selected_idxs = TrajectorySelector.greedy_dpp_select(L, k)
-        elif score_method == "ffs":  # farthest first select
-            selected_idxs = TrajectorySelector.farthest_first_select(np.array(embs), k)
-        else:                     # random choose
-            selected_idxs = random.sample(range(len(input_trajs)), k)
-
-        selected_trajs = [input_trajs[i] for i in selected_idxs]
-        return selected_trajs
-
-
-    @staticmethod
-    def base_feat(traj: dict) -> np.ndarray:
-        """
-        embedding for single trajectory based on means and stds only.
-        """
-        obs = np.array(traj['observations'])
-        if obs.ndim == 3 and obs.shape[1] == 1:
-            obs = obs[:,0,:]
-        mean = obs.mean(axis=0)
-        std = obs.std(axis=0)
-        return np.concatenate([mean, std], axis=0)
-
-    @staticmethod
-    def keyframe_based_feat(traj: dict) -> np.ndarray:
-        """
-        embedding for single trajectory based on key frames.
-        """
-        obs = np.array(traj['observations'])
-        if obs.ndim == 3 and obs.shape[1] == 1:
-            obs = obs[:,0,:] 
-        
-        changes = np.linalg.norm(obs[1:] - obs[:-1], axis=1)
-        threshold = np.percentile(changes, 75)
-        key_frames = obs[1:][changes > threshold]
-
-        if len(key_frames) > 0:
-            # use key frames
-            event_feature = np.concatenate([
-                key_frames.mean(axis=0),
-                key_frames.std(axis=0),
-                [len(key_frames)]
-            ])
-        else:
-            # no key frames, use whole traj
-            event_feature = np.concatenate([obs.mean(axis=0), obs.std(axis=0), [0]])
-
-        return event_feature
-
-    # ---- Farthest-first (fast, scalable) ----
-    def farthest_first_select(embeddings: np.ndarray, k: int):
-        N = embeddings.shape[0]
-        if k >= N:
-            return np.arange(N).tolist()
-        selected = [np.random.randint(0, N)]
-        dists = np.linalg.norm(embeddings - embeddings[selected[0]], axis=1)
-        for _ in range(k-1):
-            idx = np.argmax(dists)
-            selected.append(int(idx))
-            newd = np.linalg.norm(embeddings - embeddings[idx], axis=1)
-            dists = np.minimum(dists, newd)
-        return selected
-
-    # ---- Greedy k-DPP (approx) ----
-    def greedy_dpp_select(L: np.ndarray, k: int):
-        """
-        Greedy k-DPP(determinantal point process) selection based on marginal gains. L is PSD kernel (N x N).
-        Returns list of selected indices (length k).
-        Note: O(k * N^3) in worst-case (uses determinant), but ok for modest N (~few hundreds).
-        For large N use farthest_first_select or Nystrom approximations.
-        """
-        N = L.shape[0]
-        selected = []
-        remaining = set(range(N))
-        # cache submatrix for determinant computation (simple)
-        for _ in range(min(k, N)):
-            best_idx, best_gain = None, -1.0
-            for i in remaining:
-                cand = selected + [i]
-                subL = L[np.ix_(cand, cand)]
-                # use slogdet for stability
-                sign, ld = np.linalg.slogdet(subL + 1e-8 * np.eye(len(cand)))
-                gain = ld if sign > 0 else -1e9
-                if gain > best_gain:
-                    best_gain = gain
-                    best_idx = i
-            if best_idx is None:
-                break
-            selected.append(best_idx)
-            remaining.remove(best_idx)
-        return selected

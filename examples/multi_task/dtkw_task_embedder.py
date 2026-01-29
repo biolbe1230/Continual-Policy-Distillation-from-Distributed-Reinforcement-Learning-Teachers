@@ -15,8 +15,7 @@ from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.rl import OnPolicyTrainingConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import WorkerPPOConfig
-from metaworld_algorithms.mt25_forward import TestRun
-# from metaworld_algorithms.test_run import TestRun
+from metaworld_algorithms.distill_run import TestRun
 from metaworld_algorithms.rl.algorithms import DTKWConfig, TEConfig
 from metaworld_algorithms.config.rl import KickstartConfig
 
@@ -36,9 +35,9 @@ def main() -> None:
         seed=args.seed,
         data_dir=args.data_dir,
         mt25_only=False,
-        rounds =16,
+        rounds =8,
         env=MetaworldConfig(
-            env_id="MT50",
+            env_id="MT25",
             terminate_on_success=True,
             use_one_hot=False,
         ),
@@ -50,7 +49,7 @@ def main() -> None:
             seq_len = 500,
             act_dim = 4,
             temperature= 0.1,
-            batch_size= 32,
+            batch_size= 16,
             policy_config=TaskEmbedderConfig(
                 embedding_dim=16,
                 network_config=SwitchTransformerBlockConfig(dim=128, use_aux_loss=True, causal= False, layer_norm_exp=False),
@@ -64,7 +63,7 @@ def main() -> None:
             policy_config=SeqTransformerPolicyConfig(
                 network_config=SwitchTransformerBlockConfig(
                     dim=256, use_aux_loss=True, 
-                    num_experts=4,causal= True, 
+                    num_experts=8,causal= True, 
                     mult=4, layer_norm_exp=False
                 ),
                 block_depth=5,
@@ -77,6 +76,7 @@ def main() -> None:
             use_one_hot = False,
             use_action =False,
             use_demo = False,
+            use_trac = False,
             use_te = True,
             use_tanh = False,
             moe_vis = False,
@@ -110,9 +110,9 @@ def main() -> None:
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         distill_batch_size=128,
-        num_steps=2048*2,
+        num_steps=2048*16,
         # ewc params
-        use_ewc=False,
+        use_ewc=True,
         ewc_lambda=10000,
         num_fisher_samples=1000,
         # replay params

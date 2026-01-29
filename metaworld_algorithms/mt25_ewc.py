@@ -27,7 +27,7 @@ from metaworld_algorithms.config.rl import (
     AlgorithmConfig,
 )
 from metaworld_algorithms.config.networks import SeqTransformerPolicyConfig,ContextTransformerConfig,DecisionTransformerConfig
-from metaworld_algorithms.types import CheckpointMetadata, GymVectorEnv, METAWORLD_ENV_NAMES
+from metaworld_algorithms.types import CheckpointMetadata, GymVectorEnv, TrajectorySelector, METAWORLD_ENV_NAMES
 from metaworld_algorithms.rl.algorithms import (
     get_algorithm_for_config, 
     Algorithm, 
@@ -884,7 +884,7 @@ class TestRun:
         gate_scores = gating_buffer["gate_scores"]
         num_experts_to_add = new_num_experts - old_num_experts
         
-        return gating_buffer;
+        return gating_buffer
         
         # 在最后一维（专家维度）后面补零
         pad_shape = gate_scores.shape[:-1] + (num_experts_to_add,)
@@ -895,113 +895,3 @@ class TestRun:
             "observations": gating_buffer["observations"],
             "gate_scores": expanded_gate_scores
         }
-
-@dataclass
-class TrajectorySelector:
-    def select_topk_trajs(input_trajs: List[dict], k: int, score_method: str="", emb_method: str="base") -> List[dict]:
-        # print(f"[EDER] Building features for {len(input_trajs)} trajectory...")
-        
-        # embed for trajectories
-        if emb_method == 'keyframe':
-            embs = [TrajectorySelector.keyframe_based_feat(traj) for traj in input_trajs]
-        else:
-            embs = [TrajectorySelector.base_feat(traj) for traj in input_trajs]
-        
-        # select based on algorithms on embedded trajectories
-        if k == 0:
-            print("[EDER] k=0, returning empty list.")
-            return []
-        elif score_method == "dpp":  # greedy DPP select
-            embs = np.array(embs)
-            embs = (embs - embs.mean(axis=0, keepdims=True)) / (embs.std(axis=0, keepdims=True) + 1e-8)  # normalize
-            L = embs @ embs.T
-            selected_idxs = TrajectorySelector.greedy_dpp_select(L, k)
-        elif score_method == "ffs":  # farthest first select
-            selected_idxs = TrajectorySelector.farthest_first_select(np.array(embs), k)
-        else:                     # random choose
-            selected_idxs = random.sample(range(len(input_trajs)), k)
-
-        selected_trajs = [input_trajs[i] for i in selected_idxs]
-        return selected_trajs
-
-
-    @staticmethod
-    def base_feat(traj: dict) -> np.ndarray:
-        """
-        embedding for single trajectory based on means and stds only.
-        """
-        obs = np.array(traj['observations'])
-        if obs.ndim == 3 and obs.shape[1] == 1:
-            obs = obs[:,0,:]
-        mean = obs.mean(axis=0)
-        std = obs.std(axis=0)
-        return np.concatenate([mean, std], axis=0)
-
-    @staticmethod
-    def keyframe_based_feat(traj: dict) -> np.ndarray:
-        """
-        embedding for single trajectory based on key frames.
-        """
-        obs = np.array(traj['observations'])
-        if obs.ndim == 3 and obs.shape[1] == 1:
-            obs = obs[:,0,:] 
-        
-        changes = np.linalg.norm(obs[1:] - obs[:-1], axis=1)
-        threshold = np.percentile(changes, 75)
-        key_frames = obs[1:][changes > threshold]
-
-        if len(key_frames) > 0:
-            # use key frames
-            event_feature = np.concatenate([
-                key_frames.mean(axis=0),
-                key_frames.std(axis=0),
-                [len(key_frames)]
-            ])
-        else:
-            # no key frames, use whole traj
-            event_feature = np.concatenate([obs.mean(axis=0), obs.std(axis=0), [0]])
-
-        return event_feature
-
-    # ---- Farthest-first (fast, scalable) ----
-    def farthest_first_select(embeddings: np.ndarray, k: int):
-        N = embeddings.shape[0]
-        if k >= N:
-            return np.arange(N).tolist()
-        selected = [np.random.randint(0, N)]
-        dists = np.linalg.norm(embeddings - embeddings[selected[0]], axis=1)
-        for _ in range(k-1):
-            idx = np.argmax(dists)
-            selected.append(int(idx))
-            newd = np.linalg.norm(embeddings - embeddings[idx], axis=1)
-            dists = np.minimum(dists, newd)
-        return selected
-
-    # ---- Greedy k-DPP (approx) ----
-    def greedy_dpp_select(L: np.ndarray, k: int):
-        """
-        Greedy k-DPP(determinantal point process) selection based on marginal gains. L is PSD kernel (N x N).
-        Returns list of selected indices (length k).
-        Note: O(k * N^3) in worst-case (uses determinant), but ok for modest N (~few hundreds).
-        For large N use farthest_first_select or Nystrom approximations.
-        """
-        N = L.shape[0]
-        selected = []
-        remaining = set(range(N))
-        # cache submatrix for determinant computation (simple)
-        for _ in range(min(k, N)):
-            best_idx, best_gain = None, -1.0
-            for i in remaining:
-                cand = selected + [i]
-                subL = L[np.ix_(cand, cand)]
-                # use slogdet for stability
-                sign, ld = np.linalg.slogdet(subL + 1e-8 * np.eye(len(cand)))
-                gain = ld if sign > 0 else -1e9
-                if gain > best_gain:
-                    best_gain = gain
-                    best_idx = i
-            if best_idx is None:
-                break
-            selected.append(best_idx)
-            remaining.remove(best_idx)
-        return selected

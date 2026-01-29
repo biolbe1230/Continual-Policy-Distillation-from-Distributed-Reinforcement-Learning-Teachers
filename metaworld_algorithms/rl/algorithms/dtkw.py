@@ -36,18 +36,14 @@ from metaworld_algorithms.config.networks import (
     DistillTransformerPolicyConfig,
     SeqTransformerPolicyConfig,
     ContinuousActionPolicyConfig,
-    ContextTransformerConfig,
     DecisionTransformerConfig,
-    SeqMOOREPolicyConfig,
 )
 from metaworld_algorithms.config.rl import AlgorithmConfig
 from metaworld_algorithms.rl.networks import (
     DistillTransformerPolicy, 
     SeqTransformerPolicy,
     ContinuousActionPolicy,
-    ContextTransformer,
     DecisionTransformer,
-    SeqMOOREPolicy,
 )
 from metaworld_algorithms.types import (
     Action,
@@ -312,53 +308,6 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
                 print("use task embed")
                 dummy_obs = jnp.concatenate([dummy_obs, jnp.zeros((config.num_tasks,config.te_len))], axis=-1)
             # print(dummy_obs.shape)
-        elif isinstance(config.policy_config, SeqMOOREPolicyConfig):
-            policy_net = SeqMOOREPolicy(
-                action_dim=env_config.action_space.shape[0],
-                config = config.policy_config,
-                hidden_dim=config.hidden_size,
-                seq_len = config.seq_len,
-            )
-            if config.use_te == True:
-                print("use task embed")
-                dummy_obs = jnp.concatenate([dummy_obs, jnp.zeros((config.num_tasks,config.te_len))], axis=-1)
-            # print(dummy_obs.shape)
-        elif isinstance(config.policy_config, ContextTransformerConfig):
-            policy_net = ContextTransformer(
-                    action_dim=env_config.action_space.shape[0],
-                    config=config.policy_config,
-                    hidden_dim=config.hidden_size,
-                    seq_len=config.seq_len,
-                    max_num_tasks=config.num_tasks,  # 根据你的配置调整
-                )
-            batch_size = 128
-            context_len = config.policy_config.context_len
-            state_dim = env_config.observation_space.shape[0]
-            # 创建 task_ids 的dummy输入
-
-            dummy_task_ids = jnp.zeros((batch_size,), dtype=jnp.int32)
-            if config.use_te:
-                print("using task embed")
-                dummy_states = jnp.zeros((batch_size, context_len, state_dim + config.te_len), dtype=jnp.float32)
-            else:
-                dummy_states = jnp.zeros((batch_size, context_len, state_dim), dtype=jnp.float32)
-            
-            # 初始化参数（注意：ContextTransformer需要task_ids作为输入）
-            params = policy_net.init(
-                policy_init_key,
-                x=dummy_states,
-                task_ids=dummy_task_ids,
-            )['params']
-
-            optimizer = optax.adam(learning_rate=config.learning_rate)
-            if config.use_trac:
-                optimizer = start_trac(optimizer)
-
-            policy = TrainState.create(
-                apply_fn=policy_net.apply,
-                params=params,
-                tx=optimizer,
-            )
         elif isinstance(config.policy_config, DecisionTransformerConfig):
             policy_net = DecisionTransformer(
                 state_dim=env_config.observation_space.shape[0],
@@ -512,7 +461,7 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
             return pred_action
         
         
-        elif self.policy_kind != "SeqTransformerPolicy" and self.policy_kind != "SeqMOOREPolicy" and self.policy_kind != "ContextTransformer":
+        elif self.policy_kind != "SeqTransformerPolicy":
             # print("isn't a sequential model, use normal eval")
             return jax.device_get(_eval_action(self.policy, observations))
         
@@ -593,17 +542,6 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
         model_input = jnp.stack(batch_input, axis=0)
         # print(model_input.shape)
 
-        if self.policy_kind == "ContextTransformer":
-            # 为每个环境分配 task id，形状为 (batch,)
-            num_envs = int(self.stats['current_test_envs'])
-            task_ids = jnp.arange(num_envs, dtype=jnp.int32)
-            # print(task_ids.shape)
-            # 调用 ContextTransformer 的 apply_fn 获取动作预测（返回值通常是 (action_preds, aux_info)）
-            action_preds = _eval_ct_action(self.policy, model_input, task_ids)
-            actions_np = jax.device_get(action_preds)
-            self.stats['last_action'] = actions_np
-            return actions_np
-        
         if self.use_tanh:
             actions = _eval_action_tanh(self.policy, model_input)
         else:

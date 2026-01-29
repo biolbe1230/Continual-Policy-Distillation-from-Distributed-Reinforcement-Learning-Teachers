@@ -7,9 +7,7 @@ from .nn import (
     NeuralNetworkConfig,
     RecurrentNeuralNetworkConfig,
     VanillaNetworkConfig,
-    TransformerMoEConfig,
     SwitchTransformerBlockConfig,
-    NoiseBlockMoEConfig,
 )
 import jax.numpy as jnp
 from flax.linen.initializers import lecun_normal, zeros
@@ -128,32 +126,6 @@ class SeqTransformerPolicyConfig():
 
 
 @dataclass(frozen=True)
-class ContextTransformerConfig():
-    
-    # 模块输出维度
-    h_dim: int = 128
-    context_len: int = 20
-    n_heads: int = 4
-    block_depth: int = 3  # switch transformer blocks 堆叠数量
-    network_config: SwitchTransformerBlockConfig = SwitchTransformerBlockConfig()
-    use_action_tanh: bool = False
-
-    block_depth: int = 3  # switch transformer blocks 堆叠数量
-    
-    network_config: SwitchTransformerBlockConfig = SwitchTransformerBlockConfig()
-
-    kernel_init: Initializer | None = Initializer.HE_UNIFORM
-    bias_init: Initializer | None = Initializer.ZEROS
-
-    log_std_min: float | None = -20.0
-    """The minimum possible log standard deviation for each action distribution."""
-
-    log_std_max: float | None = 2.0
-    """The maximum possible log standard deviation for each action distribution."""
-    use_tanh : bool = False
-    prompt_num: int = 5
-
-@dataclass(frozen=True)
 class DecisionTransformerConfig():
     
     # 模块输出维度
@@ -170,26 +142,6 @@ class DecisionTransformerConfig():
     block_depth: int = 3  # switch transformer blocks 堆叠数量
     network_config: SwitchTransformerBlockConfig = SwitchTransformerBlockConfig()
     use_action_tanh: bool = False
-
-@dataclass(frozen=True)
-class SeqMOOREPolicyConfig():
-    network_config: SwitchTransformerBlockConfig = SwitchTransformerBlockConfig()
-
-    kernel_init: Initializer | None = Initializer.HE_UNIFORM
-    bias_init: Initializer | None = Initializer.ZEROS
-
-    std_type: StdType = StdType.MLP_HEAD
-
-    log_std_min: float | None = -20.0
-    """The minimum possible log standard deviation for each action distribution."""
-
-    log_std_max: float | None = 2.0
-    """The maximum possible log standard deviation for each action distribution."""
-    use_tanh: bool = False
-
-    use_te: bool = True
-
-    block_depth: int = 3
 
 
 @dataclass(frozen=True)

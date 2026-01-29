@@ -15,8 +15,7 @@ from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.rl import OnPolicyTrainingConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import WorkerPPOConfig
-from metaworld_algorithms.test_run2 import TestRun
-# from metaworld_algorithms.test_run import TestRun
+from metaworld_algorithms.distill_run import TestRun
 from metaworld_algorithms.rl.algorithms import DTKWConfig, TEConfig
 from metaworld_algorithms.config.rl import KickstartConfig
 
@@ -36,7 +35,7 @@ def main() -> None:
         seed=args.seed,
         data_dir=args.data_dir,
         mt25_only=False,
-        rounds = 7,
+        rounds =8,
         env=MetaworldConfig(
             env_id="MT25",
             terminate_on_success=True,
@@ -59,7 +58,7 @@ def main() -> None:
         ),
         central_algorithm_config = DTKWConfig(
             num_tasks=1,
-            learning_rate=7e-5,
+            learning_rate=1e-4,
             distill_loss = "pureMSE",
             policy_config=SeqTransformerPolicyConfig(
                 network_config=SwitchTransformerBlockConfig(
@@ -71,12 +70,13 @@ def main() -> None:
                 use_tanh = False,
             ),
             hidden_size= 256,
-            distill_num_epochs = 3,
+            distill_num_epochs = 2,
             seq_len = 20,
-            test_envs = 25,
+            test_envs = 50,
             use_one_hot = False,
             use_action =False,
             use_demo = False,
+            use_trac = False,
             use_te = True,
             use_tanh = False,
             moe_vis = False,
@@ -110,10 +110,10 @@ def main() -> None:
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         distill_batch_size=128,
-        num_steps=2048*32,
+        num_steps=2048*16,
         # ewc params
-        use_ewc=False,
-        ewc_lambda=20000,
+        use_ewc=True,
+        ewc_lambda=10000,
         num_fisher_samples=1000,
         # replay params
         use_replay=True,

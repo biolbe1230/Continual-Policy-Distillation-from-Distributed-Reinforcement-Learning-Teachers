@@ -176,24 +176,6 @@ class SwitchTransformerBlockConfig(NeuralNetworkConfig):
     dropout_rate: float = 0.05
     layer_norm_exp: bool = False
 
-@dataclass(frozen=True, kw_only=True)
-class SwitchTransformerBlockConfig2(NeuralNetworkConfig):
-    # 模块输出维度
-    dim: int = 256
-    # 每块专家数量
-    num_experts: int = 8
-    # 多头注意力头数
-    num_heads: int = 4
-    # 门控网络峰值
-    capacity_factor: float = 1.0
-    # 前馈网络扩展倍数
-    mult: int = 4
-    # 是否使用辅助损失
-    use_aux_loss: bool = False
-    # 是否启用causal
-    causal: bool = True
-    dropout_rate: float = 0.05
-    layer_norm_exp: bool = False
 
 @dataclass(frozen=True, kw_only=True)
 class CBPSwitchTransformerBlockConfig(NeuralNetworkConfig):
@@ -213,11 +195,6 @@ class CBPSwitchTransformerBlockConfig(NeuralNetworkConfig):
     causal: bool = True
     dropout_rate: float = 0.05
 
-@dataclass(frozen=True, kw_only=True)
-class WrapperSwitchTransformerConfig(NeuralNetworkConfig):
-    block_depth: int = 3
-    hidden_dim: int = 128
-
 
 @dataclass(frozen=True, kw_only=True)
 class TransformerMoEConfig:
@@ -233,33 +210,3 @@ class TransformerMoEConfig:
     dropout_rate: float = 0.1
     use_aux_loss: bool = False
     aux_loss_weight: float = 0.01
-
-
-@dataclass(frozen=True, kw_only=True)
-class DT_BlockConfig(NeuralNetworkConfig):
-    """Configuration for DT Block"""
-    h_dim: int = 128
-    max_T: int = 20
-    n_heads: int = 4
-    drop_p: float = 0.1
-    dtype: Any = jnp.float32
-    deterministic: bool = False if drop_p > 0.0 else True
-    kernel_init: Callable[..., Any] = lecun_normal()
-    bias_init: Callable[..., Any] = zeros
-
-
-
-@dataclass(frozen=True, kw_only=True)
-class NoiseBlockMoEConfig(NeuralNetworkConfig):
-    """Heads' quantity of Attention, must be divisible by x.shape[-1]"""
-    n_heads: int = 4
-    """Experts' quantity in MoE layer"""
-    num_experts: int = 4
-    """Router choices of top_k experts"""
-    top_k: int = 2
-    """ Whether to use shared expert across layers """
-    use_shared_expert: bool = False
-    """ Whether to use conditional router, default False for distillation """
-    cond_router: bool = False
-    """ Whether to use auxiliary loss from MoE router """
-    use_aux_loss: bool = True

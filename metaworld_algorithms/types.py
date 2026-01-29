@@ -122,6 +122,146 @@ class ReplayBufferCheckpoint(TypedDict):
 type GymVectorEnv = gym.vector.AsyncVectorEnv | gym.vector.SyncVectorEnv
 type EnvCheckpoint = list[tuple[str, dict[str, Any]]]
 
+class EnvOneHotEncoder:
+    def __init__(self, env_names: List[str]):
+        """
+        初始化 one-hot 编码器
+        :param env_names: 环境名称列表
+        """
+        self.env_names = list(env_names)
+        self.env2idx: Dict[str, int] = {name: idx for idx, name in enumerate(self.env_names)}
+        self.one_hot_matrix = np.eye(len(self.env_names), dtype=np.float32)
+
+    def encode(self, env_name: str) -> np.ndarray:
+        """获取某个环境的 one-hot 向量"""
+        if env_name not in self.env2idx:
+            raise KeyError(f"环境 {env_name} 不在当前编码器集合中！")
+        return self.one_hot_matrix[self.env2idx[env_name]]
+
+    def decode(self, one_hot: np.ndarray) -> str:
+        """从 one-hot 向量反解为环境名"""
+        idx = int(np.argmax(one_hot))
+        return self.env_names[idx]
+
+    def get_index(self, env_name: str) -> int:
+        """返回环境对应的索引"""
+        return self.env2idx[env_name]
+
+    def __len__(self):
+        return len(self.env_names)
+
+
+@dataclass
+class TrajectorySelector:
+    def select_topk_trajs(input_trajs: List[dict], k: int, score_method: str="", emb_method: str="base") -> List[dict]:
+        # print(f"[EDER] Building features for {len(input_trajs)} trajectory...")
+        
+        # embed for trajectories
+        if emb_method == 'keyframe':
+            embs = [TrajectorySelector.keyframe_based_feat(traj) for traj in input_trajs]
+        else:
+            embs = [TrajectorySelector.base_feat(traj) for traj in input_trajs]
+        
+        # select based on algorithms on embedded trajectories
+        if k == 0:
+            print("[EDER] k=0, returning empty list.")
+            return []
+        elif score_method == "dpp":  # greedy DPP select
+            embs = np.array(embs)
+            embs = (embs - embs.mean(axis=0, keepdims=True)) / (embs.std(axis=0, keepdims=True) + 1e-8)  # normalize
+            L = embs @ embs.T
+            selected_idxs = TrajectorySelector.greedy_dpp_select(L, k)
+        elif score_method == "ffs":  # farthest first select
+            selected_idxs = TrajectorySelector.farthest_first_select(np.array(embs), k)
+        else:                     # random choose
+            selected_idxs = random.sample(range(len(input_trajs)), k)
+
+        selected_trajs = [input_trajs[i] for i in selected_idxs]
+        return selected_trajs
+
+
+    @staticmethod
+    def base_feat(traj: dict) -> np.ndarray:
+        """
+        embedding for single trajectory based on means and stds only.
+        """
+        obs = np.array(traj['observations'])
+        if obs.ndim == 3 and obs.shape[1] == 1:
+            obs = obs[:,0,:]
+        mean = obs.mean(axis=0)
+        std = obs.std(axis=0)
+        return np.concatenate([mean, std], axis=0)
+
+    @staticmethod
+    def keyframe_based_feat(traj: dict) -> np.ndarray:
+        """
+        embedding for single trajectory based on key frames.
+        """
+        obs = np.array(traj['observations'])
+        if obs.ndim == 3 and obs.shape[1] == 1:
+            obs = obs[:,0,:] 
+        
+        changes = np.linalg.norm(obs[1:] - obs[:-1], axis=1)
+        threshold = np.percentile(changes, 75)
+        key_frames = obs[1:][changes > threshold]
+
+        if len(key_frames) > 0:
+            # use key frames
+            event_feature = np.concatenate([
+                key_frames.mean(axis=0),
+                key_frames.std(axis=0),
+                [len(key_frames)]
+            ])
+        else:
+            # no key frames, use whole traj
+            event_feature = np.concatenate([obs.mean(axis=0), obs.std(axis=0), [0]])
+
+        return event_feature
+
+    # ---- Farthest-first (fast, scalable) ----
+    def farthest_first_select(embeddings: np.ndarray, k: int):
+        N = embeddings.shape[0]
+        if k >= N:
+            return np.arange(N).tolist()
+        selected = [np.random.randint(0, N)]
+        dists = np.linalg.norm(embeddings - embeddings[selected[0]], axis=1)
+        for _ in range(k-1):
+            idx = np.argmax(dists)
+            selected.append(int(idx))
+            newd = np.linalg.norm(embeddings - embeddings[idx], axis=1)
+            dists = np.minimum(dists, newd)
+        return selected
+
+    # ---- Greedy k-DPP (approx) ----
+    def greedy_dpp_select(L: np.ndarray, k: int):
+        """
+        Greedy k-DPP(determinantal point process) selection based on marginal gains. L is PSD kernel (N x N).
+        Returns list of selected indices (length k).
+        Note: O(k * N^3) in worst-case (uses determinant), but ok for modest N (~few hundreds).
+        For large N use farthest_first_select or Nystrom approximations.
+        """
+        N = L.shape[0]
+        selected = []
+        remaining = set(range(N))
+        # cache submatrix for determinant computation (simple)
+        for _ in range(min(k, N)):
+            best_idx, best_gain = None, -1.0
+            for i in remaining:
+                cand = selected + [i]
+                subL = L[np.ix_(cand, cand)]
+                # use slogdet for stability
+                sign, ld = np.linalg.slogdet(subL + 1e-8 * np.eye(len(cand)))
+                gain = ld if sign > 0 else -1e9
+                if gain > best_gain:
+                    best_gain = gain
+                    best_idx = i
+            if best_idx is None:
+                break
+            selected.append(best_idx)
+            remaining.remove(best_idx)
+        return selected
+
+
 METAWORLD_ENV_NAMES = [
     "assembly-peg-v3",
     "basketball-v3",
@@ -174,35 +314,6 @@ METAWORLD_ENV_NAMES = [
     "window-close-v3",
     "window-open-v3",
 ]
-
-
-class EnvOneHotEncoder:
-    def __init__(self, env_names: List[str]):
-        """
-        初始化 one-hot 编码器
-        :param env_names: 环境名称列表
-        """
-        self.env_names = list(env_names)
-        self.env2idx: Dict[str, int] = {name: idx for idx, name in enumerate(self.env_names)}
-        self.one_hot_matrix = np.eye(len(self.env_names), dtype=np.float32)
-
-    def encode(self, env_name: str) -> np.ndarray:
-        """获取某个环境的 one-hot 向量"""
-        if env_name not in self.env2idx:
-            raise KeyError(f"环境 {env_name} 不在当前编码器集合中！")
-        return self.one_hot_matrix[self.env2idx[env_name]]
-
-    def decode(self, one_hot: np.ndarray) -> str:
-        """从 one-hot 向量反解为环境名"""
-        idx = int(np.argmax(one_hot))
-        return self.env_names[idx]
-
-    def get_index(self, env_name: str) -> int:
-        """返回环境对应的索引"""
-        return self.env2idx[env_name]
-
-    def __len__(self):
-        return len(self.env_names)
 
 MT10_V3 = [
     "reach-v3", "push-v3", "pick-place-v3", "door-open-v3",
