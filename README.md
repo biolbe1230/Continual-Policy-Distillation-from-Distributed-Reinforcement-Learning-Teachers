@@ -22,7 +22,7 @@ Our work focuses on a teacher-student training architecture, in which we train s
 
 Check the file tree to find our codes:
 
-```bash
+```
 .
 |__examples
 |  |__multi_task
