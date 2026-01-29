@@ -361,18 +361,18 @@ class TestRun:
         random.seed(self.seed)
         np.random.seed(self.seed)
 
-        wandb.init(
-            # dir=str(self._get_data_dir()),
-            project=self._wandb_project,
-            entity=self._wandb_entity,
-            name=f"Test_{self.seed}",
-            config={
-                "run_name": self.run_name,
-                "seed": self.seed,
-                "env": self.env.env_id,
-                "train": self.central_algorithm_config
-            }
-        )
+        # wandb.init(
+        #     # dir=str(self._get_data_dir()),
+        #     project=self._wandb_project,
+        #     entity=self._wandb_entity,
+        #     name=f"Test_{self.seed}",
+        #     config={
+        #         "run_name": self.run_name,
+        #         "seed": self.seed,
+        #         "env": self.env.env_id,
+        #         "train": self.central_algorithm_config
+        #     }
+        # )
 
         local_time = time.localtime()
         formatted_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
@@ -404,22 +404,6 @@ class TestRun:
         
 
   
-        ###########################
-        #  First Distill process  #
-        ###########################
-        self.task_embed = [jnp.zeros((self.task_embedding_config.policy_config.embedding_dim,)) for _ in range(len(self.workers))]
-
-        # if self.use_te:
-        #     for i in range(self.rounds):
-        #         print(f"\n=== Task Embedding Update Round {i+1}/{self.rounds} ===")
-        #         self.task_embedder, log_dict = self.task_embedder.update(
-        #             accumulated_trajectory,
-        #         )
-
-        # ====== Fist Stage，Learn 10 workers =======
-        # self.test(self.env.env_id, 5) # FIXME: test before distill
-        # self.test("MT10", 5)
-        best_mt10_score = -1.0
         accumulated_dataset, accumulated_trajectory, ewc_dataset = self._collect_workers_data(
             self.workers, sample_env_names
         )
@@ -432,163 +416,8 @@ class TestRun:
                 )
         self.save_task_embedder()
 
+        print("\n=== Finish Training Task Embedder ===")
 
-        if self.mt25_only == False:
-
-            self.central_model = self.central_model.replace(demo_data=demo_data,task_embed=self.task_embed[:10])
-
-
-            for i in range(self.rounds-16):
-                print(f"\n=== MT10 Distillation Update Round {i+1} ===")
-                
-                start = time.time()
-                if isinstance(self.central_algorithm_config.policy_config, ContextTransformerConfig):
-                    self.central_model, log_dict = self.central_model.CTupdate(
-                        accumulated_dataset, # distillation_dataset,
-                        learning_rate=self.central_algorithm_config.learning_rate,
-                        batch_size=self.distill_batch_size,
-                    )
-                elif isinstance(self.central_algorithm_config.policy_config, DecisionTransformerConfig):
-                    self.central_model, log_dict = self.central_model.DTupdate(
-                        accumulated_dataset, # distillation_dataset,
-                        learning_rate=self.central_algorithm_config.learning_rate,
-                        batch_size=self.distill_batch_size,
-                    )
-                else:
-                    self.central_model, log_dict = self.central_model.Sequpdate(
-                        accumulated_dataset,  # distillation_dataset,
-                        learning_rate=self.central_algorithm_config.learning_rate,
-                        batch_size=self.distill_batch_size,
-                    )
-
-
-                mean_success_per_task = self.test("MT10", 10)
-
-                # Saving    
-                current_avg_score = np.mean(list(mean_success_per_task.values()))
-                if current_avg_score > best_mt10_score:
-                    best_mt10_score = current_avg_score
-                    self._save_params(f"{safe_time}_best_ckpt")
-
-                print(f"\nUpdate finish using {time.time() - start}s.")
-                print()
-
-                if self.mt25_only == False:
-                    print("\n=== Loading  MT10 Model for  ===")
-                    self._load_params(f"{safe_time}_best_ckpt")
-                    # self.test("MT10",10)
-
-            if self.mt25_only == False:
-                print("\n=== Loading Best MT10 Model for Stage 2 ===")
-                self._load_params("2025-12-28_12-35-30_best_ckpt")
-                # self._load_params(f"{safe_time}_best_ckpt")
-                self.test("MT10",10)
-
-        old_params = self.central_model.policy.params      
-        old_apply_fn = self.central_model.policy.apply_fn  
-
-        self.central_model = self.central_model.expand_experts(8)
-        self.test("MT10", 10)
-
-
-
-        ###########################
-        #  Second Distill process #
-        ###########################
-        stats = dict(self.central_model.stats)
-        stats['round_step'] = 0
-        self.central_model = self.central_model.replace(stats=stats)
-        best_mt10_score = -1.0
-
-        if self.mt25_only:
-            accumulated_dataset, demo_data2, accumulated_trajectory, _ = self._collect_workers_data(other_workers, sample_env_names)
-            self.central_model = self.central_model.replace(demo_data = demo_data2,task_embed=self.task_embed)
-        else:
-            accumulated_dataset, demo_data2, accumulated_trajectory, _ = self._collect_workers_data(other_workers, sample_env_names)
-            self.central_model = self.central_model.replace(demo_data=demo_data+demo_data2,task_embed=self.task_embed)
-            # accumulated_dataset, demo_data2, accumulated_trajectory, _ = self._collect_workers_data(self.workers, sample_env_names)
-            # self.central_model = self.central_model.replace(demo_data = demo_data2,task_embed=self.task_embed)
-
-
-        # if self.use_te:
-        #     for i in range(self.rounds):
-        #         print(f"\n=== Task Embedding Update Round {i+1}/{self.rounds} ===")
-        #         self.task_embedder, log_dict = self.task_embedder.update(
-        #             accumulated_trajectory,
-        #         )
-        # self.save_task_embedder()
-
-
-        # ====== Second Stage，Learn 15 workers =======
-        
-        for i in range(self.rounds):
-            print(f"\n=== MT25 Distillation Update Round {i+1} ===")
-            start = time.time()
-            if isinstance(self.central_algorithm_config.policy_config, ContextTransformerConfig):
-                self.central_model, log_dict = self.central_model.CTupdate(
-                    accumulated_dataset, # distillation_dataset,
-                    learning_rate=self.central_algorithm_config.learning_rate,
-                    batch_size=self.distill_batch_size,
-                )
-            elif isinstance(self.central_algorithm_config.policy_config, DecisionTransformerConfig):
-                self.central_model, log_dict = self.central_model.DTupdate(
-                    accumulated_dataset, # distillation_dataset,
-                    learning_rate=self.central_algorithm_config.learning_rate,
-                    batch_size=self.distill_batch_size,
-                )
-            else:
-                ewc_to_pass = locals().get("ewc_params", None)
-                self.central_model, log_dict = self.central_model.Sequpdate(
-                        accumulated_dataset, # distillation_dataset,
-                        learning_rate=self.central_algorithm_config.learning_rate,
-                        batch_size=self.distill_batch_size,
-                        old_params=old_params,
-                        old_apply_fn=old_apply_fn
-                    )
-            self.test("MT10", 10)
-            mean_success_per_task = self.test("MT25", 10)
-        
-            # Saving    
-            current_avg_score = np.mean(list(mean_success_per_task.values()))
-            if current_avg_score > best_mt10_score:
-                best_mt10_score = current_avg_score
-                self._save_params(f"{safe_time}_best_mt25_ckpt")
-
-            print(f"\nUpdate finish using {time.time() - start}s.")
-            print()
-
-            # print("\n=== Loading Best MT25 Model===")
-            # self._load_params(f"{safe_time}_best_mt25_ckpt")
-            # self.test("MT25",10)
-
-   
-
-            print(f"\nUpdate finish using {time.time() - start}s.")
-
-
-
-        print("\n=== Loading Best MT25 Model===")
-        self._load_params(f"{safe_time}_best_mt25_ckpt")
-        self.test("MT25",10)
-
-        # 最后评估一次 MT10 来测试留存率
-        env_config = MetaworldConfig(env_id="MT10", terminate_on_success=False, use_one_hot=self.env.use_one_hot)
-
-        env_mt10 = env_config.spawn(seed=self.seed + 42)
-        self.central_model.evaluate(env_mt10, env_config, f"test_MT10_after_distill", num_episodes = 20)
-        env_mt10.close()
-
-
-
-        # 最后评估一次 MT25 来测试整体性能
-        env_config = MetaworldConfig(env_id="MT25", terminate_on_success=False, use_one_hot=self.env.use_one_hot)
-        env_mt25 = env_config.spawn(seed=self.seed + 42)
-        self.central_model.evaluate(env_mt25, env_config, f"test_MT25_after_distill", num_episodes = 20)
-        env_mt25.close()
-
-        local_time = time.localtime()
-        formatted_end_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
-        print(f"\033[0;32mProgram started at: {formatted_time}, ended at: {formatted_end_time}\033[0m")
         
     def test(self, env_id: str = "MT25", num_episodes: int = 10):
         print(f"\n=== Evaluating Central Model on {env_id} for {num_episodes} episodes ===")
