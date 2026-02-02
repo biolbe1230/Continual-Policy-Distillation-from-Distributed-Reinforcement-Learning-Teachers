@@ -4,7 +4,7 @@
 
 ## Brief Introduction
 
-Our work focuses on a teacher-student training architecture, in which we train single-task teacher models in a distributed way, and then sequentially distill them to a central model. 
+Official Repo for our paper [Continual Policy Distillation from Distributed Reinforcement Learning Teachers ](https://arxiv.org/abs/2601.22475). Our work focuses on a teacher-student training architecture, in which we train single-task teacher models in a distributed way, and then sequentially distill them to a central model. 
 
 ## Setup
 
