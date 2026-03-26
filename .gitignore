@@ -205,3 +205,6 @@ robotwin_cache/
 te_final3/
 policy/DCL/
 MUJOCO_LOG.TXT
+
+# Nested git repos (not tracked)
+RoboTwin/
