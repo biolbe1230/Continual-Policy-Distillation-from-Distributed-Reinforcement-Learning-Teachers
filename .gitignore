@@ -199,3 +199,9 @@ img2/
 *.sh
 plot2.py
 plot3.py
+# ---- Local data / checkpoint folders ----
+robotwin_ckpts/
+robotwin_cache/
+te_final3/
+policy/DCL/
+MUJOCO_LOG.TXT
