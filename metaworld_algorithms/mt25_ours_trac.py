@@ -26,7 +26,7 @@ from gymnasium.vector.vector_env import AutoresetMode
 from metaworld_algorithms.config.rl import (
     AlgorithmConfig,
 )
-from metaworld_algorithms.config.networks import SeqTransformerPolicyConfig,ContextTransformerConfig,DecisionTransformerConfig
+from metaworld_algorithms.config.networks import SeqTransformerPolicyConfig
 from metaworld_algorithms.types import CheckpointMetadata, GymVectorEnv, TrajectorySelector, METAWORLD_ENV_NAMES
 from metaworld_algorithms.rl.algorithms import (
     get_algorithm_for_config, 
@@ -103,7 +103,7 @@ class TestRun:
             print(f"\033[1;33mAttempting to load pretrained Task Embedder parameters...\033[0m")
             try:
                 checkpointer = PyTreeCheckpointer()
-                load_path = f"/tmp/te_final3"
+                load_path = f"./te_final3"
                 loaded_params = checkpointer.restore(load_path)
                 task_embedder.params = loaded_params
                 new_opt_state = task_embedder.tx.init(loaded_params)

@@ -5,7 +5,7 @@ import jax.numpy as jnp
 from flax import linen
 from flax.linen.initializers import lecun_normal, zeros
 from typing import Any, Callable, Optional
-from metaworld_algorithms.config.nn import NeuralNetworkConfig, DT_BlockConfig
+from metaworld_algorithms.config.nn import NeuralNetworkConfig
 
 @dataclasses.dataclass
 class FeedForwardModel:
@@ -81,7 +81,6 @@ class MaskedCausalAttention(linen.Module):
 
 
 class DT_Block(linen.Module):
-    config : DT_BlockConfig
 
     @linen.compact
     def __call__(self, src: jnp.ndarray) -> jnp.ndarray:

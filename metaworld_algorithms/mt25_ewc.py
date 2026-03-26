@@ -26,7 +26,7 @@ from gymnasium.vector.vector_env import AutoresetMode
 from metaworld_algorithms.config.rl import (
     AlgorithmConfig,
 )
-from metaworld_algorithms.config.networks import SeqTransformerPolicyConfig,ContextTransformerConfig,DecisionTransformerConfig
+from metaworld_algorithms.config.networks import SeqTransformerPolicyConfig
 from metaworld_algorithms.types import CheckpointMetadata, GymVectorEnv, TrajectorySelector, METAWORLD_ENV_NAMES
 from metaworld_algorithms.rl.algorithms import (
     get_algorithm_for_config, 
@@ -103,7 +103,7 @@ class TestRun:
             print(f"\033[1;33mAttempting to load pretrained Task Embedder parameters...\033[0m")
             try:
                 checkpointer = PyTreeCheckpointer()
-                load_path = f"/tmp/te_final3"
+                load_path = f"./te_final3"
                 loaded_params = checkpointer.restore(load_path)
                 task_embedder.params = loaded_params
                 new_opt_state = task_embedder.tx.init(loaded_params)
@@ -285,7 +285,7 @@ class TestRun:
             print(f"\033[1;36m[Info] 待保存参 数的总大小: {total_mb:.2f} MB (约 {total_gb:.4f} GB)\033[0m")
 
             # 只保存核心的模型参数 (PyTree)
-            checkpoint_path = f"/tmp/te_final3"
+            checkpoint_path = f"./te_final3"
             if os.path.exists(checkpoint_path):
                 print(f"\033[1;33mWarning: 路径 {checkpoint_path} 已存在，将执行覆盖。\033[0m")
                 # 递归删除已存在的目录

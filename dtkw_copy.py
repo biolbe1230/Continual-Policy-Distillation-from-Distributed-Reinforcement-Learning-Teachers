@@ -29,7 +29,7 @@ from metaworld_algorithms.config.networks import (
     DistillTransformerPolicyConfig,
     SeqTransformerPolicyConfig,
     ContinuousActionPolicyConfig,
-    ContextTransformerConfig,
+
 )
 from metaworld_algorithms.config.rl import AlgorithmConfig
 from metaworld_algorithms.rl.networks import (
@@ -233,45 +233,14 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
             print(dummy_obs.shape)
             if config.use_action == True:
                 dummy_obs = jnp.concatenate([dummy_obs, dummy_action], axis=-1)
-        elif isinstance(config.policy_config, ContextTransformerConfig):
-            policy_net = ContextTransformer(
-                state_dim=env_config.observation_space.shape[0],
-                act_dim=env_config.action_space.shape[0],
-                config = config.policy_config,
-            )
-            batch_size = config.num_tasks
-            context_len = config.policy_config.context_len
-            if config.use_one_hot:
-                state_dim = env_config.observation_space.shape[0] -config.test_envs
-            else:
-                state_dim = env_config.observation_space.shape[0]
-            act_dim = env_config.action_space.shape[0]
-            dummy_states = jnp.zeros((batch_size, context_len, state_dim), dtype=jnp.float32)
-            dummy_actions = jnp.zeros((batch_size, context_len, act_dim), dtype=jnp.float32)
-            dummy_returns_to_go = jnp.zeros((batch_size, context_len, 1), dtype=jnp.float32)
-            dummy_timesteps = jnp.zeros((batch_size, context_len), dtype=jnp.int32)
-            params = policy_net.init(
-                policy_init_key,
-                timesteps=dummy_timesteps,
-                states=dummy_states,
-                actions=dummy_actions,
-                returns_to_go=dummy_returns_to_go
-            )['params']
-            policy = TrainState.create(
-                apply_fn=policy_net.apply,
-                params=params,
-                tx=optax.adam(learning_rate=config.learning_rate),
-            )
-            print("here")
         else:
             raise ValueError("Unsupported policy config type.")
 
-        if not isinstance(config.policy_config, ContextTransformerConfig):
-            policy = TrainState.create(
-                apply_fn=policy_net.apply,
-                params=policy_net.init(policy_init_key, dummy_obs),
-                tx=optax.adam(learning_rate=config.learning_rate),
-            )        
+        policy = TrainState.create(
+            apply_fn=policy_net.apply,
+            params=policy_net.init(policy_init_key, dummy_obs),
+            tx=optax.adam(learning_rate=config.learning_rate),
+        )        
 
         histories = [deque(maxlen=config.seq_len) for _ in range(config.test_envs)]
         action_histories = [deque(maxlen=config.seq_len) for _ in range(config.test_envs)]

@@ -77,7 +77,6 @@ dependencies:
       - matplotlib==3.10.7
       - mdurl==0.1.2
       - metaworld==3.0.0
-      - metaworld-algorithms==0.1.0
       - ml-dtypes==0.5.3
       - moviepy==2.2.1
       - msgpack==1.1.1
@@ -151,4 +150,4 @@ dependencies:
       - wcwidth==0.2.13
       - wrapt==1.17.3
       - zipp==3.23.0
-prefix: /zfsauton2/home/wentsec/gpu14/anaconda3/envs/metaworld
+

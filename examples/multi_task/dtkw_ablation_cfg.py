@@ -9,8 +9,8 @@ from pathlib import Path
 import tyro
 
 from metaworld_algorithms.config.networks import ContinuousActionPolicyConfig,TaskEmbedderConfig
-from metaworld_algorithms.config.nn import VanillaNetworkConfig, SwitchTransformerBlockConfig, DT_BlockConfig
-from metaworld_algorithms.config.networks import DistillTransformerPolicyConfig, ContinuousActionPolicyConfig, SeqTransformerPolicyConfig, ContextTransformerConfig, DecisionTransformerConfig
+from metaworld_algorithms.config.nn import VanillaNetworkConfig, SwitchTransformerBlockConfig
+from metaworld_algorithms.config.networks import DistillTransformerPolicyConfig, ContinuousActionPolicyConfig, SeqTransformerPolicyConfig
 from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.rl import OnPolicyTrainingConfig
 from metaworld_algorithms.envs import MetaworldConfig
@@ -35,7 +35,7 @@ def main() -> None:
         seed=args.seed,
         data_dir=args.data_dir,
         mt25_only=False,
-        rounds = 2,
+        rounds = 8,
         env=MetaworldConfig(
             env_id="MT25",
             terminate_on_success=True,
@@ -70,7 +70,7 @@ def main() -> None:
                 use_tanh = False,
             ),
             hidden_size= 256,
-            distill_num_epochs = 3,
+            distill_num_epochs = 2,
             seq_len = 20,
             test_envs = 25,
             use_one_hot = False,
@@ -109,9 +109,9 @@ def main() -> None:
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         distill_batch_size=128,
-        num_steps=2048*2,
+        num_steps=2048*16,
         # ewc params
-        use_ewc=True,
+        use_ewc=False,
         ewc_lambda=10000,
         num_fisher_samples=1000,
         # replay params

@@ -36,8 +36,7 @@ def get_nn_arch_for_config(
         return SwitchTransformerBlock
     # elif type(config) is metaworld_algorithms.config.nn.SwitchTransformerBlockConfig2:
     #     return SwitchTransformerBlock2
-    elif type(config) is metaworld_algorithms.config.nn.DT_BlockConfig:
-        return DT_Block
+
     elif type(config) is metaworld_algorithms.config.nn.CBPSwitchTransformerBlockConfig:
         return CBPSwitchTransformerBlock
     else:

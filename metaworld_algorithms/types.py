@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from typing import Any, NamedTuple, Protocol, TypedDict
 
 import gymnasium as gym

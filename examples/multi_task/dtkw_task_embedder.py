@@ -9,8 +9,8 @@ from pathlib import Path
 import tyro
 
 from metaworld_algorithms.config.networks import ContinuousActionPolicyConfig,TaskEmbedderConfig
-from metaworld_algorithms.config.nn import VanillaNetworkConfig, SwitchTransformerBlockConfig, DT_BlockConfig
-from metaworld_algorithms.config.networks import DistillTransformerPolicyConfig, ContinuousActionPolicyConfig, SeqTransformerPolicyConfig, ContextTransformerConfig, DecisionTransformerConfig
+from metaworld_algorithms.config.nn import VanillaNetworkConfig, SwitchTransformerBlockConfig, 
+from metaworld_algorithms.config.networks import ContinuousActionPolicyConfig, SeqTransformerPolicyConfig
 from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.rl import OnPolicyTrainingConfig
 from metaworld_algorithms.envs import MetaworldConfig

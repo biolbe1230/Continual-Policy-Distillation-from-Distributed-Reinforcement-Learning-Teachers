@@ -30,7 +30,7 @@ from gymnasium.wrappers import RecordVideo
 from metaworld_algorithms.config.rl import (
     AlgorithmConfig,
 )
-from metaworld_algorithms.config.networks import SeqTransformerPolicyConfig,ContextTransformerConfig,DecisionTransformerConfig
+from metaworld_algorithms.config.networks import SeqTransformerPolicyConfig
 from metaworld_algorithms.types import CheckpointMetadata, GymVectorEnv, METAWORLD_ENV_NAMES
 from metaworld_algorithms.rl.algorithms import (
     get_algorithm_for_config, 

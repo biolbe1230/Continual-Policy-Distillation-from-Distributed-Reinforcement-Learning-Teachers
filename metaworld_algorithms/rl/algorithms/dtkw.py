@@ -25,7 +25,10 @@ import numpy.typing as npt
 from flax import struct
 from flax.core import FrozenDict
 from collections.abc import Callable
-from trac_optimizer.experimental.jax.trac import start_trac
+try:
+    from trac_optimizer.experimental.jax.trac import start_trac
+except ImportError:
+    start_trac = None  # trac_optimizer not installed; use_trac must remain False
 
 from flax.training.train_state import TrainState
 from jaxtyping import Array, Float, PRNGKeyArray, PyTree
@@ -43,7 +46,6 @@ from metaworld_algorithms.rl.networks import (
     DistillTransformerPolicy, 
     SeqTransformerPolicy,
     ContinuousActionPolicy,
-    DecisionTransformer,
 )
 from metaworld_algorithms.types import (
     Action,

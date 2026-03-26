@@ -5,7 +5,7 @@ import jax.numpy as jnp
 from jax.debug import print as jprint
 from typing import Optional, Tuple, Dict, Any
 from metaworld_algorithms.config.utils import Activation, Initializer
-from metaworld_algorithms.config.nn import CBPSwitchTransformerBlockConfig, WrapperSwitchTransformerConfig
+from metaworld_algorithms.config.nn import CBPSwitchTransformerBlockConfig
 from metaworld_algorithms.nn.utils import name_prefix
 from metaworld_algorithms.config.envs import EnvConfig
 import math
@@ -608,44 +608,3 @@ class CBPSwitchTransformerBlock(nn.Module):
         
         x = x + moe_output
         return x, aux_loss, expert_assignments, expert_probs
-
-class WrapperSwitchTransformer(nn.Module):
-    config: WrapperSwitchTransformerConfig
-    head_dim: int
-    head_kernel_init: Callable | None = None
-    head_bias_init: Callable | None = None
-    activate_last: bool = False
-    use_layer_norm: bool = True
-    activation_fn: Callable[[jax.typing.ArrayLike], jax.Array] = jax.nn.gelu
-
-    def setup(self):
-        self.embed = nn.Dense(
-            self.config.hidden_dim,
-            kernel_init=nn.initializers.he_normal(),
-            bias_init=nn.initializers.zeros,
-            use_bias=True,
-        )
-        self.layers = [
-            SwitchTransformerBlock(
-                SwitchTransformerBlockConfig(dim=self.config.hidden_dim)
-            ) for _ in range(self.config.block_depth)
-        ]
-        self.layer_norm = nn.LayerNorm()
-
-    def __call__(self, x: jax.Array):
-        x = self.embed(x)
-        for layer in self.layers:
-            # Note: During training, ensure mutable=['cbp'] is passed to apply
-            x, _ = layer(x, deterministic=True, use_aux_loss=False)
-        if self.use_layer_norm:
-            x = self.layer_norm(x)
-        last_out = nn.Dense(
-            self.head_dim,
-            name=f"layer_{self.depth if hasattr(self, 'depth') else 'out'}", # Fixed small potential bug
-            kernel_init=self.head_kernel_init or nn.initializers.he_normal(),
-            bias_init=self.head_bias_init or nn.initializers.zeros,
-            use_bias=True,
-        )(x)
-        if self.activate_last:
-            last_out = self.activation_fn(last_out)
-        return last_out

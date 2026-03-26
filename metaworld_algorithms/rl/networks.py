@@ -605,111 +605,111 @@ class TaskEmbedder(nn.Module):
         return task_embed
 
 
-class DecisionTransformer(nn.Module):
-    config: DecisionTransformerConfig
+# class DecisionTransformer(nn.Module):
+#     config: DecisionTransformerConfig
 
-    state_dim: int = 39
-    act_dim: int = 4
+#     state_dim: int = 39
+#     act_dim: int = 4
 
-    def setup(self):
-        self.input_seq_len = 2 * self.config.context_len
+#     def setup(self):
+#         self.input_seq_len = 2 * self.config.context_len
     
-        self.layers = [
-            get_nn_arch_for_config(self.config.network_config)( config=self.config.network_config) #head_dim=self.hidden_dim,
-            for _ in range(self.config.block_depth if self.config.block_depth is not None else 1)
-        ]
+#         self.layers = [
+#             get_nn_arch_for_config(self.config.network_config)( config=self.config.network_config) #head_dim=self.hidden_dim,
+#             for _ in range(self.config.block_depth if self.config.block_depth is not None else 1)
+#         ]
 
-        self.pos_embedding = self.param(
-            "pos_embedding",
-            nn.initializers.normal(stddev=0.02),
-            (self.input_seq_len, self.config.h_dim)
-        )
-        self.embed_state = nn.Dense(
-            self.config.h_dim,
-            dtype=self.config.dtype,
-            kernel_init=self.config.kernel_init,
-            bias_init=self.config.bias_init
-        )
-        self.embed_action = nn.Dense(
-            self.config.h_dim,
-            dtype=self.config.dtype,
-            kernel_init=self.config.kernel_init,
-            bias_init=self.config.bias_init
-        )
+#         self.pos_embedding = self.param(
+#             "pos_embedding",
+#             nn.initializers.normal(stddev=0.02),
+#             (self.input_seq_len, self.config.h_dim)
+#         )
+#         self.embed_state = nn.Dense(
+#             self.config.h_dim,
+#             dtype=self.config.dtype,
+#             kernel_init=self.config.kernel_init,
+#             bias_init=self.config.bias_init
+#         )
+#         self.embed_action = nn.Dense(
+#             self.config.h_dim,
+#             dtype=self.config.dtype,
+#             kernel_init=self.config.kernel_init,
+#             bias_init=self.config.bias_init
+#         )
 
-        self.ln = nn.LayerNorm(dtype=self.config.dtype)
-
-
-        self.predict_state = nn.Dense(
-            self.state_dim,
-            dtype=self.config.dtype,
-            kernel_init=self.config.kernel_init,
-            bias_init=self.config.bias_init
-        )
-        self.predict_action = nn.Dense(
-            self.act_dim,
-            dtype=self.config.dtype,
-            kernel_init=self.config.kernel_init,
-            bias_init=self.config.bias_init
-        )
-        self.token_type = self.param(
-            "token_type",
-            nn.initializers.normal(stddev=0.02),
-            (2, self.config.h_dim)
-        )
-
-    @nn.compact
-    def __call__(self,
-                 states: jnp.ndarray,
-                 actions: jnp.ndarray,
-                 ) -> jnp.ndarray:
-        B, T, _ = states.shape
-
-        state_embeddings = self.embed_state(states) # (B, T, H)
-        action_embeddings = self.embed_action(actions) # (B, T, H)
+#         self.ln = nn.LayerNorm(dtype=self.config.dtype)
 
 
-        h = jnp.stack(
-            (state_embeddings, action_embeddings), axis=2
-        )
-        h = h.reshape(B, 2 * T, self.config.h_dim)
+#         self.predict_state = nn.Dense(
+#             self.state_dim,
+#             dtype=self.config.dtype,
+#             kernel_init=self.config.kernel_init,
+#             bias_init=self.config.bias_init
+#         )
+#         self.predict_action = nn.Dense(
+#             self.act_dim,
+#             dtype=self.config.dtype,
+#             kernel_init=self.config.kernel_init,
+#             bias_init=self.config.bias_init
+#         )
+#         self.token_type = self.param(
+#             "token_type",
+#             nn.initializers.normal(stddev=0.02),
+#             (2, self.config.h_dim)
+#         )
 
-        token_type_idx = jnp.tile(jnp.array([0, 1]), T)
-        pos_idx = jnp.repeat(jnp.arange(T), 2)
-        h = h + self.pos_embedding[None, pos_idx, :] + self.token_type[token_type_idx][None, :, :]
+#     @nn.compact
+#     def __call__(self,
+#                  states: jnp.ndarray,
+#                  actions: jnp.ndarray,
+#                  ) -> jnp.ndarray:
+#         B, T, _ = states.shape
+
+#         state_embeddings = self.embed_state(states) # (B, T, H)
+#         action_embeddings = self.embed_action(actions) # (B, T, H)
+
+
+#         h = jnp.stack(
+#             (state_embeddings, action_embeddings), axis=2
+#         )
+#         h = h.reshape(B, 2 * T, self.config.h_dim)
+
+#         token_type_idx = jnp.tile(jnp.array([0, 1]), T)
+#         pos_idx = jnp.repeat(jnp.arange(T), 2)
+#         h = h + self.pos_embedding[None, pos_idx, :] + self.token_type[token_type_idx][None, :, :]
         
-        all_expert_assignments = []
+#         all_expert_assignments = []
 
-        h = self.ln(h)
-        total_aux_loss = 0.0
-        all_expert_ids = []
-        all_expert_weights = []
+#         h = self.ln(h)
+#         total_aux_loss = 0.0
+#         all_expert_ids = []
+#         all_expert_weights = []
 
-        for layer in self.layers:
-            x, aux_loss, expert_id, expert_weight = layer(h, use_aux_loss=self.config.network_config.use_aux_loss)
+#         for layer in self.layers:
+#             x, aux_loss, expert_id, expert_weight = layer(h, use_aux_loss=self.config.network_config.use_aux_loss)
 
-            all_expert_ids.append(expert_id)
-            all_expert_weights.append(expert_weight)
+#             all_expert_ids.append(expert_id)
+#             all_expert_weights.append(expert_weight)
 
-            total_aux_loss += aux_loss
-        h = self.ln(h)
+#             total_aux_loss += aux_loss
+#         h = self.ln(h)
         
 
-        h = h.reshape(B, T, 2, self.config.h_dim)
+#         h = h.reshape(B, T, 2, self.config.h_dim)
 
-        state_preds  = self.predict_state(h[:, :, 1, :])
-        action_preds = self.predict_action(h[:, :, 0, :])    
-        # print(state_preds.shape, action_preds.shape)
+#         state_preds  = self.predict_state(h[:, :, 1, :])
+#         action_preds = self.predict_action(h[:, :, 0, :])    
+#         # print(state_preds.shape, action_preds.shape)
 
-        stacked_expert_assign = jnp.stack(all_expert_ids, axis=0)  # (num_layers, B, seq_len, topk)
-        stacked_expert_weights = jnp.stack(all_expert_weights, axis=0)  # (num_layers, B, seq_len, topk)
+#         stacked_expert_assign = jnp.stack(all_expert_ids, axis=0)  # (num_layers, B, seq_len, topk)
+#         stacked_expert_weights = jnp.stack(all_expert_weights, axis=0)  # (num_layers, B, seq_len, topk)
 
-        # prepare aux info
-        aux_info = {
-            "aux_loss": total_aux_loss,
-            "expert_assignments": stacked_expert_assign,
-            "expert_weights": stacked_expert_weights,
-        }
+#         # prepare aux info
+#         aux_info = {
+#             "aux_loss": total_aux_loss,
+#             "expert_assignments": stacked_expert_assign,
+#             "expert_weights": stacked_expert_weights,
+#         }
 
-        # 返回最后一个时间步的预测，(B, T, D) -> (B, D)
-        return  action_preds[:, -1, :],aux_info
+#         # 返回最后一个时间步的预测，(B, T, D) -> (B, D)
+#         return  action_preds[:, -1, :],aux_info
