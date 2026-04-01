@@ -1,153 +1,144 @@
 """
-Lightweight CNN vision encoder for RoboTwin camera images.
+Vision encoder for RoboTwin camera images.
 
-Takes (T, N_cam, H, W, 3) uint8 images and produces (T, feat_dim) float32 features.
-Implemented in pure Flax/JAX so it can be composed with the rest of the pipeline,
-but we also provide a numpy batch-inference helper for pre-computing features.
+Uses a **pretrained ResNet18** backbone (frozen, from torchvision) to extract
+visual features.  Deterministic – no random init, no dependency on seed.
+
+Feature dim per camera: 512 (ResNet18 average-pool output).
 """
 from __future__ import annotations
 
-from functools import partial
-from typing import Tuple
+from typing import Optional
 
-import flax.linen as nn
-import jax
-import jax.numpy as jnp
 import numpy as np
+import torch
+import torch.nn.functional as F
+import torchvision.models as models
+
+RESNET_FEAT_DIM = 512  # ResNet18 average-pool output dimension
 
 
-class SmallCNN(nn.Module):
-    """A small CNN that maps (H, W, 3) → (feat_dim,)."""
-    feat_dim: int = 64
+class PretrainedResNetEncoder:
+    """Frozen pretrained ResNet18 feature extractor.
 
-    @nn.compact
-    def __call__(self, x: jax.Array) -> jax.Array:
-        # x: (H, W, 3) float32 in [0, 1]
-        x = nn.Conv(32, kernel_size=(5, 5), strides=(2, 2))(x)
-        x = nn.relu(x)
-        x = nn.Conv(64, kernel_size=(3, 3), strides=(2, 2))(x)
-        x = nn.relu(x)
-        x = nn.Conv(64, kernel_size=(3, 3), strides=(2, 2))(x)
-        x = nn.relu(x)
-        # Global average pool
-        x = jnp.mean(x, axis=(-3, -2))  # (64,)
-        x = nn.Dense(self.feat_dim)(x)
-        x = nn.relu(x)
+    Encodes (N_cam, H, W, 3) uint8 images → (N_cam * 512,) float32.
+    All weights come from ImageNet-pretrained torchvision model and are
+    never updated.
+    """
+
+    FEAT_DIM = RESNET_FEAT_DIM
+
+    def __init__(self, num_cameras: int = 3, device: str = "cpu"):
+        self.num_cameras = num_cameras
+        self.device = torch.device(device)
+
+        weights = models.ResNet18_Weights.DEFAULT
+        resnet = models.resnet18(weights=weights)
+        # Keep everything up to (and including) avg-pool; drop the FC.
+        self.backbone = torch.nn.Sequential(*list(resnet.children())[:-1])
+        self.backbone.eval().to(self.device)
+
+        # ImageNet channel-wise normalisation constants
+        self._mean = torch.tensor(
+            [0.485, 0.456, 0.406], device=self.device
+        ).reshape(1, 3, 1, 1)
+        self._std = torch.tensor(
+            [0.229, 0.224, 0.225], device=self.device
+        ).reshape(1, 3, 1, 1)
+
+    # ------------------------------------------------------------------ #
+    # internal
+    # ------------------------------------------------------------------ #
+
+    def _preprocess(self, imgs_uint8: torch.Tensor) -> torch.Tensor:
+        """(B, 3, H, W) uint8/float → (B, 3, 224, 224) normalised float32."""
+        x = imgs_uint8.float() / 255.0
+        x = (x - self._mean) / self._std
+        if x.shape[-2:] != (224, 224):
+            x = F.interpolate(
+                x, size=(224, 224), mode="bilinear", align_corners=False
+            )
         return x
 
+    # ------------------------------------------------------------------ #
+    # public API
+    # ------------------------------------------------------------------ #
 
-class MultiCamEncoder(nn.Module):
-    """Encode N cameras by applying a shared CNN then concatenating."""
-    num_cameras: int = 3
-    per_cam_feat: int = 64
+    @torch.inference_mode()
+    def encode_single(self, images: np.ndarray) -> np.ndarray:
+        """Encode one timestep of camera images.
 
-    def setup(self):
-        self.cnn = SmallCNN(feat_dim=self.per_cam_feat)
+        Args:
+            images: (N_cam, H, W, 3) uint8
 
-    def __call__(self, images: jax.Array) -> jax.Array:
-        """images: (N_cam, H, W, 3) float32 in [0, 1] → (N_cam * per_cam_feat,)"""
-        feats = []
-        for i in range(self.num_cameras):
-            feats.append(self.cnn(images[i]))
-        return jnp.concatenate(feats, axis=-1)
+        Returns:
+            (N_cam * 512,) float32
+        """
+        x = torch.from_numpy(images).permute(0, 3, 1, 2).to(self.device)
+        x = self._preprocess(x)
+        feats = self.backbone(x).flatten(1)          # (N_cam, 512)
+        return feats.cpu().numpy().reshape(-1).astype(np.float32)
+
+    @torch.inference_mode()
+    def encode_batch(
+        self,
+        images: np.ndarray,
+        batch_size: int = 128,
+    ) -> np.ndarray:
+        """Encode a time-series of multi-camera observations.
+
+        Args:
+            images: (T, N_cam, H, W, 3) uint8
+
+        Returns:
+            (T, N_cam * 512) float32
+        """
+        T, N, H, W, C = images.shape
+        flat = images.reshape(T * N, H, W, C)
+        parts: list[np.ndarray] = []
+
+        for start in range(0, len(flat), batch_size):
+            chunk = flat[start : start + batch_size]
+            x = torch.from_numpy(chunk).permute(0, 3, 1, 2).to(self.device)
+            x = self._preprocess(x)
+            feats = self.backbone(x).flatten(1)
+            parts.append(feats.cpu().numpy())
+
+        all_feats = np.concatenate(parts, axis=0)    # (T*N, 512)
+        return all_feats.reshape(T, N * self.FEAT_DIM).astype(np.float32)
 
 
-# ─────────────── The combined observation encoder ───────────────
+# ---------------------------------------------------------------------- #
+# Convenience wrappers (used by train_bc, evaluate, train_cl, …)
+# ---------------------------------------------------------------------- #
 
-class VisionProprioEncoder(nn.Module):
-    """Maps proprioception + multi-camera images to a single feature vector.
+def init_vision_encoder(
+    num_cameras: int = 3,
+    device: str = "cpu",
+    **_kwargs,
+) -> PretrainedResNetEncoder:
+    """Initialise the pretrained ResNet18 vision encoder.
 
-    proprio: (proprio_dim,)  float32
-    images:  (N_cam, H, W, 3) float32 [0, 1]
-    → output: (proprio_dim + num_cameras * per_cam_feat,)
+    Extra keyword arguments (image_size, per_cam_feat, seed, …) are
+    accepted but ignored so callers that used the old Flax-based API
+    do not need to change their call-sites immediately.
     """
-    proprio_dim: int = 16
-    num_cameras: int = 3
-    per_cam_feat: int = 64
-
-    def setup(self):
-        self.cam_encoder = MultiCamEncoder(
-            num_cameras=self.num_cameras,
-            per_cam_feat=self.per_cam_feat,
-        )
-
-    def __call__(self, proprio: jax.Array, images: jax.Array) -> jax.Array:
-        img_feat = self.cam_encoder(images)
-        return jnp.concatenate([proprio, img_feat], axis=-1)
-
-    @property
-    def output_dim(self) -> int:
-        return self.proprio_dim + self.num_cameras * self.per_cam_feat
-
-
-# ─────────────── Numpy pre-computation helper ───────────────
-
-@partial(jax.jit, static_argnames=("num_cameras", "per_cam_feat"))
-def _encode_image_batch(
-    params: dict,
-    imgs: jax.Array,
-    *,
-    num_cameras: int,
-    per_cam_feat: int,
-) -> jax.Array:
-    encoder = MultiCamEncoder(num_cameras=num_cameras, per_cam_feat=per_cam_feat)
-    return jax.vmap(lambda x: encoder.apply(params, x))(imgs)
+    print(f"[Vision] Loading pretrained ResNet18  (device={device})")
+    return PretrainedResNetEncoder(num_cameras=num_cameras, device=device)
 
 
 def precompute_image_features(
     images: np.ndarray,
-    params: dict,
-    per_cam_feat: int = 64,
-    num_cameras: int = 3,
-    batch_size: int = 64,
+    encoder: PretrainedResNetEncoder,
+    batch_size: int = 128,
+    **_kwargs,
 ) -> np.ndarray:
-    """Pre-compute image features for a whole episode/dataset.
+    """Pre-compute image features for a whole episode / dataset.
 
     Args:
         images: (T, N_cam, H, W, 3) uint8
-        params: Flax params for MultiCamEncoder
-        per_cam_feat: per-camera feature dim
-        num_cameras: number of cameras
-        batch_size: batch size for inference
 
     Returns:
-        (T, num_cameras * per_cam_feat) float32
+        (T, N_cam * 512) float32
     """
-    T = images.shape[0]
-    imgs_f32 = images.astype(np.float32) / 255.0
-    all_feats = []
-
-    for start in range(0, T, batch_size):
-        end = min(start + batch_size, T)
-        batch_np = imgs_f32[start:end]
-        actual_size = batch_np.shape[0]
-
-        if actual_size < batch_size:
-            pad_shape = (batch_size - actual_size, *batch_np.shape[1:])
-            padding = np.zeros(pad_shape, dtype=batch_np.dtype)
-            batch_np = np.concatenate([batch_np, padding], axis=0)
-
-        batch = jnp.array(batch_np)
-        feats = _encode_image_batch(
-            params,
-            batch,
-            num_cameras=num_cameras,
-            per_cam_feat=per_cam_feat,
-        )
-        all_feats.append(np.array(feats[:actual_size]))
-
-    return np.concatenate(all_feats, axis=0)
-
-
-def init_vision_encoder(
-    image_size: Tuple[int, int] = (128, 128),
-    num_cameras: int = 3,
-    per_cam_feat: int = 64,
-    seed: int = 42,
-) -> Tuple[MultiCamEncoder, dict]:
-    """Initialize a MultiCamEncoder and return (module, params)."""
-    encoder = MultiCamEncoder(num_cameras=num_cameras, per_cam_feat=per_cam_feat)
-    rng = jax.random.PRNGKey(seed)
-    dummy = jnp.zeros((num_cameras, image_size[0], image_size[1], 3), dtype=jnp.float32)
-    params = encoder.init(rng, dummy)
-    return encoder, params
+    return encoder.encode_batch(images, batch_size=batch_size)

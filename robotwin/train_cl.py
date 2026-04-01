@@ -48,7 +48,7 @@ from .data_loader import (
     build_batch_from_starts,
 )
 from .train_bc import BCTrainConfig, build_policy, _train_step, eval_on_starts, _save_ckpt, load_ckpt
-from .vision_encoder import init_vision_encoder, precompute_image_features
+from .vision_encoder import init_vision_encoder, precompute_image_features, RESNET_FEAT_DIM
 
 
 # ─────────────── CL Configuration ───────────────
@@ -283,22 +283,15 @@ def train_cl(cfg: CLTrainConfig):
     # ── Vision encoder ──
     bc = cfg.bc_cfg
     compute_img_fn = None
-    enc_params = None
     if bc.data_cfg.use_images:
-        print("[Vision] Initialising CNN encoder …")
-        _, enc_params = init_vision_encoder(
-            image_size=bc.data_cfg.image_size,
+        _device = 'cuda' if jax.default_backend() == 'gpu' else 'cpu'
+        encoder = init_vision_encoder(
             num_cameras=len(bc.data_cfg.cameras),
-            per_cam_feat=bc.per_cam_feat,
-            seed=cfg.seed,
+            device=_device,
         )
 
         def compute_img_fn(images):
-            return precompute_image_features(
-                images, enc_params,
-                per_cam_feat=bc.per_cam_feat,
-                num_cameras=len(bc.data_cfg.cameras),
-            )
+            return precompute_image_features(images, encoder)
 
     # ── Build initial policy ──
     print("[Model] Building initial SeqTransformerPolicy …")

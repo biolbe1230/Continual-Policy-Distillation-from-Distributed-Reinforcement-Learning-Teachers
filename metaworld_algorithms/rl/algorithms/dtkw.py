@@ -3,7 +3,8 @@ Distillation Transformer with Kickstarting Workers(DTKW) Algorithm
 """
 from collections import defaultdict
 from dataclasses import dataclass,field
-from typing import Literal, Self, override, List
+from typing import Literal, List
+from typing_extensions import Self, override
 from jax.debug import print as jprint
 import jax
 import jax.numpy as jnp
@@ -2384,7 +2385,7 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
         if type == 'experts':
             param_mask = self.build_mask_for_frozen_experts(
                 params=params,
-                old_num_experts=8
+                old_num_experts=self.num_experts - 1
             )
         elif type == 'gating':
             param_mask = self.build_mask_for_gating(

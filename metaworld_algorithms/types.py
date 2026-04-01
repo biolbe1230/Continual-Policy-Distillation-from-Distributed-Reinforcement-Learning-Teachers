@@ -1,5 +1,6 @@
+from __future__ import annotations
 from dataclasses import dataclass
-from typing import Any, NamedTuple, Protocol, TypedDict
+from typing import Any, NamedTuple, Protocol, TypedDict, Union
 
 import gymnasium as gym
 import numpy as np
@@ -14,10 +15,10 @@ Observation = Float[np.ndarray, "... obs_dim"]
 RNNState = Float[np.ndarray, "... rnn_state_dim"]
 LayerActivations = Float[Array, "batch_size layer_dim"]
 
-type LogDict = dict[str, float | Float[Array, ""] | Histogram]
-type AuxPolicyOutputs = dict[str, npt.NDArray]
-type LayerActivationsDict = dict[str, Float[Array, "batch_size layer_dim"]]
-type Intermediates = dict[str, tuple[LayerActivations, ...] | "Intermediates"]
+LogDict = dict[str, float | Float[Array, ""] | Histogram]
+AuxPolicyOutputs = dict[str, npt.NDArray]
+LayerActivationsDict = dict[str, Float[Array, "batch_size layer_dim"]]
+Intermediates = dict[str, Union[tuple[LayerActivations, ...], "Intermediates"]]
 
 
 class ReplayBufferSamples(NamedTuple):
@@ -120,8 +121,8 @@ class ReplayBufferCheckpoint(TypedDict):
     rng_state: Any
 
 
-type GymVectorEnv = gym.vector.AsyncVectorEnv | gym.vector.SyncVectorEnv
-type EnvCheckpoint = list[tuple[str, dict[str, Any]]]
+GymVectorEnv = gym.vector.AsyncVectorEnv | gym.vector.SyncVectorEnv
+EnvCheckpoint = list[tuple[str, dict[str, Any]]]
 
 class EnvOneHotEncoder:
     def __init__(self, env_names: List[str]):
@@ -333,11 +334,42 @@ MT25_V3 = [
     "coffee-button-v3", "button-press-topdown-wall-v3", "dial-turn-v3",
 ]
 
-CT25_P1 = MT25_V3[0:5]
-CT25_P2 = MT25_V3[5:10]
-CT25_P3 = MT25_V3[10:15]
-CT25_P4 = MT25_V3[15:20]
-CT25_P5 = MT25_V3[20:25]
+MT25_V3_shuffled = [
+    "faucet-close-v3", 
+    "button-press-wall-v3", 
+    "pick-out-of-hole-v3", 
+    "window-open-v3",
+    "drawer-close-v3", 
+    "coffee-button-v3", 
+    "reach-v3", 
+    "pick-place-wall-v3",
+    "door-open-v3", 
+    "lever-pull-v3", 
+    "peg-insert-side-v3", 
+    "dial-turn-v3",
+    "button-press-topdown-wall-v3", 
+    "push-v3", 
+    "coffee-pull-v3", 
+    "basketball-v3",
+    "sweep-into-v3", 
+    "faucet-open-v3", 
+    "disassemble-v3", 
+    "door-lock-v3",
+    "stick-pull-v3", 
+    "pick-place-v3", 
+    "button-press-topdown-v3", 
+    "window-close-v3",
+    "drawer-open-v3"
+]
+
+# === 一行切换: MT25_V3 (原始顺序) | MT25_V3_shuffled (打乱顺序) ===
+MT25_ACTIVE = MT25_V3
+
+CT25_P1 = MT25_ACTIVE[0:5]
+CT25_P2 = MT25_ACTIVE[5:10]
+CT25_P3 = MT25_ACTIVE[10:15]
+CT25_P4 = MT25_ACTIVE[15:20]
+CT25_P5 = MT25_ACTIVE[20:25]
 
 CT25_PHASES = {
     "CT25_P1": CT25_P1,
@@ -402,7 +434,7 @@ ML45_TRAIN = [
 ENCODERS = {
     "MT50": EnvOneHotEncoder(ALL_V3_ENVIRONMENTS),
     "MT10": EnvOneHotEncoder(MT10_V3),
-    "MT25": EnvOneHotEncoder(MT25_V3),
+    "MT25": EnvOneHotEncoder(MT25_ACTIVE),
     "ML10": EnvOneHotEncoder(ML10_TRAIN),
     "ML25": EnvOneHotEncoder(ML25_TRAIN),
     "ML45": EnvOneHotEncoder(ML45_TRAIN),
@@ -411,7 +443,7 @@ ENCODERS = {
 ENVLIST = {
     "MT50": ALL_V3_ENVIRONMENTS,
     "MT10": MT10_V3,
-    "MT25": MT25_V3,
+    "MT25": MT25_ACTIVE,
     "ML10": ML10_TRAIN,
     "ML25": ML25_TRAIN,
     "ML45": ML45_TRAIN,

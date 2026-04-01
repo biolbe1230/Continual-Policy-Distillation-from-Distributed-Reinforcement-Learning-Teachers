@@ -1,0 +1,2 @@
+done=5/10
+Success rate: [96m0/5[0m => [95m0.0%[0m, current seed: [90m100006[0m

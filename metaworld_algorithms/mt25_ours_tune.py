@@ -16,7 +16,8 @@ from orbax.checkpoint import PyTreeCheckpointer
 import orbax
 from jaxtyping import Array
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Self
+from typing import List, Optional, Tuple
+from typing_extensions import Self
 from queue import PriorityQueue
 from collections import defaultdict
 from metaworld_algorithms.config.envs import EnvConfig
@@ -122,23 +123,31 @@ class TestRun:
     def _init_workers(self, sample_env: List[str]) -> List[Worker]:
         workers = []
         checkpointer = PyTreeCheckpointer()
-        # Assert that saved workers' quantity equals to sample_env
+        # Build mapping: task_name -> original checkpoint worker_id
+        # Worker checkpoints were trained with MT25_V3 order
+        from metaworld_algorithms.types import MT25_V3
+        task_to_ckpt_id = {name: idx for idx, name in enumerate(MT25_V3)}
+
         for worker_id in range(len(sample_env)):
             algorithm_cls = get_algorithm_for_config(self.test_worker_config)
+            env_name = sample_env[worker_id % len(sample_env)]
             worker_env = MetaworldConfig(
                 env_id="MT1",
-                env_name=sample_env[worker_id % len(sample_env)],
+                env_name=env_name,
                 terminate_on_success=True,
             )
             worker_algorithm = algorithm_cls.initialize(
                 self.test_worker_config, worker_env, seed=self.seed + worker_id
             )
-            # file addr refer to distribute_run.py
-            if os.path.exists(self._get_data_dir() / f"worker_{worker_id}"):
-                worker_params = checkpointer.restore(self._get_data_dir() / f"worker_{worker_id}")
+            # Use original training order to find correct checkpoint
+            ckpt_id = task_to_ckpt_id.get(env_name, worker_id)
+            ckpt_path = self._get_data_dir() / f"worker_{ckpt_id}"
+            if os.path.exists(ckpt_path):
+                worker_params = checkpointer.restore(ckpt_path)
+                print(f"Worker {worker_id} ({env_name}) loaded from worker_{ckpt_id} checkpoint.")
             else:
                 worker_params = worker_algorithm.policy.params
-                print(f"Worker {worker_id} params not found, using random initialization.")
+                print(f"Worker {worker_id} ({env_name}) checkpoint worker_{ckpt_id} not found, using random initialization.")
 
 
             worker = Worker(
@@ -269,6 +278,13 @@ class TestRun:
         self._wandb_enabled = True
         self._wandb_project = project
         self._wandb_entity = entity
+        wandb.init(
+            project=project,
+            entity=entity if entity else None,
+            name=f"ours_seed{self.seed}",
+            config=wandb_kwargs.get("config", None),
+            resume=wandb_kwargs.get("resume", "allow"),
+        )
 
     def save_task_embedder(self) -> None:
         try:
@@ -406,8 +422,8 @@ class TestRun:
 
         # Define 5 stages (5 tasks each)
         all_tasks = ENVLIST["MT25"]
-        # stages = [set(all_tasks[i:i+5]) for i in range(0, 25, 5)]
-        stages = [set(all_tasks[i:i+5]) for i in range(0, 25, 5)][::-1]
+        stages = [set(all_tasks[i:i+5]) for i in range(0, 25, 5)]
+        # stages = [set(all_tasks[i:i+5]) for i in range(0, 25, 5)][::-1]
         accumulated_gating_buffer = None
         accumulated_dataset_for_buffer = None # To store all data for generating gating buffer
         accumulated_replay_buffer = {}
@@ -458,6 +474,8 @@ class TestRun:
                 print(f"\033[1;33mExpanding experts from {current_experts} to {new_experts} (adding {num_experts_to_add})...\033[0m")
                 
                 self.central_model = self.central_model.expand_experts(num_experts_to_add)
+
+            if stage_idx >= 1:
                 self.central_model.freeze_params(type='experts')
                 self.central_model = self.central_model.replace(distill_epoch=2)
                 
@@ -485,7 +503,19 @@ class TestRun:
                 )
                 
                 end = time.time()
-                print(f"Update finished in {end - start:.2f}s")
+                wall_clock = end - start
+                print(f"Update finished in {wall_clock:.2f}s")
+
+                # wandb log: training metrics
+                if getattr(self, '_wandb_enabled', False):
+                    global_round = stage_idx * self.rounds + j
+                    wandb.log({
+                        "stage": stage_idx + 1,
+                        "round": j + 1,
+                        "global_round": global_round,
+                        "distill/loss": log_dict.get("distill/loss", 0),
+                        "wall_clock_sec": wall_clock,
+                    }, step=global_round)
 
                 # Evaluate on Current Stage Tasks
                 print(f"\033[1;36m=== Evaluating on Current Stage Tasks (Round {j+1}) ===\033[0m")
@@ -627,6 +657,15 @@ class TestRun:
                     avg_prev_ratio = avg_prev / avg_prev_baseline if avg_prev_baseline > 0 else 0.0
                     print(f"  \033[1;35mAverage Previous Stages: {avg_prev:.4f} ({avg_prev_baseline:.4f},{avg_prev_ratio*100:.0f}%)\033[0m")
                 
+                # wandb log: evaluation metrics
+                if getattr(self, '_wandb_enabled', False):
+                    global_round = stage_idx * self.rounds + j
+                    wandb.log({
+                        "eval/current_stage_success": avg_current,
+                        "eval/previous_stages_success": avg_prev,
+                        "eval/total_score": (avg_current + avg_prev*(stage_idx))/(stage_idx+1) if stage_idx > 0 else avg_current,
+                    }, step=global_round)
+
                 # Save Best Model
                 total_score = (avg_current + avg_prev*(stage_idx))/(stage_idx+1) if stage_idx > 0 else avg_current
                 if total_score > best_stage_score:
@@ -634,7 +673,7 @@ class TestRun:
                     self._save_params(f"{safe_time}_stage_{stage_idx+1}_best_ckpt")
                     print(f"\033[1;32m[Checkpoint] New best model saved with score {best_stage_score:.4f} (Cur: {avg_current:.4f}, Prev: {avg_prev:.4f})\033[0m")
                 
-                if stage_idx > 0 and j == 0:
+                if stage_idx >= 1 and j == 0:
                     # 过第一轮，冻结gating，只更新专家进行pureMSE蒸馏
                     print("\033[1;33mFreezing gating network parameters for subsequent rounds...\033[0m")
                     self.central_model.freeze_params(type='gating')
@@ -654,10 +693,44 @@ class TestRun:
             print(f"\n=== Loading Best Model from Stage {stage_idx+1} ===")
             self._load_params(f"{safe_time}_stage_{stage_idx+1}_best_ckpt")
 
+            # --- Per-Stage MT25 Evaluation (using best model of this stage) ---
+            stage_mt25_eval_config = MetaworldConfig(
+                env_id="MT25",
+                terminate_on_success=False,
+                use_one_hot=self.env.use_one_hot,
+            )
+            stage_mt25_env = stage_mt25_eval_config.spawn(seed=self.seed + 300 + stage_idx)
+            stats = dict(self.central_model.stats)
+            stats['current_test_envs'] = len(ENVLIST["MT25"])
+            self.central_model = self.central_model.replace(stats=stats)
+            mean_suc, _, mean_suc_pertask = stage_mt25_eval_config.evaluate(
+                stage_mt25_env, self.central_model, f"test_MT25_stage_{stage_idx+1}", num_episodes=20
+            )
+            stage_mt25_env.close()
+
+            print(f"\033[1;33m[MT25 Performance]\033[0m")
+            for stage in stages:
+                sucs = []
+                for task in stage:
+                    sucs.append(mean_suc_pertask.get(task, 0.0))
+                print(f"  Stage {stages.index(stage)+1}: {np.mean(sucs):.4f}")
+            print("Test over. Start new stage.")
+
+            # wandb log: per-stage MT25 full eval
+            if getattr(self, '_wandb_enabled', False):
+                if isinstance(mean_suc_pertask, dict):
+                    mt25_avg = np.mean(list(mean_suc_pertask.values()))
+                    wandb.log({
+                        "eval_mt25/stage": stage_idx + 1,
+                        "eval_mt25/avg_success_rate": mt25_avg,
+                    }, step=(stage_idx + 1) * self.rounds)
+                    for task_name, sr in mean_suc_pertask.items():
+                        wandb.log({f"eval_mt25_tasks/{task_name}": sr}, step=(stage_idx + 1) * self.rounds)
+
         # Final Evaluation
-        print(f"\033[1;36m=== Final Evaluation on MT50 ===\033[0m")
+        print(f"\033[1;36m=== Final Evaluation on MT25 ===\033[0m")
         
-        # Restore full task embeddings
+        # Restore full task embeddings (use ENVLIST order to match env creation order)
         mt25_tasks = ENVLIST["MT25"]
         full_task_embed_list = [self.task_embed[name] for name in mt25_tasks]
         
@@ -668,7 +741,7 @@ class TestRun:
             stats=stats
         )
 
-        env_config = MetaworldConfig(env_id="MT25", terminate_on_success=False, use_one_hot=self.env.use_one_hot)
+        env_config = MetaworldConfig(env_id="custom-mt-envs", terminate_on_success=False, use_one_hot=self.env.use_one_hot, envs_list=list(mt25_tasks))
         env_mt25 = env_config.spawn(seed=self.seed + 42)
         self.central_model.evaluate(env_mt25, env_config, f"test_MT25_after_distill", num_episodes = 20)
         env_mt25.close()
@@ -676,6 +749,8 @@ class TestRun:
         local_time = time.localtime()
         formatted_end_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
         print(f"\033[0;32mProgram started at: {formatted_time}, ended at: {formatted_end_time}\033[0m")
+        if getattr(self, '_wandb_enabled', False):
+            wandb.finish()
         
     def test(self, env_id: str = "MT50", num_episodes: int = 10):
         print(f"\n=== Evaluating Central Model on {env_id} for {num_episodes} episodes ===")

@@ -1,4 +1,5 @@
-from typing import Any, Generator, Never
+from typing import Any, Generator
+from typing_extensions import Never
 
 import jax
 import jax.numpy as jnp

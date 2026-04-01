@@ -36,16 +36,16 @@ CL_STAGES: List[List[str]] = [
 
 # ─────────────── Data Dimensions ───────────────
 
-# Proprioceptive state: left_endpose(7) + left_gripper(1)
-#                      + right_endpose(7) + right_gripper(1) = 16
-PROPRIO_DIM = 16
+# Proprioceptive state: joint_action/vector = 14
+#   left_arm(6) + left_gripper(1) + right_arm(6) + right_gripper(1)
+PROPRIO_DIM = 14
 
 # Action: joint_action/vector = 14
 ACTION_DIM = 14
 
 # Image: 3 cameras (head, left, right)
 CAMERA_NAMES = ["head_camera", "left_camera", "right_camera"]
-IMAGE_SIZE = (128, 128)  # resize target
+IMAGE_SIZE = (256, 256)  # resize target
 IMAGE_CHANNELS = 3
 
 # ─────────────── Data Paths ───────────────

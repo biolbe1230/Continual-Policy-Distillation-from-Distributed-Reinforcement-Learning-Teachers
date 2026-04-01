@@ -52,8 +52,8 @@ class SeqTransformerPolicyConfig:
     use_tanh: bool = False
     # Multi-token mode: split obs into separate proprio / per-camera tokens
     multi_token: bool = False
-    proprio_dim: int = 16
-    per_cam_feat: int = 64
+    proprio_dim: int = 14
+    per_cam_feat: int = 512
     num_cameras: int = 3
 
 
@@ -189,9 +189,11 @@ class SwitchTransformerBlock(nn.Module):
         self.norm1 = nn.LayerNorm()
         self.norm2 = nn.LayerNorm()
 
-    def __call__(self, x, deterministic=True, use_aux_loss=False):
+    def __call__(self, x, deterministic=True, use_aux_loss=False, mask=None):
         normed_x = self.norm1(x)
-        if self.config.causal:
+        if mask is not None:
+            attn_output = self.attention(normed_x, mask=mask, deterministic=deterministic)
+        elif self.config.causal:
             causal_mask = nn.make_causal_mask(x[:, :, 0])
             attn_output = self.attention(normed_x, mask=causal_mask, deterministic=deterministic)
         else:
@@ -217,6 +219,7 @@ class SeqTransformerPolicy(nn.Module):
     config: SeqTransformerPolicyConfig
     hidden_dim: int = 256
     seq_len: int = 20
+    chunk_size: int = 1
 
     @property
     def _tokens_per_step(self) -> int:
@@ -263,19 +266,20 @@ class SeqTransformerPolicy(nn.Module):
             for _ in range(self.config.block_depth)
         ]
         self.layer_norm = nn.LayerNorm(epsilon=1e-6, use_bias=True, use_scale=True)
+        _out_dim = self.action_dim * self.chunk_size
         self.fc = nn.Sequential([
             nn.Dense(self.hidden_dim, kernel_init=self.config.kernel_init(), bias_init=self.config.bias_init()),
             nn.gelu,
             nn.Dense(self.hidden_dim, kernel_init=self.config.kernel_init(), bias_init=self.config.bias_init()),
             nn.gelu,
-            nn.Dense(self.action_dim, kernel_init=self.config.kernel_init(), bias_init=self.config.bias_init()),
+            nn.Dense(_out_dim, kernel_init=self.config.kernel_init(), bias_init=self.config.bias_init()),
         ])
         self.log_head = nn.Sequential([
             nn.Dense(self.hidden_dim, kernel_init=nn.initializers.orthogonal(2**0.5), bias_init=nn.initializers.zeros),
             nn.gelu,
             nn.Dense(self.hidden_dim, kernel_init=nn.initializers.orthogonal(2**0.5), bias_init=nn.initializers.zeros),
             nn.gelu,
-            nn.Dense(self.action_dim, kernel_init=nn.initializers.orthogonal(0.01), bias_init=nn.initializers.constant(-0.5)),
+            nn.Dense(_out_dim, kernel_init=nn.initializers.orthogonal(0.01), bias_init=nn.initializers.constant(-0.5)),
         ])
 
     def _embed_multi_token(self, x: jax.Array) -> jax.Array:
@@ -312,12 +316,25 @@ class SeqTransformerPolicy(nn.Module):
 
         return all_tok
 
+    def _make_block_causal_mask(self, seq_len: int) -> jax.Array:
+        """Block-causal mask: bidirectional within timestep, causal across timesteps."""
+        tps = self._tokens_per_step
+        L = seq_len * tps
+        positions = jnp.arange(L)
+        timesteps = positions // tps
+        # Token i can attend to token j iff j's timestep <= i's timestep
+        mask = timesteps[None, :] <= timesteps[:, None]  # (L, L)
+        return mask[None, None, :, :]  # (1, 1, L, L)
+
     @nn.compact
     def __call__(self, x: jax.Array, deterministic: bool = True) -> Tuple[distrax.Distribution, dict]:
         if self.config.multi_token:
+            B, S, _ = x.shape
             x = self._embed_multi_token(x)
+            attn_mask = self._make_block_causal_mask(S)
         else:
             x = self.embed(x)
+            attn_mask = None
         x = x + self.pos_embedding[None, :x.shape[1], :]
 
         total_aux_loss = 0.0
@@ -325,7 +342,8 @@ class SeqTransformerPolicy(nn.Module):
         all_expert_weights = []
         for layer in self.layers:
             x, aux_loss, expert_id, expert_weight = layer(
-                x, use_aux_loss=self.config.network_config.use_aux_loss, deterministic=deterministic
+                x, use_aux_loss=self.config.network_config.use_aux_loss, deterministic=deterministic,
+                mask=attn_mask,
             )
             all_expert_ids.append(expert_id)
             all_expert_weights.append(expert_weight)

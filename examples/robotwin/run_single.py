@@ -40,18 +40,18 @@ class Args:
     num_experts: int = 8
     num_heads: int = 4
     multi_token: bool = False
-    per_cam_feat: int = 64
+    per_cam_feat: int = 512
     # training — aggressive overfit settings
-    learning_rate: float = 3e-4
+    learning_rate: float = 1e-4
     weight_decay: float = 0.0       # no regularisation for overfit test
-    batch_size: int = 64
-    num_epochs: int = 200
+    batch_size: int = 256
+    num_epochs: int = 500
     eval_every: int = 5
-    aux_loss_coef: float = 0.0      # disable MoE aux loss for overfit
+    aux_loss_coef: float = 0.00001      # disable MoE aux loss for overfit
     val_ratio: float = 0.05         # keep 95% for training
     # output
     ckpt_dir: Path = Path("./robotwin_ckpts/single_task")
-    cache_dir: Path | None = Path("./robotwin_cache/single_task")
+    cache_dir: Path | None = Path("./robotwin_cache/single_task_resnet")
 
 
 def main() -> None:

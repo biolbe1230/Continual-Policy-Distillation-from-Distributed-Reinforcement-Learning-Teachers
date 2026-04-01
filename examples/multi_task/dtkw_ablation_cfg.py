@@ -63,7 +63,7 @@ def main() -> None:
             policy_config=SeqTransformerPolicyConfig(
                 network_config=SwitchTransformerBlockConfig(
                     dim=256, use_aux_loss=True, 
-                    num_experts=4,causal= True, 
+                    num_experts=8,causal= True, 
                     mult=4, layer_norm_exp=False
                 ),
                 block_depth=5,

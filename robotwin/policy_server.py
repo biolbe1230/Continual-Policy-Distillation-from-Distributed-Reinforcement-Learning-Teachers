@@ -57,7 +57,7 @@ class PolicyEngine:
         self,
         ckpt_path: pathlib.Path,
         use_images: bool = True,
-        per_cam_feat: int = 64,
+        per_cam_feat: int = RESNET_FEAT_DIM,
         num_cameras: int = 3,
         seq_len: int = 20,
         hidden_size: int = 256,
@@ -76,7 +76,7 @@ class PolicyEngine:
             SeqTransformerPolicyConfig,
             SwitchTransformerBlockConfig,
         )
-        from .vision_encoder import MultiCamEncoder, init_vision_encoder
+        from .vision_encoder import init_vision_encoder, RESNET_FEAT_DIM
         from .config import ACTION_DIM, PROPRIO_DIM
 
         self.use_images = use_images
@@ -88,21 +88,13 @@ class PolicyEngine:
         self.obs_dim = obs_dim
 
         # ── Vision encoder (same seed → same random params as training) ──
-        self.enc = None
-        self.enc_params = None
+        self.encoder = None
         self._zero_image_features = None
         if use_images:
-            print("[Server] Initialising vision encoder …")
-            self.enc, self.enc_params = init_vision_encoder(
-                image_size=(128, 128),
+            _device = 'cuda' if jax.default_backend() == 'gpu' else 'cpu'
+            self.encoder = init_vision_encoder(
                 num_cameras=num_cameras,
-                per_cam_feat=per_cam_feat,
-                seed=seed,
-            )
-            self._encode_batch = jax.jit(
-                lambda params, imgs: jax.vmap(
-                    lambda x: self.enc.apply(params, x)
-                )(imgs)
+                device=_device,
             )
             self._zero_image_features = np.zeros(num_cameras * per_cam_feat, dtype=np.float32)
 
@@ -180,9 +172,7 @@ class PolicyEngine:
         # ── Build observation vector ──
         if self.use_images and images is not None:
             # images: (N_cam, H, W, 3) uint8 → float32 [0,1]
-            imgs_f32 = images.astype(np.float32) / 255.0
-            imgs_batch = jnp.array(imgs_f32[np.newaxis])  # (1, N_cam, H, W, 3)
-            feats = np.array(self._encode_batch(self.enc_params, imgs_batch))[0]
+            feats = self.encoder.encode_single(images)
             obs = np.concatenate([proprio, feats])  # (obs_dim,)
         elif self.use_images:
             obs = np.concatenate([proprio, self._zero_image_features])

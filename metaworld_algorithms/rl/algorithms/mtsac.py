@@ -2,7 +2,7 @@
 
 import dataclasses
 from functools import partial
-from typing import Self, override
+from typing_extensions import Self, override
 
 import flax.linen as nn
 import gymnasium as gym

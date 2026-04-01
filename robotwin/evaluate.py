@@ -19,7 +19,7 @@ from .data_loader import (
     train_val_split,
 )
 from .train_bc import BCTrainConfig, build_policy, load_ckpt
-from .vision_encoder import init_vision_encoder, precompute_image_features
+from .vision_encoder import init_vision_encoder, precompute_image_features, RESNET_FEAT_DIM
 
 
 def evaluate(
@@ -38,19 +38,15 @@ def evaluate(
     # Vision encoder
     compute_img_fn = None
     if cfg.data_cfg.use_images:
-        _, enc_params = init_vision_encoder(
-            image_size=cfg.data_cfg.image_size,
+        import jax
+        _device = 'cuda' if jax.default_backend() == 'gpu' else 'cpu'
+        encoder = init_vision_encoder(
             num_cameras=len(cfg.data_cfg.cameras),
-            per_cam_feat=cfg.per_cam_feat,
-            seed=cfg.seed,
+            device=_device,
         )
 
         def compute_img_fn(images):
-            return precompute_image_features(
-                images, enc_params,
-                per_cam_feat=cfg.per_cam_feat,
-                num_cameras=len(cfg.data_cfg.cameras),
-            )
+            return precompute_image_features(images, encoder)
 
     # Build dataset (full) → keep only validation
     flat_ds = build_multitask_dataset(

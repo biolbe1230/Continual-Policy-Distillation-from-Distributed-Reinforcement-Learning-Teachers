@@ -1,7 +1,8 @@
 import abc
 import time
 from collections import deque
-from typing import Deque, Generic, Self, TypeVar, override
+from typing import Deque, Generic, TypeVar
+from typing_extensions import Self, override
 
 import numpy as np
 import numpy.typing as npt

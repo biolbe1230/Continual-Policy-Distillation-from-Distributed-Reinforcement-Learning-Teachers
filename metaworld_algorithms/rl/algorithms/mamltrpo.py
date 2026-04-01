@@ -1,5 +1,5 @@
 import dataclasses
-from typing import Self, override
+from typing_extensions import Self, override
 
 import distrax
 import gymnasium as gym

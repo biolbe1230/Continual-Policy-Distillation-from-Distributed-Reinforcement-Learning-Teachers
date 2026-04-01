@@ -49,21 +49,14 @@ def load_episode(
     """Load a single HDF5 episode and return arrays.
 
     Returns dict with keys:
-      proprio    (T, 16)   float32
-      actions    (T, 14)   float32
+      proprio    (T, 14)   float32  (joint_action/vector)
+      actions    (T, 14)   float32  (joint_action/vector)
       images     (T, N_cam, H, W, 3) uint8   (only if use_images)
     """
     with h5py.File(str(hdf5_path), "r") as f:
-        left_ep = np.asarray(f["endpose/left_endpose"], dtype=np.float32)   # (T,7)
-        left_gr = np.asarray(f["endpose/left_gripper"], dtype=np.float32)   # (T,)
-        right_ep = np.asarray(f["endpose/right_endpose"], dtype=np.float32) # (T,7)
-        right_gr = np.asarray(f["endpose/right_gripper"], dtype=np.float32) # (T,)
-
-        proprio = np.concatenate(
-            [left_ep, left_gr[:, None], right_ep, right_gr[:, None]], axis=-1
-        )  # (T, 16)
-
+        # Use joint_action as both proprio and action (joint->joint mapping)
         actions = np.asarray(f["joint_action/vector"], dtype=np.float32)  # (T, 14)
+        proprio = actions.copy()  # (T, 14) — same space as action
 
         result: Dict[str, np.ndarray] = {"proprio": proprio, "actions": actions}
 
@@ -162,10 +155,28 @@ def build_task_dataset(
         done = np.zeros(T, dtype=bool)
         done[-1] = True
 
+        # Prepend (seq_len - 1) copies of first obs/action so that
+        # sliding-window training also sees partial-history sequences
+        # (matching repeat-first-obs padding used at inference time).
+        pad_len = cfg.seq_len - 1
+        if pad_len > 0:
+            obs = np.concatenate(
+                [np.tile(obs[0:1], (pad_len, 1)), obs], axis=0
+            )
+            padded_act = np.concatenate(
+                [np.tile(ep["actions"][0:1], (pad_len, 1)), ep["actions"]], axis=0
+            )
+            pad_done = np.zeros(pad_len, dtype=bool)
+            done = np.concatenate([pad_done, done])
+            pad_id = np.full(pad_len, ep_idx, dtype=np.int32)
+        else:
+            padded_act = ep["actions"]
+            pad_id = np.empty(0, dtype=np.int32)
+
         all_obs.append(obs)
-        all_act.append(ep["actions"])
+        all_act.append(padded_act)
         all_done.append(done)
-        all_ep_id.append(np.full(T, ep_idx, dtype=np.int32))
+        all_ep_id.append(np.concatenate([pad_id, np.full(T, ep_idx, dtype=np.int32)]))
 
     if not all_obs:
         raise RuntimeError(f"No valid episodes found for task '{task}' in {hdf5_dir}")
@@ -312,17 +323,18 @@ def train_val_split(
 
 # ─────────────── On-the-fly windowing (Sequpdate style) ───────────────
 
-def compute_valid_starts(dones: np.ndarray, seq_len: int) -> np.ndarray:
-    """Find valid window start indices, mirroring Sequpdate's logic.
+def compute_valid_starts(dones: np.ndarray, seq_len: int, chunk_size: int = 1) -> np.ndarray:
+    """Find valid window start indices.
 
-    A window ``[i, i+1, …, i+seq_len-1]`` is valid iff no ``done`` flag
-    is True inside the first ``seq_len - 1`` positions (the last position
-    is allowed to be a terminal step).
+    With ``chunk_size > 1`` (action chunking), the window must cover
+    ``seq_len + chunk_size - 1`` contiguous non-terminal steps so that
+    future action targets are available.
     """
+    total_window = seq_len + chunk_size - 1
     N = len(dones)
     valid = []
-    for i in range(N - seq_len + 1):
-        if not np.any(dones[i : i + seq_len - 1]):
+    for i in range(N - total_window + 1):
+        if not np.any(dones[i : i + total_window - 1]):
             valid.append(i)
     return np.array(valid, dtype=np.int64)
 
@@ -332,12 +344,46 @@ def build_batch_from_starts(
     act: np.ndarray,
     starts: np.ndarray,
     seq_len: int,
+    chunk_size: int = 1,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Build ``(B, seq_len, dim)`` observation and action windows on-the-fly.
+    """Build observation and action windows on-the-fly.
 
-    This avoids pre-materialising all overlapping windows, saving ~seq_len×
-    the memory used by ``make_sequence_dataset``.
+    obs:  (B, seq_len, obs_dim)
+    act:  (B, chunk_size, act_dim) — future actions starting from the last obs step.
     """
     batch_obs = np.stack([obs[s : s + seq_len] for s in starts])
-    batch_act = np.stack([act[s : s + seq_len] for s in starts])
+    batch_act = np.stack([act[s + seq_len - 1 : s + seq_len - 1 + chunk_size] for s in starts])
     return batch_obs, batch_act
+
+# ─────────────── Dataset normalisation statistics ───────────────
+
+def compute_dataset_stats(
+    obs: np.ndarray, act: np.ndarray
+) -> Dict[str, np.ndarray]:
+    """Compute per-dimension mean/std for z-score normalisation.
+
+    Args:
+        obs: (N, obs_dim) flat observations
+        act: (N, act_dim) flat actions
+    Returns:
+        dict with obs_mean, obs_std, act_mean, act_std (all float32)
+    """
+    return {
+        "obs_mean": obs.mean(axis=0).astype(np.float32),
+        "obs_std":  obs.std(axis=0).astype(np.float32).clip(min=1e-6),
+        "act_mean": act.mean(axis=0).astype(np.float32),
+        "act_std":  act.std(axis=0).astype(np.float32).clip(min=1e-6),
+    }
+
+
+def save_dataset_stats(stats: Dict[str, np.ndarray], path: pathlib.Path) -> None:
+    """Save normalisation stats to an npz file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(str(path), **stats)
+
+
+def load_dataset_stats(path: pathlib.Path) -> Dict[str, np.ndarray]:
+    """Load normalisation stats from an npz file."""
+    data = np.load(str(path))
+    return {k: data[k] for k in data.files}
+

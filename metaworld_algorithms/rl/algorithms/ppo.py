@@ -1,7 +1,8 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Literal, Self, override
+from typing import Literal
+from typing_extensions import Self, override
 import time
 import chex
 import distrax
@@ -44,7 +45,8 @@ from metaworld_algorithms.types import (
 from .utils import LinearFeatureBaseline, compute_gae, explained_variance
 from .base import OnPolicyAlgorithm
 from collections import deque
-from typing import Deque, Optional, Self 
+from typing import Deque, Optional
+from typing_extensions import Self
 
 import orbax.checkpoint as ocp
 

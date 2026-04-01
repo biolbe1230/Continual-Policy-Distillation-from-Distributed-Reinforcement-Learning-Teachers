@@ -1,7 +1,7 @@
 # pyright: reportAttributeAccessIssue=false, reportIncompatibleMethodOverride=false, reportOptionalMemberAccess=false
 from dataclasses import dataclass
 from functools import cached_property
-from typing import override
+from typing_extensions import override
 import metaworld
 import gymnasium as gym
 import numpy as np

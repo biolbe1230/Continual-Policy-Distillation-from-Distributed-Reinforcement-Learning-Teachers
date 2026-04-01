@@ -16,7 +16,8 @@ from orbax.checkpoint import PyTreeCheckpointer
 import orbax
 from jaxtyping import Array
 from dataclasses import dataclass, replace
-from typing import List, Optional, Tuple, Self
+from typing import List, Optional, Tuple
+from typing_extensions import Self
 from queue import PriorityQueue
 from collections import defaultdict
 from metaworld_algorithms.config.envs import EnvConfig
