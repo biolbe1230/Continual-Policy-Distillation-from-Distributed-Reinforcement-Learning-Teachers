@@ -1227,10 +1227,13 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
             for i in range(step_per_epoch):
                 step = i * batch_size
                 batch_indices = shuffled_starts[step:step+batch_size]
-                batch_obs = np.stack([observations[i:i+self.seq_len+1] for i in batch_indices])
-                batch_means = np.stack([teacher_means[i:i+self.seq_len+1] for i in batch_indices])
-                batch_stds  = np.stack([teacher_stds[i:i+self.seq_len+1] for i in batch_indices])
-                batch_id = np.stack([task_ids[i:i+self.seq_len] for i in batch_indices])
+                # 向量化索引：避免 Python 循环，直接构造 (batch, seq_len+1) 的下标矩阵
+                _idx_long = batch_indices[:, None] + np.arange(self.seq_len + 1)  # (batch, seq_len+1)
+                _idx_short = batch_indices[:, None] + np.arange(self.seq_len)     # (batch, seq_len)
+                batch_obs = observations[_idx_long]
+                batch_means = teacher_means[_idx_long]
+                batch_stds  = teacher_stds[_idx_long]
+                batch_id = task_ids[_idx_short]
                 
                 # print(batch_id.shape)
                 dropout_key, new_dropout_key = jax.random.split(self.stats['dropout_key'])
@@ -2177,7 +2180,7 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
                     merged_params_flat[key] = merged_val
                     
                     mask_val = jnp.zeros_like(merged_val, dtype=jnp.float32)
-                    mask_val = mask_val.at[:old_num_experts, ...].set(1.0)
+                    mask_val = mask_val.at[:old_num_experts, ...].set(0.0)
                     mask_val = mask_val.at[old_num_experts:, ...].set(1.0)
                     mask_flat[key] = mask_val
                     
@@ -2185,7 +2188,7 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
                 else:
                     merged_params_flat[key] = old_val
                     if 'fc' in key or 'log_head' in key:
-                        mask_flat[key] = jnp.zeros_like(old_val, dtype=jnp.float32)  # 可训练
+                        mask_flat[key] = jnp.zeros_like(old_val, dtype=jnp.float32)  # 冻结
                     else:
                         mask_flat[key] = jnp.zeros_like(old_val, dtype=jnp.float32)  # 冻结
             else:
@@ -2389,12 +2392,14 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
             )
         elif type == 'gating':
             param_mask = self.build_mask_for_gating(
-                params=params
+                params=params,
+                old_num_experts=self.num_experts - 1
             )
         elif type == 'unfreeze':
             param_mask = None
         else:
             raise ValueError(f"Unknown freeze type: {type}")
+        # return self.replace(_param_mask=param_mask)
         self.replace(_param_mask=param_mask)
 
     def build_mask_for_frozen_experts(self, params: FrozenDict, old_num_experts: int) -> FrozenDict:
@@ -2418,29 +2423,24 @@ class DTKW(OnPolicyAlgorithm[DTKWConfig]):
             
         return freeze(unflatten_dict(mask_flat))
 
-    def build_mask_for_gating(self, params: FrozenDict) -> FrozenDict:
+    def build_mask_for_gating(self, params: FrozenDict, old_num_experts: int) -> FrozenDict:
         """
-        仅冻结gating
+        冻结gating + 旧专家 ，只允许新专家（index=old_num_experts）+ 共享层更新
         """
         params_flat = flatten_dict(unfreeze(params))
         mask_flat = {}
         for key, leaf in params_flat.items():
-            # print(f"[Fr] {key}", end='->')
             if 'moe' in key and 'gate' in key:
-                # print(f"\033[33mFreeze Gate\033[0m")
+                # 冻结 gating
                 mask_flat[key] = jnp.zeros_like(leaf, dtype=jnp.float32)
             elif 'moe' in key and 'experts' in key:
-                # print(f"\033[32mTrain Experts\033[0m")
-                mask_flat[key] = jnp.ones_like(leaf, dtype=jnp.float32)
-            # elif 'fc' in key or 'log_head' in key or 'attention' in key:
-            #     print(f"\033[32mTrain Shared\033[0m")
-            #     mask_flat[key] = jnp.ones_like(leaf, dtype=jnp.float32)
-            # else:
-            #     print(f"\033[33mFreeze Shared\033[0m")
-            #     mask_flat[key] = jnp.zeros_like(leaf, dtype=jnp.float32)
+                # 只放行新专家 (index=old_num_experts)，冻结旧专家
+                mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
+                mask_val = mask_val.at[old_num_experts:, ...].set(1.0)
+                mask_flat[key] = mask_val
             else:
-                # print(f"\033[32mTrain Shared\033[0m")
-                mask_flat[key] = jnp.ones_like(leaf, dtype=jnp.float32)
+                # 共享层不冻结
+                mask_flat[key] = jnp.zeros_like(leaf, dtype=jnp.float32)
         return freeze(unflatten_dict(mask_flat))
 
     def align_ewc_to_new_params(

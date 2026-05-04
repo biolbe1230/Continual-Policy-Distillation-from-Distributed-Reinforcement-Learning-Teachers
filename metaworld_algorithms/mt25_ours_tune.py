@@ -404,21 +404,50 @@ class TestRun:
         # Evaluate Teachers (Baseline)
         print(f"\033[1;36m=== Evaluating Teachers (Baseline) ===\033[0m")
         baseline_success = {}
-        for worker in self.workers:
-            print(f"=== MT1 Evaluation for Worker {worker.worker_id} ===")
-            env_config = MetaworldConfig(
-                env_id="MT1",
-                env_name=worker.task_id,
-                terminate_on_success=False,
-            )
-            worker_env = env_config.spawn(seed=self.seed)
+        # for worker in self.workers:
+        #     print(f"=== MT1 Evaluation for Worker {worker.worker_id} ===")
+        #     env_config = MetaworldConfig(
+        #         env_id="MT1",
+        #         env_name=worker.task_id,
+        #         terminate_on_success=False,
+        #     )
+        #     worker_env = env_config.spawn(seed=self.seed)
             
-            if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
-                worker_env.autoreset_mode = AutoresetMode.SAME_STEP
-            mean_success_rate, mean_returns, _ = (env_config.evaluate(worker_env, worker.algorithm, 20))
-            baseline_success[worker.task_id] = mean_success_rate
-            print(f"Worker {worker.worker_id} ({worker.task_id}) - Success Rate: {mean_success_rate:.4f}")
-            worker_env.close()
+        #     if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
+        #         worker_env.autoreset_mode = AutoresetMode.SAME_STEP
+        #     mean_success_rate, mean_returns, _ = (env_config.evaluate(worker_env, worker.algorithm, 20))
+        #     baseline_success[worker.task_id] = mean_success_rate
+        #     print(f"Worker {worker.worker_id} ({worker.task_id}) - Success Rate: {mean_success_rate:.4f}")
+        #     worker_env.close()
+
+        baseline_success = {
+            "reach-v3": 1.0000,
+            "push-v3": 0.3000,
+            "pick-place-v3": 0.9500,
+            "door-open-v3": 1.0000,
+            "drawer-open-v3": 1.0000,
+            "drawer-close-v3": 1.0000,
+            "button-press-topdown-v3": 1.0000,
+            "peg-insert-side-v3": 1.0000,
+            "window-open-v3": 1.0000,
+            "window-close-v3": 1.0000,
+            "coffee-pull-v3": 0.7000,
+            "pick-out-of-hole-v3": 0.8000,
+            "disassemble-v3": 0.0000,
+            "pick-place-wall-v3": 0.5000,
+            "basketball-v3": 0.1500,
+            "stick-pull-v3": 0.5500,
+            "button-press-wall-v3": 0.6500,
+            "faucet-open-v3": 1.0000,
+            "door-lock-v3": 0.9500,
+            "lever-pull-v3": 1.0000,
+            "sweep-into-v3": 0.5500,
+            "faucet-close-v3": 1.0000,
+            "coffee-button-v3": 1.0000,
+            "button-press-topdown-wall-v3": 1.0000,
+            "dial-turn-v3": 1.0000,
+        }
+        print("Baseline success rates hardcoded from pre-evaluated workers.")
 
         # Define 5 stages (5 tasks each)
         all_tasks = ENVLIST["MT25"]
@@ -476,7 +505,16 @@ class TestRun:
                 self.central_model = self.central_model.expand_experts(num_experts_to_add)
 
             if stage_idx >= 1:
+                # self.central_model = self.central_model.freeze_params(type='experts')
                 self.central_model.freeze_params(type='experts')
+                _mask = self.central_model._param_mask
+                if _mask is None:
+                    print(f"\033[1;31m[FreezeDebug] experts: _param_mask is None — 未冻结任何参数!\033[0m")
+                else:
+                    _leaves = jax.tree_util.tree_leaves(_mask)
+                    _total = sum(l.size for l in _leaves)
+                    _frozen = sum(int((l == 0).sum()) for l in _leaves)
+                    print(f"\033[1;32m[FreezeDebug] experts: {_frozen}/{_total} 个参数被冻结 ({_frozen/_total*100:.1f}%)\033[0m")
                 self.central_model = self.central_model.replace(distill_epoch=2)
                 
                 # # Expand Gating Buffer
@@ -676,11 +714,26 @@ class TestRun:
                 if stage_idx >= 1 and j == 0:
                     # 过第一轮，冻结gating，只更新专家进行pureMSE蒸馏
                     print("\033[1;33mFreezing gating network parameters for subsequent rounds...\033[0m")
+                    # self.central_model = self.central_model.freeze_params(type='gating')
                     self.central_model.freeze_params(type='gating')
+                    _mask = self.central_model._param_mask
+                    if _mask is None:
+                        print(f"\033[1;31m[FreezeDebug] gating: _param_mask is None — 未冻结任何参数!\033[0m")
+                    else:
+                        _leaves = jax.tree_util.tree_leaves(_mask)
+                        _total = sum(l.size for l in _leaves)
+                        _frozen = sum(int((l == 0).sum()) for l in _leaves)
+                        print(f"\033[1;32m[FreezeDebug] gating: {_frozen}/{_total} 个参数被冻结 ({_frozen/_total*100:.4f}%) — gate Dense 层共 {_frozen} 个路由参数\033[0m")
                     self.central_model = self.central_model.replace(distill_epoch=3, distill_loss='pureMSE')
 
             # Unfreeze everything for next stage
+            # self.central_model = self.central_model.freeze_params(type='unfreeze')
             self.central_model.freeze_params(type='unfreeze')
+            _mask = self.central_model._param_mask
+            if _mask is None:
+                print(f"\033[1;32m[FreezeDebug] unfreeze: _param_mask=None — 已解冻所有参数\033[0m")
+            else:
+                print(f"\033[1;31m[FreezeDebug] unfreeze: _param_mask 非 None — 解冻失败!\033[0m")
 
             # Update accumulated replay buffer
             #NOTE: 使用累积重放缓冲区
@@ -702,10 +755,15 @@ class TestRun:
             stage_mt25_env = stage_mt25_eval_config.spawn(seed=self.seed + 300 + stage_idx)
             stats = dict(self.central_model.stats)
             stats['current_test_envs'] = len(ENVLIST["MT25"])
-            self.central_model = self.central_model.replace(stats=stats)
+            mt25_task_embed = [self.task_embed.get(name) for name in ENVLIST["MT25"]]
+            _backup_task_embed = self.central_model.task_embed
+            self.central_model = self.central_model.replace(stats=stats, task_embed=mt25_task_embed)
             mean_suc, _, mean_suc_pertask = stage_mt25_eval_config.evaluate(
-                stage_mt25_env, self.central_model, f"test_MT25_stage_{stage_idx+1}", num_episodes=20
+                stage_mt25_env, self.central_model, num_episodes=20
             )
+            # Restore task_embed for subsequent training
+            stats['current_test_envs'] = len(sorted_env_names)
+            self.central_model = self.central_model.replace(stats=stats, task_embed=_backup_task_embed)
             stage_mt25_env.close()
 
             print(f"\033[1;33m[MT25 Performance]\033[0m")

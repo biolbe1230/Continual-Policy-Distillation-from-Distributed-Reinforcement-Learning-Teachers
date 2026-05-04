@@ -70,7 +70,7 @@ def main() -> None:
                 use_tanh = False,
             ),
             hidden_size= 256,
-            distill_num_epochs = 2,
+            distill_num_epochs = 3,
             seq_len = 20,
             test_envs = 25,
             use_one_hot = False,
