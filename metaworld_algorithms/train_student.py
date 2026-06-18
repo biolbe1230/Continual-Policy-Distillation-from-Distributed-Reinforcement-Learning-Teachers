@@ -1,0 +1,1035 @@
+"""
+This script is used for testing distillation.
+If you save workers' params, then you can use this to directly distill a central model.
+"""
+import jax
+import re
+import json
+import matplotlib.pyplot as plt
+import seaborn as sns
+import jax.numpy as jnp
+import numpy as np
+import orbax.checkpoint as ocp
+import wandb
+import shutil
+import time
+import random
+import pathlib
+from orbax.checkpoint import PyTreeCheckpointer
+from jaxtyping import Array
+from dataclasses import dataclass
+from typing import List, Optional, Tuple, Self
+from queue import PriorityQueue
+from collections import defaultdict
+
+from metaworld.policies import ENV_POLICY_MAP
+from metaworld_algorithms.config.envs import EnvConfig
+from metaworld_algorithms.envs import MetaworldConfig
+from gymnasium.vector.vector_env import AutoresetMode
+from metaworld_algorithms.config.rl import AlgorithmConfig
+from metaworld_algorithms.types import CheckpointMetadata, GymVectorEnv, METAWORLD_ENV_NAMES
+from metaworld_algorithms.rl.algorithms import (
+    get_algorithm_for_config, 
+    Algorithm, 
+    CPD, CPDConfig,
+    WorkerPPO, WorkerPPOConfig,
+    TE, TEConfig,
+)
+from metaworld_algorithms.types import ENCODERS,ENVLIST
+# from sklearn.decomposition import PCA
+# from sklearn.cluster import KMeans
+# from sklearn.metrics.pairwise import rbf_kernel
+from .distribute_run import Worker, WorkerStatus
+
+@dataclass
+class Run:
+    run_name: str
+    seed: int
+    data_dir: pathlib.Path
+    teacher_dir: pathlib.Path
+    te_dir: pathlib.Path
+
+    env: EnvConfig
+    central_algorithm_config: AlgorithmConfig
+    test_worker_config : AlgorithmConfig
+    task_embedding_config: TEConfig
+    # 主模型参数更新队列
+    update_queue: PriorityQueue = PriorityQueue()
+
+    load_pretrained: bool = False
+    load_task_embedder: bool = False
+    load_cm_path: Optional[pathlib.Path] = None
+    
+    distill_batch_size: int = 256  # 每次蒸馏的批次大小
+    distill_num_epochs: int =  8   # 蒸馏的 epoch 数
+    num_steps: int = 16384         # 每个worker收集的数据量
+    rounds: int = 8
+    use_te: bool = False
+
+    # Replay params
+    use_replay: bool = True
+
+    # expand expert params
+    use_expand: bool = True
+    num_experts_to_add: int = 2
+    
+    def __post_init__(self) -> None:
+        self._timestamp = str(int(time.time()))
+        self._wandb_enabled = False
+        # assert isinstance(self.central_algorithm_config, CPDConfig) # only support CPD
+        assert isinstance(self.test_worker_config, WorkerPPOConfig) # only support WorkerPPO
+
+    def _get_data_dir(self) -> pathlib.Path:
+        return self.data_dir.absolute() / self.run_name
+    
+    def _get_teacher_dir(self) -> pathlib.Path:
+        return self.teacher_dir.absolute()
+    
+    def _get_te_dir(self) -> pathlib.Path:
+        return self.te_dir.absolute() / "task_embed"
+
+    def _init_central_model(self) -> Algorithm:
+        algorithm_cls = get_algorithm_for_config(self.central_algorithm_config)
+        central_model = algorithm_cls.initialize(
+            self.central_algorithm_config, self.env, seed=self.seed
+        )
+        if self.load_pretrained:
+            assert self.load_cm_path is not None
+            checkpointer = PyTreeCheckpointer()
+            load_path = self._get_data_dir() / self.load_cm_path
+            cm_params = checkpointer.restore(load_path)
+            central_model = central_model.replace(policy=central_model.policy.replace(params=cm_params))
+        print("initialized central model")
+        return central_model
+    
+    def _init_task_embedder(self) -> TE:
+        task_embedder = TE(self.task_embedding_config,self.task_embedding_config.policy_config,seed=self.seed)
+
+        if self.load_task_embedder:
+            print(f"Attempting to load pretrained Task Embedder parameters...")
+            try:
+                checkpointer = PyTreeCheckpointer()
+                load_path = self._get_te_dir()
+                loaded_params = checkpointer.restore(load_path)
+                task_embedder.params = loaded_params
+                new_opt_state = task_embedder.tx.init(loaded_params)
+                task_embedder.opt_state = new_opt_state
+                
+
+                print(f"Successfully loaded Task Embedder parameters from {load_path}")
+            except Exception as e:
+                print(f"Error loading Task Embedder: {e}. Using newly initialized parameters instead.")
+        else:
+            print("Initialized new Task Embedder parameters.")
+            
+
+        return task_embedder
+    
+    def _init_workers(self, sample_env: List[str]) -> List[Worker]:
+        workers = []
+        checkpointer = PyTreeCheckpointer()
+        # Assert that saved workers' quantity equals to sample_env
+        for worker_id, task_name in enumerate(sample_env):
+            algorithm_cls = get_algorithm_for_config(self.test_worker_config)
+            worker_env = MetaworldConfig(
+                env_id="MT1",
+                env_name=task_name,
+                terminate_on_success=True,
+                use_one_hot=False,
+            )
+            worker_algorithm = algorithm_cls.initialize(
+                self.test_worker_config, worker_env, seed=self.seed + worker_id
+            )
+            # file addr refer to distribute_run.py
+            worker_params = checkpointer.restore(self._get_teacher_dir() / f"{task_name}")  
+
+            worker = Worker(
+                worker_id=worker_id,
+                algorithm=worker_algorithm.replace(policy=worker_algorithm.policy.replace(params=worker_params)),
+                task_id=task_name,
+                env_config=self.env,
+                status=WorkerStatus.IDLE,
+            )
+            workers.append(worker)
+        return workers
+
+    def _collect_workers_data(self, workers: List[Worker], env_names: List[str]) -> None:
+        # 初始化累积的数据集
+        accumulated_dataset = None
+        replay_buffer = {}
+        for worker in workers:
+            worker_id = worker.worker_id
+            env_name = env_names[worker_id]
+            print(f"=== Processing Worker {worker_id} with env {env_name} ===")
+            
+            # === 1. 生成环境 & 采样数据 ===
+            env_config = MetaworldConfig(
+                env_id="MT1",
+                env_name=env_name,
+                terminate_on_success=False,
+                use_one_hot=False,
+            )
+            worker_env = env_config.spawn(seed=self.seed + worker_id)
+            if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
+                worker_env.autoreset_mode = AutoresetMode.SAME_STEP   # 尝试强行修改
+            # mean_success_rate, mean_returns, _ = env_config.evaluate(worker_env, worker.algorithm, num_episodes=20)
+            # worker_env.close()
+            # print(f"[Pre-Distill Eval] Worker {worker.worker_id} ({env_name}) - Success Rate: {mean_success_rate:.4f}")
+            steps = self.num_steps
+            
+            start = time.time()
+
+            if self.test_worker_config.use_expert_policy and env_name in ENV_POLICY_MAP:
+                print(f"Collecting {steps} steps of distillation data from worker {worker_id} using expert policy...")
+                distillation_dataset, _ = worker.algorithm._collect_expert_data(
+                    worker_env, num_steps=steps, worker_id=worker.worker_id, env_name = env_name
+                )
+            else:
+                print(f"Collecting {steps} steps of distillation data from worker {worker_id} using teacher policy...")
+                distillation_dataset, _ = worker.algorithm._collect_distillation_data(
+                    worker_env, num_steps=steps, worker_id=worker.worker_id, env_name = env_name # 采样步数可配置
+                )
+            end = time.time()
+            print(f"Collect finish using {end - start}s. Start update...")
+
+            rng = jax.random.PRNGKey(self.seed + worker_id)
+
+            # === 2. 拆分轨迹 ===
+            cur_trajs = self.split_into_trajectories(distillation_dataset)
+            for traj in cur_trajs:
+                traj["task_id"] = worker_id  
+
+            # === 3. 筛选最优轨迹集合 ===
+            best_traj = TrajectorySelector.select_topk_trajs(
+                cur_trajs, 
+                10, 
+                score_method='random',      # Literal['ffs', 'dpp']
+                emb_method='base',   # Literal['base', 'keyframe']
+            )
+            
+            # === 4. 嵌入任务表示 ===
+            if self.use_te:
+                worker_te = [self.task_embedder.get_embedding(traj) for traj in best_traj]
+                # NOTE: 根据筛选的轨迹得到 te 的平均作为 task_id，并更新 task_embed
+                self.task_embed[env_name] = jnp.mean(jnp.stack(worker_te), axis=0)
+                embedding_array = jnp.broadcast_to(self.task_embed[env_name][None, None, :], (distillation_dataset['observations'].shape[0], 1, self.task_embed[env_name].shape[-1]))
+                distillation_dataset['observations'] = jnp.concatenate([embedding_array, distillation_dataset['observations']], axis=-1)
+
+                # print(distillation_dataset['observations'].shape)
+
+                # Also add task embed to the selected best trajectory's observations
+                for traj in best_traj:
+                    B, S, D = traj['observations'].shape  # shape should be (batch, seq_len, obs_dim)
+                    embedding_array = jnp.broadcast_to(self.task_embed[env_name][None, None, :], (B, S, self.task_embed[env_name].shape[-1]))
+                    traj['observations'] = jnp.concatenate([embedding_array, traj['observations']], axis=-1)
+            
+            # === 5. 聚合数据操作 ===
+            if accumulated_dataset is None:
+                accumulated_dataset = distillation_dataset
+            else:
+                accumulated_dataset = {
+                    k: jnp.concatenate([accumulated_dataset[k], distillation_dataset[k]], axis=0)
+                    for k in accumulated_dataset.keys()
+                }
+
+            # Accumulate replay buffer
+            replay_buffer[env_name] = self.traj2dataset(best_traj)
+            print(f"[Collect Workers] Dataset shape: {replay_buffer[env_name]['observations'].shape}")
+            # print(f"[Collect Workers] Add {len(best_traj)} trajs to replay buffer.")
+
+            # Clean up
+            worker_env.close()
+
+        return accumulated_dataset, replay_buffer
+    
+    def get_num_to_expand(self) -> int:
+        return self.num_experts_to_add
+
+    def enable_wandb(self, project: str, entity: str, **wandb_kwargs) -> None:
+        self._wandb_enabled = True
+        self._wandb_project = project
+        self._wandb_entity = entity
+
+        run_id = f"{self.run_name}_{self.seed}_{self._timestamp}"
+
+        self._wandb_run_id = run_id
+        wandb.init(
+            dir=str(self._get_data_dir()), 
+            project=project,
+            entity=entity,
+            name=self._wandb_run_id,
+            **wandb_kwargs
+        )
+
+    def _save_params(self, save_name: str | pathlib.Path) -> None:
+        """保存当前中心模型参数到指定目录"""
+        save_path = self._get_data_dir() / save_name
+        if save_path.exists():
+            shutil.rmtree(save_path)  
+        PyTreeCheckpointer().save(save_path.absolute(), self.central_model.policy.params)
+        print(f"\033[1;34m[Checkpoint] Saved model to {save_name}\033[0m")
+
+    def _load_params(self, save_name: str | pathlib.Path) -> None:
+        """读取指定目录的参数并覆盖当前中心模型"""
+        save_path = self._get_data_dir() / save_name
+        if not save_path.exists():
+            print(f"\033[1;31m[Error] Checkpoint {save_name} not found!\033[0m")
+            return
+        
+        loaded_params = PyTreeCheckpointer().restore(save_path.absolute())
+        self.central_model = self.central_model.replace(
+            policy=self.central_model.policy.replace(params=loaded_params)
+        )
+        print(f"\033[1;34m[Checkpoint] Loaded model from {save_name}\033[0m")
+
+
+    def start(self):
+        if jax.device_count("gpu") < 1 and jax.device_count("tpu") < 1:
+            raise RuntimeError(
+                "No accelerator found, aborting. Devices: %s" % jax.devices()
+            )
+        
+        random.seed(self.seed)
+        np.random.seed(self.seed)
+
+        local_time = time.localtime()
+        formatted_start_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+        safe_time = formatted_start_time.replace(" ", "_").replace(":", "-")
+        print(self.central_algorithm_config)
+        
+        print(f"\033[1;32mInitializing central model with learning rate {self.central_algorithm_config.learning_rate}\033[0m")
+        self.central_model = self._init_central_model()
+        
+        if self.use_te:
+            self.task_embedder = self._init_task_embedder()
+            
+        # Get environment names
+        sample_env_names = ENVLIST[self.env.env_id]
+        # sample_env_names = TRAIN_ENV_LIST
+
+        # Initialize workers
+        print(f"\033[1;32mInitializing workers...\033[0m")
+        self.workers = self._init_workers(sample_env_names)
+
+        self.task_embed = {
+            sample_env_names[w.worker_id]: jnp.zeros((self.task_embedding_config.policy_config.embedding_dim,))
+            for w in self.workers
+        }
+
+        # Evaluate Teachers (Baseline)
+        print(f"\033[1;36m=== Evaluating Teachers (Baseline) ===\033[0m")
+        baseline_success = {}
+        
+        # 重排workers
+        sorted_task_sequence = TRAIN_ENV_LIST
+        sorted_workers = []
+        for idx, task in enumerate(sorted_task_sequence):
+            for worker in self.workers:
+                if worker.task_id == task:
+                    worker.worker_id = idx
+                    sorted_workers.append(worker)
+                    break
+        
+        self.workers = sorted_workers
+        sample_env_names = [worker.task_id for worker in self.workers]
+        print(f"\033[32mSorted workers by predefined task sequence: {sample_env_names}\033[0m")
+
+
+        for worker in self.workers:
+            # print(f"=== MT1 Evaluation for Worker {worker.worker_id} ===")
+            env_config = MetaworldConfig(
+                env_id="MT1",
+                env_name=worker.task_id,
+                terminate_on_success=False,
+                use_one_hot=False,
+            )
+            worker_env = env_config.spawn(seed=self.seed)
+            
+            if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
+                worker_env.autoreset_mode = AutoresetMode.SAME_STEP
+                
+            mean_success_rate, _, _ = (env_config.evaluate(worker_env, worker.algorithm, 50))
+            baseline_success[worker.task_id] = mean_success_rate  # 使用实际评估的成功率
+            print(f"Worker {worker.worker_id} ({worker.task_id}) - Success Rate: {baseline_success[worker.task_id]:.4f}")
+            worker_env.close()
+
+        if self._wandb_enabled:
+            wandb.config.update({
+                "baselines": baseline_success,
+            }, allow_val_change=True)
+
+        # Define 5 stages (5 tasks each)
+        group_size = 5
+        stages = [set(sample_env_names[i:i+group_size]) for i in range(0, len(sample_env_names), group_size)]
+        accumulated_dataset_for_buffer = None # To store all data for generating gating buffer
+        accumulated_replay_buffer = {}
+        add_experts_meta = []
+
+        for stage_idx, current_tasks in enumerate(stages):
+            # NOTE: 继承上一阶段模型参数 (不重新初始化)
+            # print(f"\033[1;32mRe-Initializing central model for Stage {stage_idx + 1}...\033[0m")
+            # self.central_model = self._init_central_model()
+            
+            best_stage_score = -1.0
+            print(f"\n\n========== Stage {stage_idx + 1} / {len(stages)} ==========")
+            print(f"Tasks: {current_tasks}")
+            
+            current_workers = [w for w in self.workers if w.task_id in current_tasks]
+            
+            # Collect data for current stage
+            dataset_current_stage, replay_buffer_current_stage = self._collect_workers_data(
+                current_workers, sample_env_names
+            )
+            
+            # Update accumulated dataset for gating buffer generation
+            if accumulated_dataset_for_buffer is None:
+                accumulated_dataset_for_buffer = dataset_current_stage
+            else:
+                accumulated_dataset_for_buffer = {
+                    k: jnp.concatenate([accumulated_dataset_for_buffer[k], dataset_current_stage[k]], axis=0)
+                    for k in accumulated_dataset_for_buffer.keys()
+                }
+
+            # Update Task Embeddings (if used)
+            # Ensure the order of task embeddings matches the order of workers (and thus task_ids in data)
+
+            # print(f"\033[1;33m[DEBUG] Tasks before sort (Set): {current_tasks}\033[0m")
+            sorted_env_names = [w.task_id for w in current_workers]
+            print(f"\033[1;33m[DEBUG] Tasks after sort (Worker Order): {sorted_env_names}\033[0m")            
+            task_embed_list = [self.task_embed.get(name) for name in sorted_env_names]
+            self.central_model = self.central_model.replace(task_embed=task_embed_list)
+
+            # Prepare for Distillation
+            # NOTE: 使用动态专家拓展
+            if self.use_expand and stage_idx > 0:
+                current_experts = self.central_model.num_experts
+                new_experts = current_experts + self.num_experts_to_add
+                print(f"\033[1;33mExpanding experts from {current_experts} to {new_experts} (adding {self.num_experts_to_add})...\033[0m")
+                
+                self.central_model = self.central_model.expand_experts(self.num_experts_to_add)
+                self.central_model.freeze_params(type='experts', old_num_experts=current_experts)
+                self.central_model = self.central_model.replace(distill_epoch=2)
+
+                add_experts_meta.append(self.num_experts_to_add)
+
+            if self._wandb_enabled:
+                wandb.log({
+                    "data/num_experts": self.central_model.num_experts,
+                }, step=self.central_model.stats['step'])
+            
+            # Distill Loop
+            for j in range(self.rounds):
+                print(f"\n--- Round {j+1} / {self.rounds} ---")
+                
+                # Update
+                start = time.time()
+                self.central_model, log_dict = self.central_model.Sequpdate(
+                    dataset_current_stage,
+                    learning_rate=self.central_algorithm_config.learning_rate,
+                    batch_size=self.distill_batch_size,
+                    # NOTE: 使用累积重放缓冲区
+                    replay_dataset=accumulated_replay_buffer if (self.use_replay and len(accumulated_replay_buffer) > 0) else None,
+                    wandb_enabled=self._wandb_enabled
+                )
+                end = time.time()
+                print(f"Update finished in {end - start:.2f}s")
+
+                # Evaluate on Current Stage Tasks
+                print(f"\033[1;36m=== Evaluating on Current Stage Tasks (Round {j+1}) ===\033[0m")
+                
+                # Use custom-mt-envs to evaluate only specific tasks
+                env_config_eval = MetaworldConfig(
+                    env_id="custom-mt-envs", 
+                    terminate_on_success=False, 
+                    use_one_hot=self.env.use_one_hot,
+                    envs_list=sorted_env_names # Use the sorted list of current tasks
+                )
+                env_eval = env_config_eval.spawn(seed=self.seed + 100 + j) 
+                
+                # Update stats for evaluation
+                stats = dict(self.central_model.stats)
+                stats['current_test_envs'] = len(sorted_env_names)
+                self.central_model = self.central_model.replace(stats=stats)
+
+                # Evaluate
+                mean_success_rate, _, mean_success_per_task = env_config_eval.evaluate(
+                    env_eval, self.central_model, num_episodes=10 
+                )
+                env_eval.close()
+
+                # Print Current Tasks Success
+                print(f"\033[1;33m[Current Tasks Performance]\033[0m")
+                current_stage_success = []
+                current_stage_baseline = []
+                for task in sorted_env_names:
+                    success = mean_success_per_task.get(task, 0.0)
+                    baseline = baseline_success.get(task, 0.0)
+                    current_stage_success.append(success)
+                    current_stage_baseline.append(baseline)
+                    if baseline > 0:
+                        ratio = success / baseline
+                    else:
+                        ratio = 1.0 if success >= baseline else 0.0
+                    print(f"  {task}: {success:.2f} ({baseline:.2f},{ratio*100:.0f}%)")
+                
+                avg_current = np.mean(current_stage_success) if current_stage_success else 0.0
+                avg_baseline = np.mean(current_stage_baseline) if current_stage_baseline else 0.0
+                avg_ratio = avg_current / avg_baseline if avg_baseline > 0 else 0.0
+                print(f"  Average Current Stage: {avg_current:.4f} ({avg_baseline:.4f},{avg_ratio*100:.0f}%)")
+
+
+                # # Save Latest Model
+                # self._save_params(f"{safe_time}_stage_{stage_idx+1}_latest_ckpt")
+
+                # Print Mean Success Rate
+                print(f"✅ Mean Success Rate: {mean_success_rate:.4f}")
+
+                # Evaluate Previous Tasks (if any)
+                avg_prev = 0
+                if stage_idx > 0:
+                    previous_tasks = set()
+                    for prev_stage_idx in range(stage_idx):
+                        previous_tasks.update(stages[prev_stage_idx])
+                    
+                    sorted_prev_tasks = sorted(list(previous_tasks))
+                    print(f"\n\033[1;36m=== Evaluating on Previous Tasks (Round {j+1}) ===\033[0m")
+                    
+                    env_config_prev = MetaworldConfig(
+                        env_id="custom-mt-envs", 
+                        terminate_on_success=True, 
+                        use_one_hot=self.env.use_one_hot,
+                        envs_list=sorted_prev_tasks
+                    )
+                    env_prev = env_config_prev.spawn(seed=self.seed + 200 + j)
+                    
+                    # Update stats
+                    stats = dict(self.central_model.stats)
+                    stats['current_test_envs'] = len(sorted_prev_tasks)
+                    # Need to update task_embed to include previous tasks for evaluation
+                    # But we should be careful not to mess up the training embedding which is currently set to current_tasks
+                    # Actually, for evaluation, we need the embeddings for the tasks being evaluated.
+                    # The central_model.task_embed currently only has current_tasks.
+                    # We need to temporarily swap it.
+                    
+                    current_task_embed_backup = self.central_model.task_embed
+                    prev_task_embed_list = [self.task_embed.get(name) for name in sorted_prev_tasks]
+                    
+                    self.central_model = self.central_model.replace(
+                        task_embed=prev_task_embed_list,
+                        stats=stats
+                    )
+                    
+                    mean_success_prev, _, mean_success_per_task_prev = env_config_prev.evaluate(
+                        env_prev, self.central_model, num_episodes=10
+                    )
+                    env_prev.close()
+                    
+                    # Restore central model state for training
+                    stats['current_test_envs'] = len(sorted_env_names)
+                    self.central_model = self.central_model.replace(
+                        task_embed=current_task_embed_backup,
+                        stats=stats
+                    )
+                    
+                    print(f"\033[1;33m[Previous Tasks Performance]\033[0m")
+                    prev_stage_success = []
+                    prev_stage_baseline = []
+                    for task in sorted_prev_tasks:
+                        success = mean_success_per_task_prev.get(task, 0.0)
+                        baseline = baseline_success.get(task, 0.0)
+                        prev_stage_success.append(success)
+                        prev_stage_baseline.append(baseline)
+                        if baseline > 0:
+                            ratio = success / baseline
+                        else:
+                            ratio = 1.0 if success >= baseline else 0.0
+                            
+                        print(f"  {task}: {success:.2f} ({baseline:.2f},{ratio*100:.0f}%)")
+                    
+                    avg_prev = np.mean(prev_stage_success) if prev_stage_success else 0.0
+                    avg_prev_baseline = np.mean(prev_stage_baseline) if prev_stage_baseline else 0.0
+                    avg_prev_ratio = avg_prev / avg_prev_baseline if avg_prev_baseline > 0 else 0.0
+                    print(f"  Average Previous Stages: {avg_prev:.4f} ({avg_prev_baseline:.4f},{avg_prev_ratio*100:.0f}%)")
+                
+                # Save Best Model
+                total_score = (avg_current + avg_prev*(stage_idx))/(stage_idx+1) if stage_idx > 0 else avg_current
+                if total_score > best_stage_score:
+                    # 动态调整增加的专家数量，当前阶段表现越好，增加越少
+                    if avg_ratio > 0.85:
+                        self.num_experts_to_add = 0
+                    elif avg_ratio > 0.70:
+                        self.num_experts_to_add = 1
+                    else:
+                        self.num_experts_to_add = 2
+                    best_stage_score = total_score
+                    self._save_params(f"stage_{stage_idx+1}_best_ckpt")
+                    print(f"\033[1;32m[Checkpoint] New best model saved with score {best_stage_score:.4f} (Cur: {avg_current:.4f}, Prev: {avg_prev:.4f})\033[0m")
+                
+                # wandb log per round
+                if self._wandb_enabled:
+                    wandb.log({
+                        "score/avg_current": avg_current,
+                        "score/avg_ratio": avg_ratio,
+                        "score/total_score": total_score,
+                        "data/stage": stage_idx + 1,
+                        "data/round": j + 1,
+                    }, step=self.central_model.stats['step'])
+
+                if self.use_expand and stage_idx > 0 and j == 0:
+                    # 过第一轮，冻结gating，只更新专家进行pureMSE蒸馏
+                    print("\033[1;33mFreezing gating network parameters for subsequent rounds...\033[0m")
+                    self.central_model.freeze_params(type='gating', old_num_experts=current_experts)
+                    self.central_model = self.central_model.replace(distill_epoch=3, distill_loss='pureMSE')
+
+            # Unfreeze everything for next stage
+            self.central_model.freeze_params(type='unfreeze')
+
+            # Update accumulated replay buffer
+            # NOTE: 使用累积重放缓冲区
+            if self.use_replay:
+                accumulated_replay_buffer.update(replay_buffer_current_stage)
+                print(f"Accumulated replay buffer size: {len(accumulated_replay_buffer)}")
+
+            # NOTE：加载当前阶段最佳模型以用于下一阶段
+            # Load Best Model for Next Stage (Disabled for independent stages)
+            print(f"\n=== Loading Best Model from Stage {stage_idx+1} ===")
+            self._load_params(f"stage_{stage_idx+1}_best_ckpt")
+
+            # # 加载后进行一次MT25测试
+            # stage_mt25_eval_config = MetaworldConfig(env_id="MT25", terminate_on_success=False, use_one_hot=self.env.use_one_hot)
+            # stage_mt25_env = stage_mt25_eval_config.spawn(seed=self.seed + 300 + stage_idx)
+            # stats = dict(self.central_model.stats)
+            # stats['current_test_envs'] = len(ENVLIST["MT25"])
+            # self.central_model = self.central_model.replace(stats=stats)
+            # mean_suc, _, mean_suc_pertask = stage_mt25_eval_config.evaluate(stage_mt25_env, self.central_model, f"test_MT25_stage_{stage_idx+1}", num_episodes=10)
+            # stage_mt25_env.close()
+
+            # print(f"\033[1;33m[MT25 Performance]\033[0m")
+            # for stage in stages:
+            #     sucs = []
+            #     for task in stage:
+            #         sucs.append(mean_suc_pertask.get(task, 0.0))
+            #     print(f"  Stage {stages.index(stage)+1}: {np.mean(sucs):.4f}")
+
+            print("✅ Test over. Start new stage.")
+                
+
+
+        # Final Evaluation
+        print(f"\033[1;36m=== Final Evaluation on MT50 ===\033[0m")
+        
+        # Restore full task embeddings
+        mt50_tasks = ENVLIST["MT50"]
+        full_task_embed_list = [self.task_embed[name] for name in mt50_tasks]
+        
+        stats = dict(self.central_model.stats)
+        stats['current_test_envs'] = len(mt50_tasks)
+        self.central_model = self.central_model.replace(
+            task_embed=full_task_embed_list,
+            stats=stats
+        )
+
+        env_config = MetaworldConfig(env_id="MT50", terminate_on_success=False, use_one_hot=self.env.use_one_hot)
+        env_mt50 = env_config.spawn(seed=self.seed + 42)
+        self.central_model.evaluate(env_mt50, env_config, f"test_MT50_after_distill", num_episodes = 20)
+        env_mt50.close()
+
+        # save meta
+        stages_meta = {}
+        stages_meta['stage_tasks'] = {f"stage{idx+1}": list(stage) for idx, stage in enumerate(stages)}
+        stages_meta['success_rates'] = baseline_success
+        stages_meta['task_embed'] = {task: self.task_embed[task].tolist() for task in self.task_embed} if self.use_te else {}
+        if self.use_expand:
+            stages_meta['num_experts_to_add'] = add_experts_meta
+        
+        with open(self._get_data_dir() / "stages_meta.json", "w") as f:
+            json.dump(stages_meta, f)
+
+        
+        local_time = time.localtime()
+        formatted_end_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+        print(f"\033[0;32mProgram started at: {formatted_start_time}, ended at: {formatted_end_time}\033[0m")
+
+        if self._wandb_enabled:
+            wandb.config.update({
+                "run_name": self.run_name,
+                "seed": self.seed,
+                "central_algorithm_config": self.central_algorithm_config.__dict__,
+                "start_time": formatted_start_time,
+                "end_time": formatted_end_time,
+            }, allow_val_change=True)
+            wandb.finish()
+
+
+
+    def test(self, num_episodes: int = 100):
+        if jax.device_count("gpu") < 1 and jax.device_count("tpu") < 1:
+            raise RuntimeError("No accelerator found, aborting. Devices: %s" % jax.devices())
+
+        local_time = time.localtime()
+        formatted_start_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+
+        random.seed(self.seed)
+        np.random.seed(self.seed)
+
+        print(f"\033[1;32mInitializing central model...\033[0m")
+        self.central_model = self._init_central_model()
+
+        # ==========================================================
+        # load stage definition
+        # ==========================================================
+        stage_json = self._get_data_dir() / "stages_meta.json"
+        with open(stage_json, "r") as f:
+            stage_dict = json.load(f)
+
+        # ==========================================================
+        # find checkpoints
+        # ==========================================================
+        pattern = re.compile(rf"stage_(\d+)_best_ckpt")
+        ckpts = {}
+
+        for p in self._get_data_dir().iterdir():
+            if not p.is_dir():
+                continue
+            m = pattern.match(p.name)
+            if m:
+                stage_id = int(m.group(1))
+                ckpts[stage_id] = p
+
+        ckpts = dict(sorted(ckpts.items()))
+        num_stages = len(ckpts)
+        print(f"Found {num_stages} checkpoints.")
+
+        # task_embed ckpt
+        if self.use_te:
+            self.task_embed = stage_dict['task_embed']
+
+        # ==========================================================
+        # baseline
+        # ==========================================================
+        baseline_success = stage_dict['success_rates']
+
+        # ==========================================================
+        # result matrix
+        # ==========================================================
+
+        heatmap_raw = np.full((num_stages, num_stages), np.nan)
+        heatmap_ratio = np.full((num_stages, num_stages), np.nan)
+
+        # ==========================================================
+        # evaluation loop
+        # ==========================================================
+        stage_tasks = stage_dict['stage_tasks']
+        for ckpt_stage in range(1, num_stages + 1):
+            print(f"\033[1;36m========== Loading Stage {ckpt_stage} ==========\033[0m")
+            ckpt_path = ckpts[ckpt_stage]
+            # WARNING: 涉及专家数扩展，需要重新初始化模型
+            if self.use_expand and ckpt_stage > 1:
+                num_expert_to_add = stage_dict['num_experts_to_add'][ckpt_stage - 2]
+                self.central_model = self.central_model.expand_experts(num_expert_to_add)  # 注意这里的数字需要和训练时保持一致
+            
+            loaded_params = PyTreeCheckpointer().restore(ckpt_path.absolute())
+
+            self.central_model = self.central_model.replace(
+                policy=self.central_model.policy.replace(
+                    params=loaded_params
+                )
+            )
+
+            for eval_stage in range(1, ckpt_stage + 1):
+            
+                stage_key = f"stage{eval_stage}"
+
+                if stage_key not in stage_tasks:
+                    print(f"Skip {stage_key}")
+                    continue
+
+                tasks = stage_tasks[stage_key]
+
+                print(f"[Checkpoint Stage {ckpt_stage}] Evaluating Stage {eval_stage}")
+
+                env_config = MetaworldConfig(
+                    env_id="custom-mt-envs",
+                    terminate_on_success=False,
+                    use_one_hot=self.env.use_one_hot,
+                    envs_list=tasks,
+                )
+                env = env_config.spawn(seed=self.seed + ckpt_stage * 100 + eval_stage)
+
+                stats = dict(self.central_model.stats)
+                stats['current_test_envs'] = len(tasks)
+                task_embed_list = [self.task_embed.get(task) for task in tasks]
+                self.central_model = self.central_model.replace(task_embed=task_embed_list, stats=stats)
+
+                mean_success_rate, _, mean_per_task = env_config.evaluate(env, self.central_model, num_episodes=num_episodes,)
+
+                env.close()
+
+                task_successes = []
+                task_baselines = []
+
+                print("Per Task:")
+
+                for task in tasks:
+                    success = mean_per_task.get(task, 0.0)
+                    baseline = baseline_success.get(task, 0.0)
+                    task_successes.append(success)
+                    task_baselines.append(baseline)
+                    ratio = (success / baseline if baseline > 0 else 1.0)
+                    ratio = min(ratio, 1.0)
+                    print(f"{task:<25} success={success:.3f} baseline={baseline:.3f} ratio={ratio:.3f}")
+
+                avg_success = float(np.mean(task_successes))
+                avg_baseline = float(np.mean(task_baselines))
+                avg_ratio = (avg_success / avg_baseline if avg_baseline > 0 else 1.0)
+                avg_ratio = min(avg_ratio, 1.0)
+
+                heatmap_raw[ckpt_stage-1, eval_stage-1] = avg_success
+                heatmap_ratio[ckpt_stage-1, eval_stage-1] = avg_ratio
+
+                print(f"Stage Avg Success = {avg_success:.4f}")
+                print(f"Stage Avg Ratio   = {avg_ratio:.4f}")
+
+        # ==========================================================
+        # save numpy
+        # ==========================================================
+
+        np.save(self._get_data_dir() / f"success_matrix.npy", heatmap_raw,)
+        np.save(self._get_data_dir() / f"ratio_matrix.npy", heatmap_ratio,)
+
+        heatmap_raw = np.load(self._get_data_dir() / f"success_matrix.npy")
+        heatmap_ratio = np.load(self._get_data_dir() / f"ratio_matrix.npy")
+
+        # ==========================================================
+        # plot success heatmap
+        # ==========================================================
+
+        plt.figure(figsize=(12, 10))
+        mask = np.isnan(heatmap_raw)
+        sns.heatmap(
+            heatmap_raw,
+            mask=mask,
+            annot=True,
+            fmt=".2f",
+            cmap="YlGnBu",
+            vmin=0.0,
+            vmax=1.0,
+            square=True,
+        )
+
+        plt.xlabel("Task Stage")
+        plt.ylabel("Checkpoint Stage")
+        plt.title("Continual Learning Success Rate")
+        plt.tight_layout()
+        plt.savefig(self._get_data_dir() / f"success_heatmap.png", dpi=300,)
+        plt.close()
+
+        # ==========================================================
+        # plot ratio heatmap
+        # ==========================================================
+
+        plt.figure(figsize=(12, 10))
+        mask = np.isnan(heatmap_ratio)
+        sns.heatmap(
+            heatmap_ratio,
+            mask=mask,
+            annot=True,
+            fmt=".2f",
+            cmap="YlGnBu",
+            vmin=0.0,
+            vmax=1.0,
+            square=True,
+        )
+
+        plt.xlabel("Task Stage")
+        plt.ylabel("Checkpoint Stage")
+        plt.title("Continual Learning Retention Ratio")
+        plt.tight_layout()
+        plt.savefig(self._get_data_dir() / f"ratio_heatmap.png", dpi=300,)
+        plt.close()
+
+        # # wandb log (if enabled)
+        # if self._wandb_enabled:
+        #     wandb.log({
+        #         "success_heatmap": wandb.Image(self._get_data_dir() / f"success_heatmap.png"),
+        #         "ratio_heatmap": wandb.Image(self._get_data_dir() / f"ratio_heatmap.png")
+        #     })
+
+        print(f"\033[1;32mTesting Finished.\033[0m\n")
+
+        local_time = time.localtime()
+        formatted_end_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+        print(f"\033[0;32mProgram started at: {formatted_start_time}, ended at: {formatted_end_time}\033[0m")
+
+    @staticmethod
+    def split_into_trajectories(dataset):
+        dones = np.array(dataset['dones'])
+        done_indices = np.where(dones)[0]
+        trajs = []
+        start = 0
+        for done_idx in done_indices:
+            end = done_idx 
+            # print(end,end+1)
+            if start == 0:
+                end = done_idx + 1
+            traj = {k: v[start:end] for k, v in dataset.items()}
+            # print(start,end)
+            trajs.append(traj)
+            start = end
+        # 若最后一段没done也保存
+        if start < len(dones):
+            traj = {k: v[start:] for k, v in dataset.items()}
+            # trajs.append(traj)
+        return trajs
+
+    @staticmethod
+    def sample_trajectories(trajs, num_trajs, rng):
+        num_total = len(trajs)
+        num_trajs = min(num_trajs, num_total)
+        idx = jax.random.choice(rng, num_total, shape=(num_trajs,), replace=False)
+        sampled = [trajs[i] for i in np.array(idx)]
+        # 合并
+        merged = {k: jnp.concatenate([t[k] for t in sampled], axis=0) for k in sampled[0].keys()}
+        return merged
+
+    @staticmethod
+    def traj2dataset(trajs: List[dict]) -> dict:
+        """
+        将轨迹列表转换为单一数据集字典
+        """
+        dataset = {}
+        for key in trajs[0].keys():
+            if key == "task_id":
+                tid_group = []
+                for traj in trajs:
+                    traj[key] = jnp.full((traj['observations'].shape[0],), traj[key])
+                    tid_group.append(traj[key])
+                dataset[key] = jnp.concatenate(tid_group, axis=0)
+            else:
+                dataset[key] = jnp.concatenate([traj[key] for traj in trajs], axis=0)
+        return dataset
+
+
+@dataclass
+class TrajectorySelector:
+    def select_topk_trajs(input_trajs: List[dict], k: int, score_method: str="", emb_method: str="base") -> List[dict]:
+        # print(f"[EDER] Building features for {len(input_trajs)} trajectory...")
+        
+        # embed for trajectories
+        if emb_method == 'keyframe':
+            embs = [TrajectorySelector.keyframe_based_feat(traj) for traj in input_trajs]
+        else:
+            embs = [TrajectorySelector.base_feat(traj) for traj in input_trajs]
+        
+        # select based on algorithms on embedded trajectories
+        if k == 0:
+            print("[EDER] k=0, returning empty list.")
+            return []
+        elif k >= len(input_trajs):
+            return input_trajs
+        elif score_method == "dpp":  # greedy DPP select
+            embs = np.array(embs)
+            embs = (embs - embs.mean(axis=0, keepdims=True)) / (embs.std(axis=0, keepdims=True) + 1e-8)  # normalize
+            L = embs @ embs.T
+            selected_idxs = TrajectorySelector.greedy_dpp_select(L, k)
+        elif score_method == "ffs":  # farthest first select
+            selected_idxs = TrajectorySelector.farthest_first_select(np.array(embs), k)
+        else:                     # random choose
+            selected_idxs = random.sample(range(len(input_trajs)), k)
+
+        selected_trajs = [input_trajs[i] for i in selected_idxs]
+        return selected_trajs
+
+
+    @staticmethod
+    def base_feat(traj: dict) -> np.ndarray:
+        """
+        embedding for single trajectory based on means and stds only.
+        """
+        obs = np.array(traj['observations'])
+        if obs.ndim == 3 and obs.shape[1] == 1:
+            obs = obs[:,0,:]
+        mean = obs.mean(axis=0)
+        std = obs.std(axis=0)
+        return np.concatenate([mean, std], axis=0)
+
+    @staticmethod
+    def keyframe_based_feat(traj: dict) -> np.ndarray:
+        """
+        embedding for single trajectory based on key frames.
+        """
+        obs = np.array(traj['observations'])
+        if obs.ndim == 3 and obs.shape[1] == 1:
+            obs = obs[:,0,:] 
+        
+        changes = np.linalg.norm(obs[1:] - obs[:-1], axis=1)
+        threshold = np.percentile(changes, 75)
+        key_frames = obs[1:][changes > threshold]
+
+        if len(key_frames) > 0:
+            # use key frames
+            event_feature = np.concatenate([
+                key_frames.mean(axis=0),
+                key_frames.std(axis=0),
+                [len(key_frames)]
+            ])
+        else:
+            # no key frames, use whole traj
+            event_feature = np.concatenate([obs.mean(axis=0), obs.std(axis=0), [0]])
+
+        return event_feature
+
+    # ---- Farthest-first (fast, scalable) ----
+    def farthest_first_select(embeddings: np.ndarray, k: int):
+        N = embeddings.shape[0]
+        if k >= N:
+            return np.arange(N).tolist()
+        selected = [np.random.randint(0, N)]
+        dists = np.linalg.norm(embeddings - embeddings[selected[0]], axis=1)
+        for _ in range(k-1):
+            idx = np.argmax(dists)
+            selected.append(int(idx))
+            newd = np.linalg.norm(embeddings - embeddings[idx], axis=1)
+            dists = np.minimum(dists, newd)
+        return selected
+
+    # ---- Greedy k-DPP (approx) ----
+    def greedy_dpp_select(L: np.ndarray, k: int):
+        """
+        Greedy k-DPP(determinantal point process) selection based on marginal gains. L is PSD kernel (N x N).
+        Returns list of selected indices (length k).
+        Note: O(k * N^3) in worst-case (uses determinant), but ok for modest N (~few hundreds).
+        For large N use farthest_first_select or Nystrom approximations.
+        """
+        N = L.shape[0]
+        selected = []
+        remaining = set(range(N))
+        # cache submatrix for determinant computation (simple)
+        for _ in range(min(k, N)):
+            best_idx, best_gain = None, -1.0
+            for i in remaining:
+                cand = selected + [i]
+                subL = L[np.ix_(cand, cand)]
+                # use slogdet for stability
+                sign, ld = np.linalg.slogdet(subL + 1e-8 * np.eye(len(cand)))
+                gain = ld if sign > 0 else -1e9
+                if gain > best_gain:
+                    best_gain = gain
+                    best_idx = i
+            if best_idx is None:
+                break
+            selected.append(best_idx)
+            remaining.remove(best_idx)
+        return selected
+
+
+TRAIN_ENV_LIST = [
+    "reach-v3", "pick-place-v3", "button-press-v3", "reach-wall-v3", "push-back-v3",  # most basic
+    "drawer-open-v3", "drawer-close-v3", "button-press-topdown-v3", "button-press-wall-v3", "button-press-topdown-wall-v3",
+    "door-open-v3", "door-lock-v3", "door-close-v3", "door-unlock-v3", "dial-turn-v3",
+    "window-open-v3", "window-close-v3", "faucet-open-v3", "faucet-close-v3", "lever-pull-v3",
+    "pick-out-of-hole-v3", "plate-slide-v3", "plate-slide-side-v3", "plate-slide-back-v3", "plate-slide-back-side-v3",
+    "peg-insert-side-v3", "hand-insert-v3", "hammer-v3", "peg-unplug-side-v3", "stick-push-v3",
+    "handle-press-side-v3", "handle-press-v3", "handle-pull-side-v3", "handle-pull-v3", "box-close-v3",
+    "coffee-pull-v3", "coffee-button-v3", "coffee-push-v3", "sweep-v3", "sweep-into-v3",
+]
