@@ -758,6 +758,7 @@ class OnPolicyAlgorithm(
     ) -> Self:
         global_episodic_return: Deque[float] = deque([], maxlen=20 * self.num_tasks)
         global_episodic_length: Deque[int] = deque([], maxlen=20 * self.num_tasks)
+        best_success_rate = -1.0
 
         obs, _ = envs.reset()
         # print(f"环境的真实观测维度: {envs.observation_space.shape}\n总训练步数: {config.total_steps}") 
@@ -902,6 +903,18 @@ class OnPolicyAlgorithm(
                                 for k, v in eval_metrics.items()
                             },
                         )
+
+                        # FIXME: Only PPO can use now (perhaps)
+                        if mean_success_rate > best_success_rate:
+                            # save
+                            best_success_rate = mean_success_rate
+                            # 构造 best_model 路径：与 checkpoints 文件夹同级的 best_model 目录
+                            best_model_dir = checkpoint_manager.directory.parent / "best_model"
+                            best_model_dir.mkdir(parents=True, exist_ok=True)
+                            
+                            # 创建 PyTreeCheckpointer 并保存模型参数（这里需要根据你的实际参数结构选取要保存的 pytree）
+                            ckptr = ocp.PyTreeCheckpointer()
+                            ckptr.save(str(best_model_dir), self.policy.params, force=True)
 
                     # Reset envs again to exit eval mode
                     obs, _ = envs.reset()

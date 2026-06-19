@@ -106,7 +106,7 @@ class MetaworldConfig(EnvConfig):
 
     @override
     def evaluate(
-        self, envs: GymVectorEnv, agent: Agent,num_episodes: int = 50
+        self, envs: GymVectorEnv, agent: Agent,num_episodes: int = 100
     ) -> tuple[float, float, dict[str, float]]:
         return evaluation(agent, envs, num_episodes=num_episodes)[:3]
 

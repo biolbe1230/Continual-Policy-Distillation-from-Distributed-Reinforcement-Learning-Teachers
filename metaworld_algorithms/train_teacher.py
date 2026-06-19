@@ -26,6 +26,7 @@ from metaworld_algorithms.config.rl import (
     OffPolicyTrainingConfig,
     TrainingConfig,
 )
+from metaworld_algorithms.envs.metaworld import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import (
     Algorithm,
     OffPolicyAlgorithm,
@@ -286,3 +287,49 @@ class Run:
 
         if self._wandb_enabled:
             wandb.finish()
+
+    def test(self) -> None:
+        save_path = self._get_data_dir() / "best_model"
+        loaded_params = PyTreeCheckpointer().restore(save_path.absolute())
+        print(f"\033[0;42;37m[Test] Loaded teacher model from {save_path}\033[0m")
+
+        envs = self.env.spawn(seed=self.seed)
+
+        if envs.autoreset_mode != AutoresetMode.SAME_STEP:
+            envs.autoreset_mode = AutoresetMode.SAME_STEP
+
+        algorithm_cls = get_algorithm_for_config(self.algorithm)
+        algorithm: Algorithm
+        algorithm = algorithm_cls.initialize(self.algorithm, self.env, seed=self.seed)
+
+        algorithm = algorithm.replace(
+            policy=algorithm.policy.replace(params=loaded_params)
+        )
+
+        assert isinstance(self.env, MetaworldConfig)
+        print(f"Start evaluation with num_episodes=100 for {self.env.env_id} ...")
+        mean_success_rate, mean_returns, mean_success_per_task = (
+            self.env.evaluate(envs, algorithm, num_episodes=100)
+        )
+
+        print(f"Mean Success Rate: {mean_success_rate}")
+        print(f"Mean Evaluation Return: {mean_returns}")
+        for task_name, success_rate in mean_success_per_task.items():
+            print(f"Task: {task_name}, Success Rate: {success_rate}")
+
+        if self._wandb_enabled:
+            wandb.log(
+                {
+                    "test/mean_success_rate": float(mean_success_rate),
+                    "test/mean_evaluation_return": float(mean_returns),
+                }
+                | {
+                    f"test/{task_name}_success_rate": float(success_rate)
+                    for task_name, success_rate in mean_success_per_task.items()
+                }
+            )
+
+            wandb.finish()
+
+        envs.close()
+        del envs

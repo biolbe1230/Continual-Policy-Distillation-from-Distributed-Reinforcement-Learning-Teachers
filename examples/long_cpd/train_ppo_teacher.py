@@ -61,16 +61,16 @@ def main() -> None:
                 ),
                 squash_tanh=True,
             ),
-            # vf_config=ValueFunctionConfig(
-            #     network_config=VanillaNetworkConfig(
-            #         width=256,depth=3,
-            #         optimizer=OptimizerConfig(max_grad_norm=1.0),
-            #     )
-            # ),
-            vf_config=None,
-            baseline_type="linear",
+            vf_config=ValueFunctionConfig(
+                network_config=VanillaNetworkConfig(
+                    width=256,depth=3,
+                    optimizer=OptimizerConfig(lr=3e-4, max_grad_norm=1.0),
+                )
+            ),
+            # vf_config=None,
+            baseline_type="mlp",
             num_epochs=16,
-            num_gradient_steps=20,
+            num_gradient_steps=32,
             gae_lambda=0.97,
             normalize_advantages=True,
             clip_eps=0.2,
@@ -78,7 +78,7 @@ def main() -> None:
         ),
         training_config=OnPolicyTrainingConfig(
             total_steps=int(1e7), # 2e7
-            rollout_steps=10_000,
+            rollout_steps=20_000,
             evaluation_frequency=100_000 // 500,
         ),
         checkpoint=True,
@@ -95,6 +95,7 @@ def main() -> None:
         )
 
     run.start()
+    # run.test()
 
 
 if __name__ == "__main__":

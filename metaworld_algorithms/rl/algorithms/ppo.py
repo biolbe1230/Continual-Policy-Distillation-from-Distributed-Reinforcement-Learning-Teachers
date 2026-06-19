@@ -281,11 +281,7 @@ class PPO(OnPolicyAlgorithm[PPOConfig]):
         next_obs: Observation
     ) -> tuple[Self, LogDict]:
         if self.baseline_type == "linear":
-            last_values, _ = LinearFeatureBaselineJAX.get_baseline_values_and_returns(
-                data, self.gamma
-            )
-            last_values = last_values[-1]  # FIXME
-            # last_values = jnp.zeros(data.rewards.shape[1:], dtype=data.rewards.dtype)
+            last_values = jnp.zeros(data.rewards.shape[1:], dtype=data.rewards.dtype)
         else:
             assert self.value_function is not None
             last_values = self.value_function.apply_fn(self.value_function.params, next_obs)
