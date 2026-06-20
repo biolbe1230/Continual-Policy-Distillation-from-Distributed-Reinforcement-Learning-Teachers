@@ -441,6 +441,8 @@ class MultiTaskRolloutBuffer:
                 (self.num_rollout_steps, self.num_tasks, self._rnn_state_dim),
                 dtype=self.dtype,
             )
+        else:
+            self.rnn_states = None
 
         self.pos = 0
 
@@ -503,5 +505,5 @@ class MultiTaskRolloutBuffer:
             self.means,
             self.stds,
             self.values,
-            self.rnn_states,
+            self.rnn_states if self._rnn_state_dim is not None else None,
         )

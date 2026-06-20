@@ -739,7 +739,7 @@ class OnPolicyAlgorithm(
             self.num_tasks,
             env_config.observation_space,
             env_config.action_space,
-            seed,
+            seed=seed,
         )
 
     @override

@@ -306,7 +306,8 @@ class DistributeRun:
                 checkpoint_metadata=checkpoint_metadata,
                 worker_id=worker.worker_id,
                 kickstart_data=kickstart_data,
-                onehot_vec=onehot_vec
+                onehot_vec=onehot_vec,
+                return_final_return=True,
             )
         except Exception as e:
             print(f"Worker {worker.worker_id} encountered an error: {e}")

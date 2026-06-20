@@ -176,14 +176,16 @@ class WorkerPPO(OnPolicyAlgorithm[WorkerPPOConfig]):
 
     use_sync_wandb: bool = struct.field(pytree_node=False)  # 是否使用同步 wandb 日志
     
-    kickstart_data: dict | None = None
+    kickstart_data: dict | None = struct.field(pytree_node=False, default=None)
 
     # wandb 日志
-    wandb_logdict: list[tuple[dict, int]] | None = None
+    wandb_logdict: list[tuple[dict, int]] | None = struct.field(
+        pytree_node=False, default=None
+    )
 
     # env config
-    env_name: str | None = None
-    use_expert_policy: bool = False
+    env_name: str | None = struct.field(pytree_node=False, default=None)
+    use_expert_policy: bool = struct.field(pytree_node=False, default=False)
 
 
     @override
@@ -301,7 +303,8 @@ class WorkerPPO(OnPolicyAlgorithm[WorkerPPOConfig]):
         worker_id: str| None = None,
         kickstart_data: dict | None = None,
         onehot_vec: np.ndarray | None = None,
-    ) -> tuple[Self, float]:
+        return_final_return: bool = False,
+    ) -> Self | tuple[Self, float]:
         rollout_steps = config.rollout_steps
         global_episodic_return: Deque[float] = deque([], maxlen=10 * self.num_tasks)
         global_episodic_length: Deque[int] = deque([], maxlen=10 * self.num_tasks)
@@ -399,7 +402,7 @@ class WorkerPPO(OnPolicyAlgorithm[WorkerPPOConfig]):
             if global_step % 50_000 == 0:
                 sps_steps = (global_step - start_step) * envs.num_envs
                 sps = int(sps_steps / (time.time() - start_time))
-                print(f"[Worker {worker_id}] SPS: {sps}")
+                # print(f"[Worker {worker_id}] SPS: {sps}")
 
                 if track:
                     if self.use_sync_wandb:
@@ -411,14 +414,20 @@ class WorkerPPO(OnPolicyAlgorithm[WorkerPPOConfig]):
                 rollouts = rollout_buffer.get()
                 # print(infos.keys())
                 # print("Start worker policy update...")
+                bootstrap_next_obs = next_obs
+                if "final_obs" in infos and episode_started.any():
+                    bootstrap_next_obs = np.array(
+                        [
+                            infos["final_obs"][i] if episode_started[i] else next_obs[i]
+                            for i in range(envs.num_envs)
+                        ]
+                    )
                 try:
                     self, logs = self.update(
                         rollout_steps,
                         rollouts,
                         dones=terminations,
-                        next_obs=np.where(
-                            episode_started[:, None], np.stack(infos['final_obs']), next_obs,
-                        ),
+                        next_obs=bootstrap_next_obs,
                         single_env= (onehot_vec is not None),
                         other_env=other_env,
                     )
@@ -539,12 +548,18 @@ class WorkerPPO(OnPolicyAlgorithm[WorkerPPOConfig]):
 
         # Restore best agent
         if best_agent is not None:
-             self = best_agent.replace(wandb_logdict=wandb_logdict) if track and not self.use_sync_wandb else best_agent
+            self = (
+                best_agent.replace(wandb_logdict=wandb_logdict)
+                if track and not self.use_sync_wandb
+                else best_agent
+            )
+        elif track and not self.use_sync_wandb:
+            self = self.replace(wandb_logdict=wandb_logdict)
 
-        if track and not self.use_sync_wandb:  # 非同步进行 wandb 日志时，返回 wandb 日志元组
-            return self.replace(wandb_logdict=wandb_logdict), final_mean_episodic_return
+        if return_final_return:
+            return self, final_mean_episodic_return
 
-        return self, final_mean_episodic_return
+        return self
 
     @override
     def sample_action(self, observation: Observation) -> tuple[Self, Action]:
@@ -636,11 +651,11 @@ class WorkerPPO(OnPolicyAlgorithm[WorkerPPOConfig]):
             total_loss = total_loss + kickstart_loss * kickstart_weight
 
             return total_loss, {
-                "losses/entropy_loss": entropy_loss,
-                "losses/policy_loss": pg_loss,
-                "losses/approx_kl": approx_kl,
-                "losses/clip_fracs": clip_fracs,
-                "losses/total_policy_loss": total_loss,
+                "metrics/entropy_loss": entropy_loss,
+                "metrics/policy_loss": pg_loss,
+                "metrics/approx_kl": approx_kl,
+                "metrics/clip_fracs": clip_fracs,
+                "metrics/total_policy_loss": total_loss,
             }
 
         (_, logs), policy_grads = jax.value_and_grad(
@@ -650,20 +665,20 @@ class WorkerPPO(OnPolicyAlgorithm[WorkerPPOConfig]):
         
         policy_grads_flat, _ = jax.flatten_util.ravel_pytree(policy_grads)
         grads_hist_dict = prefix_dict(
-            "nn/policy_grads", pytree_histogram(policy_grads["params"])
+            "nn/policy_gradients", pytree_histogram(policy_grads["params"])
         )
 
         policy = self.policy.apply_gradients(grads=policy_grads)
         policy_params_flat, _ = jax.flatten_util.ravel_pytree(policy.params["params"])
         param_hist_dict = prefix_dict(
-            "nn/policy_params", pytree_histogram(policy.params["params"])
+            "nn/policy_parameters", pytree_histogram(policy.params["params"])
         )
 
         return self.replace(
             policy=policy,
         ), logs | {
-            "nn/policy_grad_norm": jnp.linalg.norm(policy_grads_flat),
-            "nn/policy_param_norm": jnp.linalg.norm(policy_params_flat),
+            "nn/policy_gradient_norm": jnp.linalg.norm(policy_grads_flat),
+            "nn/policy_parameter_norm": jnp.linalg.norm(policy_params_flat),
             **grads_hist_dict,
             **param_hist_dict,
         }
@@ -689,8 +704,8 @@ class WorkerPPO(OnPolicyAlgorithm[WorkerPPOConfig]):
                 vf_loss = 0.5 * ((new_values - data.returns) ** 2).mean()
 
             return self.vf_coefficient * vf_loss, {
-                "losses/value_function": vf_loss,
-                "losses/values": new_values.mean(),
+                "metrics/vf_loss": vf_loss,
+                "metrics/values": new_values.mean(),
             }
 
         (_, logs), vf_grads = jax.value_and_grad(value_function_loss, has_aux=True)(
@@ -698,18 +713,18 @@ class WorkerPPO(OnPolicyAlgorithm[WorkerPPOConfig]):
         )
         vf_grads_flat, _ = jax.flatten_util.ravel_pytree(vf_grads)
         grads_hist_dict = prefix_dict(
-            "nn/vf_grads", pytree_histogram(vf_grads["params"])
+            "nn/vf_gradients", pytree_histogram(vf_grads["params"])
         )
 
         value_function = self.value_function.apply_gradients(grads=vf_grads)
         vf_params_flat, _ = jax.flatten_util.ravel_pytree(value_function.params)
         param_hist_dict = prefix_dict(
-            "nn/vf_params", pytree_histogram(value_function.params["params"])
+            "nn/vf_parameters", pytree_histogram(value_function.params["params"])
         )
 
         return self.replace(value_function=value_function), logs | {
-            "nn/vf_grad_norm": jnp.linalg.norm(vf_grads_flat),
-            "nn/vf_param_norm": jnp.linalg.norm(vf_params_flat),
+            "nn/vf_gradient_norm": jnp.linalg.norm(vf_grads_flat),
+            "nn/vf_parameter_norm": jnp.linalg.norm(vf_params_flat),
             **grads_hist_dict,
             **param_hist_dict,
         }
@@ -776,11 +791,10 @@ class WorkerPPO(OnPolicyAlgorithm[WorkerPPOConfig]):
                 **get_logs("returns", data.returns),
                 **get_logs("values", data.values),
                 **get_logs("rewards", data.rewards),
+                **get_logs("actions", data.actions),
                 **get_logs(
                     "num_episodes", data.dones.sum(axis=1), hist=False, std=False
                 ),
-                "action_std": wandb.Histogram(data.stds.reshape(-1)),
-                "action_mean": wandb.Histogram(data.means.reshape(-1)),
                 "approx_entropy": np.mean(-data.log_probs),
             },
         )
@@ -848,23 +862,12 @@ class WorkerPPO(OnPolicyAlgorithm[WorkerPPOConfig]):
                     for k, v in logs.items():
                         update_logs[k].append(v)
 
-                    if epoch == 0 and step == 0:  # Initial KL and Loss
-                        update_logs["metrics/kl_before"] = [logs["losses/approx_kl"]]
-                        update_logs["metrics/policy_loss_before"] = [
-                            logs["losses/policy_loss"]
-                        ]
-
-                        if "losses/value_function" in logs:
-                            update_logs["metrics/vf_loss_before"] = [
-                                logs["losses/value_function"]
-                            ]
-
-                    if self.target_kl and logs["losses/approx_kl"] > 1.5 * self.target_kl:
-                        print(
-                            f"Stopped early at KL {logs['losses/approx_kl']}, (epoch: {epoch}, steps: {step})"
-                        )
-                        keep_training = False
-                        break
+                    # if self.target_kl and logs["metrics/approx_kl"] > 1.5 * self.target_kl:
+                    #     print(
+                    #         f"Stopped early at KL {logs['metrics/approx_kl']}, (epoch: {epoch}, steps: {step})"
+                    #     )
+                    #     keep_training = False
+                    #     break
                 except Exception as e:
                     print(f"[ERROR] Exception in epoch {epoch}, step {step}: {e}")
                     import traceback
@@ -894,7 +897,7 @@ class WorkerPPO(OnPolicyAlgorithm[WorkerPPOConfig]):
         policy_acts, vf_acts = self._get_activations(next(minibatch_iterator))
         final_logs.update(prefix_dict("nn/activations", pytree_histogram(policy_acts)))
         if vf_acts is not None:
-            final_logs.update(pytree_histogram(vf_acts))
+            final_logs.update(prefix_dict("nn/vf_activations", pytree_histogram(vf_acts)))
 
         return self, diagnostic_logs | final_logs
 

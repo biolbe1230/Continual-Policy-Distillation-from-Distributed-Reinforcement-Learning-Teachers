@@ -12,7 +12,7 @@ from metaworld_algorithms.config.nn import VanillaNetworkConfig
 from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.rl import OnPolicyTrainingConfig
 from metaworld_algorithms.envs import MetaworldConfig
-from metaworld_algorithms.rl.algorithms import PPOConfig
+from metaworld_algorithms.rl.algorithms import WorkerPPOConfig, PPOConfig
 from metaworld_algorithms.train_teacher import Run
 
 
@@ -73,7 +73,7 @@ def main() -> None:
             num_gradient_steps=32,
             gae_lambda=0.97,
             normalize_advantages=True,
-            clip_eps=0.2,
+            clip_eps=0.1,
             entropy_coefficient=0.005,
         ),
         training_config=OnPolicyTrainingConfig(
