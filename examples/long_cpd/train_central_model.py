@@ -19,6 +19,11 @@ from metaworld_algorithms.train_student import Run
 from metaworld_algorithms.rl.algorithms import CPDConfig, TEConfig
 from metaworld_algorithms.config.rl import KickstartConfig
 
+try:
+    from examples.long_cpd.teachers_config import worker_configs
+except ModuleNotFoundError:
+    from teachers_config import worker_configs
+
 @dataclass(frozen=True)
 class Args:
     seed: int = 42
@@ -76,7 +81,7 @@ def main() -> None:
                 use_tanh = False,
             ),
             hidden_size=256,
-            distill_num_epochs=5,
+            distill_num_epochs=6,
             seq_len=20,
             test_envs=50,
             use_action =False,
@@ -113,6 +118,7 @@ def main() -> None:
             ),
             use_expert_policy=False,  # 是否使用专家策略进行评估
         ),
+        teacher_configs=worker_configs,
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         distill_batch_size=256,
@@ -120,7 +126,7 @@ def main() -> None:
         # replay params
         use_replay=True,
         # expand params
-        use_expand=False,
+        use_expand=True,
     )
 
 

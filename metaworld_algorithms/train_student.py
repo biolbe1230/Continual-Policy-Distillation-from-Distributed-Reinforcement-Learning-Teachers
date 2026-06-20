@@ -53,6 +53,7 @@ class Run:
     central_algorithm_config: AlgorithmConfig
     test_worker_config : AlgorithmConfig
     task_embedding_config: TEConfig
+    teacher_configs: dict[str, AlgorithmConfig] | None = None
     # 主模型参数更新队列
     update_queue: PriorityQueue = PriorityQueue()
 
@@ -77,7 +78,10 @@ class Run:
         self._timestamp = str(int(time.time()))
         self._wandb_enabled = False
         # assert isinstance(self.central_algorithm_config, CPDConfig) # only support CPD
-        assert isinstance(self.test_worker_config, WorkerPPOConfig) # only support WorkerPPO
+        get_algorithm_for_config(self.test_worker_config)
+        if self.teacher_configs is not None:
+            for teacher_config in self.teacher_configs.values():
+                get_algorithm_for_config(teacher_config)
 
     def _get_data_dir(self) -> pathlib.Path:
         return self.data_dir.absolute() / self.run_name
@@ -87,6 +91,14 @@ class Run:
     
     def _get_te_dir(self) -> pathlib.Path:
         return self.te_dir.absolute() / "task_embed"
+
+    def _get_teacher_config(self, task_name: str) -> AlgorithmConfig:
+        if self.teacher_configs is None:
+            return self.test_worker_config
+        return self.teacher_configs.get(
+            task_name,
+            self.teacher_configs.get("DEFAULT", self.test_worker_config),
+        )
 
     def _init_central_model(self) -> Algorithm:
         algorithm_cls = get_algorithm_for_config(self.central_algorithm_config)
@@ -130,7 +142,8 @@ class Run:
         checkpointer = PyTreeCheckpointer()
         # Assert that saved workers' quantity equals to sample_env
         for worker_id, task_name in enumerate(sample_env):
-            algorithm_cls = get_algorithm_for_config(self.test_worker_config)
+            teacher_config = self._get_teacher_config(task_name)
+            algorithm_cls = get_algorithm_for_config(teacher_config)
             worker_env = MetaworldConfig(
                 env_id="MT1",
                 env_name=task_name,
@@ -138,7 +151,7 @@ class Run:
                 use_one_hot=False,
             )
             worker_algorithm = algorithm_cls.initialize(
-                self.test_worker_config, worker_env, seed=self.seed + worker_id
+                teacher_config, worker_env, seed=self.seed + worker_id
             )
             # file addr refer to distribute_run.py
             worker_params = checkpointer.restore(self._get_teacher_dir() / f"{task_name}")  
@@ -152,6 +165,68 @@ class Run:
             )
             workers.append(worker)
         return workers
+
+    def _collect_distillation_data(
+        self,
+        teacher_algorithm: Algorithm,
+        envs: GymVectorEnv,
+        num_steps: int,
+        worker_id: int,
+        onehot_vec: np.ndarray | None = None,
+    ) -> tuple[dict, Algorithm]:
+        """
+        Collect teacher rollouts directly from the teacher policy distribution.
+
+        This keeps distillation independent of whether the teacher was trained with
+        WorkerPPO, PPO, or another algorithm that exposes a continuous-action policy.
+        """
+        data = defaultdict(list)
+        obs, _ = envs.reset()
+        if onehot_vec is not None and onehot_vec.ndim == 1:
+            onehot_vec = onehot_vec.reshape(1, -1)
+
+        current_agent = teacher_algorithm
+        timestep = 0
+        for _ in range(num_steps):
+            key, action_key = jax.random.split(current_agent.key)
+            action_dist = current_agent.policy.apply_fn(current_agent.policy.params, obs)
+            action_jax = action_dist.sample(seed=action_key)
+            action_cpu = jax.device_get(action_jax)
+            action_mean = jax.device_get(action_dist.mode())
+            action_std = jax.device_get(action_dist.stddev())
+            current_agent = current_agent.replace(key=key)
+
+            next_obs, reward, terminated, truncated, _ = envs.step(action_cpu)
+            done = np.logical_or(terminated, truncated)
+
+            final_obs = obs
+            if onehot_vec is not None:
+                final_obs = np.concatenate([obs, onehot_vec], axis=1)
+
+            data["observations"].append(final_obs)
+            data["action_means"].append(action_mean)
+            data["action_stds"].append(action_std)
+            data["rewards"].append(reward)
+            data["dones"].append(done)
+            data["timesteps"].append(timestep)
+            data["task_id"].append(worker_id)
+
+            obs = next_obs
+            if done:
+                timestep = 0
+            else:
+                timestep += 1
+
+        final_data = {
+            "observations": jnp.stack(data["observations"]),
+            "action_means": jnp.stack(data["action_means"]),
+            "action_stds": jnp.stack(data["action_stds"]),
+            "rewards": jnp.stack(data["rewards"]),
+            "dones": jnp.stack(data["dones"]),
+            "timesteps": jnp.stack(data["timesteps"]),
+            "task_id": jnp.stack(data["task_id"]),
+        }
+        return final_data, current_agent
 
     def _collect_workers_data(self, workers: List[Worker], env_names: List[str]) -> None:
         # 初始化累积的数据集
@@ -179,16 +254,18 @@ class Run:
             
             start = time.time()
 
-            if self.test_worker_config.use_expert_policy and env_name in ENV_POLICY_MAP:
+            teacher_config = self._get_teacher_config(env_name)
+            if getattr(teacher_config, "use_expert_policy", False) and env_name in ENV_POLICY_MAP:
                 print(f"Collecting {steps} steps of distillation data from worker {worker_id} using expert policy...")
                 distillation_dataset, _ = worker.algorithm._collect_expert_data(
                     worker_env, num_steps=steps, worker_id=worker.worker_id, env_name = env_name
                 )
             else:
                 print(f"Collecting {steps} steps of distillation data from worker {worker_id} using teacher policy...")
-                distillation_dataset, _ = worker.algorithm._collect_distillation_data(
-                    worker_env, num_steps=steps, worker_id=worker.worker_id, env_name = env_name # 采样步数可配置
+                distillation_dataset, updated_algorithm = self._collect_distillation_data(
+                    worker.algorithm, worker_env, num_steps=steps, worker_id=worker.worker_id
                 )
+                worker.algorithm = updated_algorithm
             end = time.time()
             print(f"Collect finish using {end - start}s. Start update...")
 
@@ -365,6 +442,14 @@ class Run:
         accumulated_replay_buffer = {}
         add_experts_meta = []
 
+        # pre-save stage meta
+        stages_meta = {}
+        stages_meta['stage_tasks'] = {f"stage{idx+1}": list(stage) for idx, stage in enumerate(stages)}
+        stages_meta['success_rates'] = baseline_success
+        with open(self._get_data_dir() / "stages_meta.json", "w") as f:
+            json.dump(stages_meta, f, indent=4)
+        
+        # ====== Start Continual Policy Distillation ======
         for stage_idx, current_tasks in enumerate(stages):
             # NOTE: 继承上一阶段模型参数 (不重新初始化)
             # print(f"\033[1;32mRe-Initializing central model for Stage {stage_idx + 1}...\033[0m")
@@ -634,16 +719,15 @@ class Run:
         self.central_model.evaluate(env_mt50, env_config, f"test_MT50_after_distill", num_episodes = 20)
         env_mt50.close()
 
-        # save meta
-        stages_meta = {}
-        stages_meta['stage_tasks'] = {f"stage{idx+1}": list(stage) for idx, stage in enumerate(stages)}
-        stages_meta['success_rates'] = baseline_success
+        # save meta again
+        with open(self._get_data_dir() / "stages_meta.json", "r") as f:
+            stages_meta = json.load(f)
         stages_meta['task_embed'] = {task: self.task_embed[task].tolist() for task in self.task_embed} if self.use_te else {}
         if self.use_expand:
             stages_meta['num_experts_to_add'] = add_experts_meta
         
         with open(self._get_data_dir() / "stages_meta.json", "w") as f:
-            json.dump(stages_meta, f)
+            json.dump(stages_meta, f, indent=4)
 
         
         local_time = time.localtime()
@@ -1024,12 +1108,22 @@ class TrajectorySelector:
 
 
 TRAIN_ENV_LIST = [
-    "reach-v3", "pick-place-v3", "button-press-v3", "reach-wall-v3", "push-back-v3",  # most basic
-    "drawer-open-v3", "drawer-close-v3", "button-press-topdown-v3", "button-press-wall-v3", "button-press-topdown-wall-v3",
-    "door-open-v3", "door-lock-v3", "door-close-v3", "door-unlock-v3", "dial-turn-v3",
-    "window-open-v3", "window-close-v3", "faucet-open-v3", "faucet-close-v3", "lever-pull-v3",
-    "pick-out-of-hole-v3", "plate-slide-v3", "plate-slide-side-v3", "plate-slide-back-v3", "plate-slide-back-side-v3",
-    "peg-insert-side-v3", "hand-insert-v3", "hammer-v3", "peg-unplug-side-v3", "stick-push-v3",
-    "handle-press-side-v3", "handle-press-v3", "handle-pull-side-v3", "handle-pull-v3", "box-close-v3",
-    "coffee-pull-v3", "coffee-button-v3", "coffee-push-v3", "sweep-v3", "sweep-into-v3",
+    # Stage 1
+    "reach-v3", "reach-wall-v3", "push-v3", "push-wall-v3", "pick-place-v3",
+    # Stage 2
+    "button-press-v3", "button-press-topdown-v3", "button-press-wall-v3", "button-press-topdown-wall-v3", "push-back-v3",
+    # Stage 3
+    "drawer-open-v3", "drawer-close-v3", "window-open-v3", "window-close-v3", "door-open-v3",
+    # Stage 4
+    "door-close-v3", "door-lock-v3", "door-unlock-v3", "faucet-open-v3", "faucet-close-v3",
+    # Stage 5
+    "handle-press-v3", "handle-press-side-v3", "handle-pull-v3", "handle-pull-side-v3", "dial-turn-v3",
+    # Stage 6
+    "plate-slide-v3", "plate-slide-side-v3", "plate-slide-back-v3", "plate-slide-back-side-v3", "soccer-v3",
+    # Stage 7
+    "pick-out-of-hole-v3", "peg-insert-side-v3", "peg-unplug-side-v3", "hand-insert-v3", "shelf-place-v3",
+    # Stage 8
+    "stick-push-v3", "stick-pull-v3", "hammer-v3", "lever-pull-v3", "box-close-v3",
+    # Stage 9
+    "coffee-pull-v3", "coffee-push-v3", "coffee-button-v3", "sweep-v3", "sweep-into-v3",
 ]
