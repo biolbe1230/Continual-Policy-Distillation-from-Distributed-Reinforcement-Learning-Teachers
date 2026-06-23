@@ -62,6 +62,7 @@ worker_configs = {
     "shelf-place-v3": ppo_teacher_config,
     "soccer-v3": ppo_teacher_config,
     "stick-pull-v3": ppo_teacher_config,
+    "push-wall-v3": ppo_teacher_config,
 }
 
 def get_all_worker_configs() -> dict[str, WorkerPPOConfig | PPOConfig]:

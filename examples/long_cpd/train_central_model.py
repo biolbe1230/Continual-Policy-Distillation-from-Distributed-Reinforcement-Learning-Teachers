@@ -122,11 +122,11 @@ def main() -> None:
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         distill_batch_size=256,
-        num_steps=2048*32,
+        num_steps=60000,
         # replay params
         use_replay=True,
         # expand params
-        use_expand=True,
+        use_expand=False,
     )
 
 

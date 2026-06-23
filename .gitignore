@@ -171,6 +171,8 @@ cython_debug/
 .pypirc
 
 # direnv
+.agents
+.codex
 .vscode
 .envrc
 .direnv
@@ -201,3 +203,4 @@ logs/
 *.sh
 !train.sh
 !test.sh
+/test*.py
