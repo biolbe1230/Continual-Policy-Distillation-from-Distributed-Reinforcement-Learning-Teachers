@@ -374,6 +374,10 @@ class Run:
         safe_time = formatted_start_time.replace(" ", "_").replace(":", "-")
         print(self.central_algorithm_config)
         
+        # create run dir
+        if not self._get_data_dir().exists():
+            self._get_data_dir().mkdir(parents=True, exist_ok=True)
+        
         print(f"\033[1;32mInitializing central model with learning rate {self.central_algorithm_config.learning_rate}\033[0m")
         self.central_model = self._init_central_model()
         
@@ -441,6 +445,7 @@ class Run:
         accumulated_dataset_for_buffer = None # To store all data for generating gating buffer
         accumulated_replay_buffer = {}
         add_experts_meta = []
+
 
         # pre-save stage meta
         stages_meta = {}

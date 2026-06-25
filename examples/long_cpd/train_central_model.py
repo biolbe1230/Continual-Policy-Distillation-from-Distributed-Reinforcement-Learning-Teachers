@@ -77,7 +77,7 @@ def main() -> None:
                     num_experts=8,causal= True, 
                     mult=4, layer_norm_exp=False
                 ),
-                block_depth=6,
+                block_depth=4,
                 use_tanh = False,
             ),
             hidden_size=256,
@@ -122,11 +122,11 @@ def main() -> None:
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         distill_batch_size=256,
-        num_steps=60000,
+        num_steps=1000,
         # replay params
         use_replay=True,
         # expand params
-        use_expand=False,
+        use_expand=True,
     )
 
 

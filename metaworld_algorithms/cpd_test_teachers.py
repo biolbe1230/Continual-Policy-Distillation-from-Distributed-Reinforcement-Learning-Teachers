@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple, Self
 from queue import PriorityQueue
 from collections import defaultdict
+import gymnasium as gym
+from metaworld.policies import ENV_POLICY_MAP
 from metaworld_algorithms.config.envs import EnvConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import CPDConfig, TEConfig,TE
@@ -41,6 +43,17 @@ from metaworld_algorithms.types import ENCODERS,ENVLIST
 # from sklearn.metrics.pairwise import rbf_kernel
 from .distribute_run import Worker, WorkerStatus
 
+
+class FlipVerticalRender(gym.Wrapper):
+    """Fix upside-down offscreen frames before RecordVideo encodes them."""
+
+    def render(self):
+        frame = self.env.render()
+        if isinstance(frame, np.ndarray) and frame.ndim >= 2:
+            return np.flip(frame, axis=0).copy()
+        return frame
+
+
 @dataclass
 class TestRun:
     run_name: str
@@ -52,6 +65,7 @@ class TestRun:
     central_algorithm_config: AlgorithmConfig
     test_worker_config : AlgorithmConfig
     task_embedding_config: TEConfig
+    teacher_configs: dict[str, AlgorithmConfig] | None = None
     # 主模型参数更新队列
     update_queue: PriorityQueue = PriorityQueue()
 
@@ -81,7 +95,10 @@ class TestRun:
     def __post_init__(self) -> None:
         self._timestamp = str(int(time.time()))
         # assert isinstance(self.central_algorithm_config, CPDConfig) # only support CPD
-        assert isinstance(self.test_worker_config, WorkerPPOConfig) # only support WorkerPPO
+        get_algorithm_for_config(self.test_worker_config)
+        if self.teacher_configs is not None:
+            for teacher_config in self.teacher_configs.values():
+                get_algorithm_for_config(teacher_config)
 
     def _get_data_dir(self) -> pathlib.Path:
         return self.data_dir.absolute() / f"ppo25_Baseline_42"
@@ -91,6 +108,20 @@ class TestRun:
 
     def _get_teacher_dir(self) -> pathlib.Path:
         return self.teacher_dir.absolute()
+
+    def _get_teacher_config(self, task_name: str) -> AlgorithmConfig:
+        if self.teacher_configs is None:
+            return self.test_worker_config
+        return self.teacher_configs.get(
+            task_name,
+            self.teacher_configs.get("DEFAULT", self.test_worker_config),
+        )
+
+    def _get_teacher_checkpoint_path(self, task_name: str, worker_id: int) -> pathlib.Path:
+        task_path = self._get_teacher_dir() / task_name
+        if task_path.exists():
+            return task_path
+        return self._get_teacher_dir() / f"worker_{worker_id}"
 
     def _init_central_model(self) -> Algorithm:
         algorithm_cls = get_algorithm_for_config(self.central_algorithm_config)
@@ -133,33 +164,92 @@ class TestRun:
         workers = []
         checkpointer = PyTreeCheckpointer()
         # Assert that saved workers' quantity equals to sample_env
-        for worker_id in range(len(sample_env)):
-            algorithm_cls = get_algorithm_for_config(self.test_worker_config)
+        for worker_id, task_name in enumerate(sample_env):
+            teacher_config = self._get_teacher_config(task_name)
+            algorithm_cls = get_algorithm_for_config(teacher_config)
             worker_env = MetaworldConfig(
                 env_id="MT1",
-                env_name=sample_env[worker_id % len(sample_env)],
+                env_name=task_name,
                 terminate_on_success=True,
+                use_one_hot=False,
             )
             worker_algorithm = algorithm_cls.initialize(
-                self.test_worker_config, worker_env, seed=self.seed + worker_id
+                teacher_config, worker_env, seed=self.seed + worker_id
             )
             # file addr refer to distribute_run.py
-            if os.path.exists(self._get_teacher_dir() / f"worker_{worker_id}"):
-                worker_params = checkpointer.restore(self._get_teacher_dir() / f"worker_{worker_id}")
+            checkpoint_path = self._get_teacher_checkpoint_path(task_name, worker_id)
+            if os.path.exists(checkpoint_path):
+                worker_params = checkpointer.restore(checkpoint_path)
             else:
                 worker_params = worker_algorithm.policy.params
-                print(f"Worker {worker_id} params not found, using random initialization.")
+                print(f"Teacher params for {task_name} not found at {checkpoint_path}, using random initialization.")
 
 
             worker = Worker(
                 worker_id=worker_id,
                 algorithm=worker_algorithm.replace(policy=worker_algorithm.policy.replace(params=worker_params)),
-                task_id=sample_env[worker_id % len(sample_env)],
+                task_id=task_name,
                 env_config=self.env,
                 status=WorkerStatus.IDLE,
             )
             workers.append(worker)
         return workers
+
+    def _collect_distillation_data(
+        self,
+        teacher_algorithm: Algorithm,
+        envs: GymVectorEnv,
+        num_steps: int,
+        worker_id: int,
+        onehot_vec: np.ndarray | None = None,
+    ) -> tuple[dict, Algorithm]:
+        data = defaultdict(list)
+        obs, _ = envs.reset()
+        if onehot_vec is not None and onehot_vec.ndim == 1:
+            onehot_vec = onehot_vec.reshape(1, -1)
+
+        current_agent = teacher_algorithm
+        timestep = 0
+        for _ in range(num_steps):
+            key, action_key = jax.random.split(current_agent.key)
+            action_dist = current_agent.policy.apply_fn(current_agent.policy.params, obs)
+            action_jax = action_dist.sample(seed=action_key)
+            action_cpu = jax.device_get(action_jax)
+            action_mean = jax.device_get(action_dist.mode())
+            action_std = jax.device_get(action_dist.stddev())
+            current_agent = current_agent.replace(key=key)
+
+            next_obs, reward, terminated, truncated, _ = envs.step(action_cpu)
+            done = np.logical_or(terminated, truncated)
+
+            final_obs = obs
+            if onehot_vec is not None:
+                final_obs = np.concatenate([obs, onehot_vec], axis=1)
+
+            data["observations"].append(final_obs)
+            data["action_means"].append(action_mean)
+            data["action_stds"].append(action_std)
+            data["rewards"].append(reward)
+            data["dones"].append(done)
+            data["timesteps"].append(timestep)
+            data["task_id"].append(worker_id)
+
+            obs = next_obs
+            if done:
+                timestep = 0
+            else:
+                timestep += 1
+
+        final_data = {
+            "observations": jnp.stack(data["observations"]),
+            "action_means": jnp.stack(data["action_means"]),
+            "action_stds": jnp.stack(data["action_stds"]),
+            "rewards": jnp.stack(data["rewards"]),
+            "dones": jnp.stack(data["dones"]),
+            "timesteps": jnp.stack(data["timesteps"]),
+            "task_id": jnp.stack(data["task_id"]),
+        }
+        return final_data, current_agent
 
     def _collect_workers_data(self, workers: List[Worker], env_names: List[str]) -> None:
         # 初始化累积的数据集
@@ -191,11 +281,23 @@ class TestRun:
             steps = self.num_steps
             
             onehot_vec = self.onehot_encoder.encode(env_name) if self.env.use_one_hot else None
-            print(f"Collecting {steps} steps of distillation data from worker {worker_id}...")
             start = time.time()
-            distillation_dataset, _ = worker.algorithm._collect_distillation_data(
-                worker_env, num_steps=steps, onehot_vec=onehot_vec, worker_id=worker.worker_id, env_name = env_name# 采样步数可配置
-            )
+            teacher_config = self._get_teacher_config(env_name)
+            if getattr(teacher_config, "use_expert_policy", False) and env_name in ENV_POLICY_MAP:
+                print(f"Collecting {steps} steps of distillation data from worker {worker_id} using expert policy...")
+                distillation_dataset, _ = worker.algorithm._collect_expert_data(
+                    worker_env, num_steps=steps, onehot_vec=onehot_vec, worker_id=worker.worker_id, env_name=env_name
+                )
+            else:
+                print(f"Collecting {steps} steps of distillation data from worker {worker_id} using teacher policy...")
+                distillation_dataset, updated_algorithm = self._collect_distillation_data(
+                    worker.algorithm,
+                    worker_env,
+                    num_steps=steps,
+                    onehot_vec=onehot_vec,
+                    worker_id=worker.worker_id,
+                )
+                worker.algorithm = updated_algorithm
 
             end = time.time()
             print(f"Collect finish using {end - start}s. Start update...")
@@ -364,7 +466,8 @@ class TestRun:
         random.seed(self.seed)
         np.random.seed(self.seed)
 
-        sample_env_names = ENVLIST[self.env.env_id]
+        # sample_env_names = ENVLIST[self.env.env_id]
+        sample_env_names = TEST_ENV
 
         print("Initializing workers...")
         self.workers = self._init_workers(sample_env_names)
@@ -389,10 +492,10 @@ class TestRun:
                 video_path = f"{self.test_video_path}/teacher_test_0602/{worker.task_id}"
 
                 worker_env.envs[0] = RecordVideo(
-                    worker_env.envs[0],
+                    FlipVerticalRender(worker_env.envs[0]),
                     video_path,
                     fps=60,
-                    episode_trigger=lambda x: x < 3,
+                    episode_trigger=lambda x: x%5==0,
                     disable_logger=True,
                 )
             else:
@@ -404,7 +507,7 @@ class TestRun:
             success_rate, returns, _ = env_config.evaluate(
                 worker_env,
                 worker.algorithm,
-                num_episodes=3,
+                num_episodes=50,
             )
 
             baseline_success[worker.task_id] = success_rate
@@ -1265,3 +1368,6 @@ class AttnWeightAllocator:
             attention_weights['curr_weight'] = attention_weights['curr_weight'] / P_tr * prop_storage
         
         return attention_weights
+
+
+TEST_ENV = ["push-v3", "shelf-place-v3", "soccer-v3", "stick-pull-v3", "push-wall-v3"]

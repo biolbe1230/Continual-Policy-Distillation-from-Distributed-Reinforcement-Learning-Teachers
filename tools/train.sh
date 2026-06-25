@@ -25,9 +25,9 @@ python examples/long_cpd/train_central_model.py \
     --wandb_project cpd_metaworld \
     --wandb_entity CPD-VLA\
     --seed 42 \
-    --run_name mt45_cpd_by_teacher \
+    --run_name temp \
     --data_dir ${root_dir} \
     --teacher_dir /data/models/hqj/metaworld/teachers \
     --te_dir ${root_dir}/mt50_te_by_teacher \
-    --track
+    # --track
 

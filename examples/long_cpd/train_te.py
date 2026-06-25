@@ -19,6 +19,11 @@ from metaworld_algorithms.rl.algorithms import CPDConfig, TEConfig
 
 from metaworld_algorithms.train_task_embedder import Run
 
+try:
+    from examples.long_cpd.teachers_config import worker_configs
+except ModuleNotFoundError:
+    from teachers_config import worker_configs
+
 
 @dataclass(frozen=True)
 class Args:
@@ -65,6 +70,7 @@ def main() -> None:
             use_sync_wandb=False,
             use_expert_policy=False,   # 是否使用专家策略进行评估
         ),
+        teacher_configs=worker_configs,
         task_embedding_config = TEConfig(
             learning_rate=5e-5,
             obs_dim = 39,

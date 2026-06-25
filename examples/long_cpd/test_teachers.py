@@ -19,6 +19,11 @@ from metaworld_algorithms.cpd_test_teachers import TestRun
 from metaworld_algorithms.rl.algorithms import CPDConfig, TEConfig
 from metaworld_algorithms.config.rl import KickstartConfig
 
+try:
+    from examples.long_cpd.teachers_config import worker_configs
+except ModuleNotFoundError:
+    from teachers_config import worker_configs
+
 @dataclass(frozen=True)
 class Args:
     seed: int = 18
@@ -109,6 +114,7 @@ def main() -> None:
                 ks_loss_method="KL"  # MSE or KL
             ),
         ),
+        teacher_configs=worker_configs,
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         distill_batch_size=128,

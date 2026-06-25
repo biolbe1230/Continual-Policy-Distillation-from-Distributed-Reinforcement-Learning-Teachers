@@ -49,6 +49,7 @@ class Run:
     env: EnvConfig
     test_worker_config : AlgorithmConfig
     task_embedding_config: TEConfig
+    teacher_configs: dict[str, AlgorithmConfig] | None = None
 
     load_pretrained: bool = False
     load_task_embedder: bool = False
@@ -59,13 +60,31 @@ class Run:
 
     def __post_init__(self) -> None:
         self._timestamp = str(int(time.time()))
-        assert isinstance(self.test_worker_config, WorkerPPOConfig) # only support WorkerPPO
+        self._wandb_enabled = False
+        get_algorithm_for_config(self.test_worker_config)
+        if self.teacher_configs is not None:
+            for teacher_config in self.teacher_configs.values():
+                get_algorithm_for_config(teacher_config)
 
     def _get_data_dir(self) -> pathlib.Path:
         return self.data_dir.absolute() / self.run_name
 
     def _get_teacher_dir(self) -> pathlib.Path:
         return self.teacher_dir.absolute()
+
+    def _get_teacher_config(self, task_name: str) -> AlgorithmConfig:
+        if self.teacher_configs is None:
+            return self.test_worker_config
+        return self.teacher_configs.get(
+            task_name,
+            self.teacher_configs.get("DEFAULT", self.test_worker_config),
+        )
+
+    def _get_teacher_checkpoint_path(self, task_name: str, worker_id: int) -> pathlib.Path:
+        task_path = self._get_teacher_dir() / task_name
+        if task_path.exists():
+            return task_path
+        return self._get_teacher_dir() / f"worker_{worker_id}"
     
     def _init_task_embedder(self) -> TE:
         task_embedder = TE(self.task_embedding_config,self.task_embedding_config.policy_config,seed=self.seed)
@@ -94,28 +113,88 @@ class Run:
         workers = []
         checkpointer = PyTreeCheckpointer()
         # Assert that saved workers' quantity equals to sample_env
-        for worker_id in range(len(sample_env)):
-            algorithm_cls = get_algorithm_for_config(self.test_worker_config)
+        for worker_id, task_name in enumerate(sample_env):
+            teacher_config = self._get_teacher_config(task_name)
+            algorithm_cls = get_algorithm_for_config(teacher_config)
             worker_env = MetaworldConfig(
                 env_id="MT1",
-                env_name=sample_env[worker_id % len(sample_env)],
+                env_name=task_name,
                 terminate_on_success=True,
+                use_one_hot=False,
             )
             worker_algorithm = algorithm_cls.initialize(
-                self.test_worker_config, worker_env, seed=self.seed + worker_id
+                teacher_config, worker_env, seed=self.seed + worker_id
             )
             # file addr refer to distribute_run.py
-            worker_params = checkpointer.restore(self._get_teacher_dir() / f"worker_{worker_id}")  
+            worker_params = checkpointer.restore(
+                self._get_teacher_checkpoint_path(task_name, worker_id)
+            )
 
             worker = Worker(
                 worker_id=worker_id,
                 algorithm=worker_algorithm.replace(policy=worker_algorithm.policy.replace(params=worker_params)),
-                task_id=sample_env[worker_id % len(sample_env)],
+                task_id=task_name,
                 env_config=self.env,
                 status=WorkerStatus.IDLE,
             )
             workers.append(worker)
         return workers
+
+    def _collect_distillation_data(
+        self,
+        teacher_algorithm: Algorithm,
+        envs: GymVectorEnv,
+        num_steps: int,
+        worker_id: int,
+        onehot_vec: np.ndarray | None = None,
+    ) -> tuple[dict, Algorithm]:
+        data = defaultdict(list)
+        obs, _ = envs.reset()
+        if onehot_vec is not None and onehot_vec.ndim == 1:
+            onehot_vec = onehot_vec.reshape(1, -1)
+
+        current_agent = teacher_algorithm
+        timestep = 0
+        for _ in range(num_steps):
+            key, action_key = jax.random.split(current_agent.key)
+            action_dist = current_agent.policy.apply_fn(current_agent.policy.params, obs)
+            action_jax = action_dist.sample(seed=action_key)
+            action_cpu = jax.device_get(action_jax)
+            action_mean = jax.device_get(action_dist.mode())
+            action_std = jax.device_get(action_dist.stddev())
+            current_agent = current_agent.replace(key=key)
+
+            next_obs, reward, terminated, truncated, _ = envs.step(action_cpu)
+            done = np.logical_or(terminated, truncated)
+
+            final_obs = obs
+            if onehot_vec is not None:
+                final_obs = np.concatenate([obs, onehot_vec], axis=1)
+
+            data["observations"].append(final_obs)
+            data["action_means"].append(action_mean)
+            data["action_stds"].append(action_std)
+            data["rewards"].append(reward)
+            data["dones"].append(done)
+            data["timesteps"].append(timestep)
+            data["task_id"].append(worker_id)
+
+            obs = next_obs
+            if done:
+                timestep = 0
+            else:
+                timestep += 1
+
+        final_data = {
+            "observations": jnp.stack(data["observations"]),
+            "action_means": jnp.stack(data["action_means"]),
+            "action_stds": jnp.stack(data["action_stds"]),
+            "rewards": jnp.stack(data["rewards"]),
+            "dones": jnp.stack(data["dones"]),
+            "timesteps": jnp.stack(data["timesteps"]),
+            "task_id": jnp.stack(data["task_id"]),
+        }
+        return final_data, current_agent
 
     def _collect_workers_data(self, workers: List[Worker], env_names: List[str]) -> None:
         # 初始化累积的数据集
@@ -142,16 +221,22 @@ class Run:
             onehot_vec = self.onehot_encoder.encode(env_name) if self.env.use_one_hot else None
             start = time.time()
 
-            if self.test_worker_config.use_expert_policy and env_name in ENV_POLICY_MAP:
+            teacher_config = self._get_teacher_config(env_name)
+            if getattr(teacher_config, "use_expert_policy", False) and env_name in ENV_POLICY_MAP:
                 print(f"Collecting {steps} steps of distillation data from worker {worker_id} using expert policy...")
                 distillation_dataset, _ = worker.algorithm._collect_expert_data(
                     worker_env, num_steps=steps, worker_id=worker.worker_id, env_name = env_name
                 )
             else:
                 print(f"Collecting {steps} steps of distillation data from worker {worker_id} using teacher policy...")
-                distillation_dataset, _ = worker.algorithm._collect_distillation_data(
-                    worker_env, num_steps=steps, worker_id=worker.worker_id, env_name = env_name # 采样步数可配置
+                distillation_dataset, updated_algorithm = self._collect_distillation_data(
+                    worker.algorithm,
+                    worker_env,
+                    num_steps=steps,
+                    worker_id=worker.worker_id,
+                    onehot_vec=onehot_vec,
                 )
+                worker.algorithm = updated_algorithm
             
             end = time.time()
             print(f"Collect finish using {end - start}s. Start update...")
@@ -322,9 +407,19 @@ class Run:
             )
             env = env_config.spawn(seed=self.seed)
 
-            dataset, _ = worker.algorithm._collect_expert_data(
-                env, num_steps=self.num_steps, env_name = env_name, worker_id=worker.worker_id
-            )
+            teacher_config = self._get_teacher_config(env_name)
+            if getattr(teacher_config, "use_expert_policy", False) and env_name in ENV_POLICY_MAP:
+                dataset, _ = worker.algorithm._collect_expert_data(
+                    env, num_steps=self.num_steps, env_name = env_name, worker_id=worker.worker_id
+                )
+            else:
+                dataset, updated_algorithm = self._collect_distillation_data(
+                    worker.algorithm,
+                    env,
+                    num_steps=self.num_steps,
+                    worker_id=worker.worker_id,
+                )
+                worker.algorithm = updated_algorithm
             trajectories = self.split_into_trajectories(dataset)
             # trajectories = trajectories[:20]
 
