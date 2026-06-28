@@ -1,4 +1,4 @@
-from metaworld_algorithms.rl.algorithms import WorkerPPOConfig, PPOConfig
+from metaworld_algorithms.rl.algorithms import WorkerPPOConfig, PPOConfig, GsdePPOConfig
 from metaworld_algorithms.config.rl import KickstartConfig
 from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.networks import ContinuousActionPolicyConfig, VanillaNetworkConfig, ValueFunctionConfig
@@ -28,6 +28,34 @@ ppo_teacher_config = PPOConfig(
     normalize_advantages=True,
     clip_eps=0.1,
     entropy_coefficient=0.005,
+)
+
+gsde_ppo_teacher_config = GsdePPOConfig(
+    num_tasks=1,
+    gamma=0.99,
+    policy_config=ContinuousActionPolicyConfig(
+        network_config=VanillaNetworkConfig(
+            width=256,
+            depth=3,
+            optimizer=OptimizerConfig(lr=3e-4, max_grad_norm=1.0),
+        ),
+        squash_tanh=True,
+    ),
+    vf_config=ValueFunctionConfig(
+        network_config=VanillaNetworkConfig(
+            width=256,
+            depth=3,
+            optimizer=OptimizerConfig(lr=3e-4, max_grad_norm=1.0),
+        )
+    ),
+    baseline_type="mlp",
+    num_epochs=16,
+    num_gradient_steps=32,
+    gae_lambda=0.97,
+    normalize_advantages=True,
+    clip_eps=0.1,
+    entropy_coefficient=0.005,
+    gsde_noise_std=0.15,
 )
 
 worker_configs = {

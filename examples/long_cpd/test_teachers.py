@@ -37,7 +37,7 @@ def main() -> None:
     args = tyro.cli(Args)
     
     run = TestRun(
-        run_name="ppo25_Baseline",
+        run_name="teacher_test_0627",
         seed=args.seed,
         data_dir=args.data_dir,
         teacher_dir=args.teacher_dir,

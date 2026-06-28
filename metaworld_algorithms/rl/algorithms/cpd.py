@@ -218,6 +218,8 @@ class CPDConfig(AlgorithmConfig):
     use_demo: bool = False
     use_action: bool = False
     use_te: bool = False
+    use_task_one_hot: bool = False
+    task_one_hot_dim: int = 0
     moe_vis: bool = False
     use_tanh: bool = False
     te_len: int = 16
@@ -252,6 +254,7 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
     use_action: bool =struct.field(pytree_node=False)
     use_demo : bool = struct.field(pytree_node=False)
     use_te : bool = struct.field(pytree_node=False)
+    use_task_one_hot: bool = struct.field(pytree_node=False)
     use_tanh : bool = struct.field(pytree_node=False)
     moe_vis: bool = struct.field(pytree_node=False)
     num_experts : int = struct.field(pytree_node=False)
@@ -305,6 +308,12 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
             if config.use_te == True:
                 print("use task embed")
                 dummy_obs = jnp.concatenate([dummy_obs, jnp.zeros((config.num_tasks,config.te_len))], axis=-1)
+            if config.use_task_one_hot:
+                print(f"use {config.task_one_hot_dim}-dimensional task one-hot")
+                dummy_obs = jnp.concatenate(
+                    [dummy_obs, jnp.zeros((config.num_tasks, config.task_one_hot_dim))],
+                    axis=-1,
+                )
             print(f"[CPD] Init SeqTransformerPolicy with dummy_obs.shape={dummy_obs.shape}")
             # print(dummy_obs.shape)
             
@@ -344,6 +353,7 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
             use_action = config.use_action,
             use_demo = config.use_demo,
             use_te = config.use_te,
+            use_task_one_hot=config.use_task_one_hot,
             policy_kind = type(policy_net).__name__,
             task_embed = None,
             demo_data = None,
@@ -456,17 +466,20 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
             
             # 使用拼接后的observations
             observations = observations_with_action
-        if self.use_te:
+        if self.use_te or self.use_task_one_hot:
             processed_observations = []
             for i in range(self.stats['current_test_envs']):
                 if self.task_embed:
-                    # print("eval_action: concat task embed")
-                    te_vector = np.array(self.task_embed[i])
-                    concatenated_obs = np.concatenate([te_vector,observations[i]], axis=-1)
+                    task_vector = np.asarray(self.task_embed[i], dtype=observations.dtype)
+                    concatenated_obs = np.concatenate([observations[i], task_vector], axis=-1)
                 else:
-                    # print("eval_action: ERROR! No task embed")
-                    te_vector = np.zeros((16,), dtype=observations.dtype)
-                    concatenated_obs = np.concatenate([te_vector,observations[i]], axis=-1)
+                    dim = (
+                        self.CPD_config_copy.task_one_hot_dim
+                        if self.use_task_one_hot
+                        else self.CPD_config_copy.te_len
+                    )
+                    task_vector = np.zeros((dim,), dtype=observations.dtype)
+                    concatenated_obs = np.concatenate([observations[i], task_vector], axis=-1)
                 processed_observations.append(concatenated_obs)
 
             observations = np.array(processed_observations) 
@@ -868,7 +881,6 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
         distillation_dataset: dict[str, Array],
         learning_rate: float = 3e-4,
         batch_size: int = 256,
-        replay_dataset: List[dict[str, Array]] | None = None,
         gating_buffer: dict[str, Array] | None = None,
         wandb_enabled: bool = False,
     ) -> tuple[Self, LogDict]:
@@ -877,17 +889,6 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
         teacher_stds = distillation_dataset["action_stds"]
         dones = distillation_dataset["dones"] 
         task_ids = distillation_dataset["task_id"]
-
-        if replay_dataset is not None:
-            # use all data of replay buffer, concat to dataset
-            print("[Sequpdate] No attention weights provided, using all replay data.")
-            observations = jnp.concatenate([observations] + [d["observations"] for d in replay_dataset.values()], axis=0)
-            teacher_means = jnp.concatenate([teacher_means] + [d["action_means"] for d in replay_dataset.values()], axis=0)
-            teacher_stds = jnp.concatenate([teacher_stds] + [d["action_stds"] for d in replay_dataset.values()], axis=0)
-            dones = jnp.concatenate([dones] + [d["dones"] for d in replay_dataset.values()], axis=0)
-            task_ids = jnp.concatenate([task_ids] + [d["task_id"] for d in replay_dataset.values()], axis=0)
-            print(f"[Sequpdate] New dataset size: {observations.shape[0]} samples.")
-
 
         if "difficulty" in self.stats and self.stats["difficulty"]:
             difficulty_array = jnp.array(
@@ -911,10 +912,9 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
         # print(f"Teacher Stds shape: {teacher_stds.shape}")
         # print("-" * 20)
 
-        distill_optimizer = optax.adamw(
-            learning_rate=learning_rate,
-            weight_decay=1e-4
-        )
+        # Weight decay independently updates parameters even when their gradient is
+        # masked to zero. Plain Adam therefore gives genuinely frozen parameters.
+        distill_optimizer = optax.adam(learning_rate=learning_rate)
 
         distill_policy_state = TrainState.create(
             apply_fn=self.policy.apply_fn,
@@ -1023,17 +1023,20 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
         total_size = observations.shape[0]
 
         valid_starts = []
-        for i in range(total_size - (self.seq_len +1)):
-            if not dones[i:i+self.seq_len+1].any():
+        # Input and target are aligned: the action target belongs to the final
+        # observation in the context, not to the following observation.
+        for i in range(total_size - self.seq_len + 1):
+            if self.seq_len == 1 or not dones[i:i+self.seq_len-1].any():
                 valid_starts.append(i)
         valid_starts = np.array(valid_starts)
         step_per_epoch = max(1, len(valid_starts) // batch_size)
 
-        key, shuffle_key = jax.random.split(self.key)
+        key = self.key
         logs = defaultdict(list)
 
 
         for epoch in range(self.distill_epoch):
+            key, shuffle_key = jax.random.split(key)
             perm = jax.random.permutation(shuffle_key, len(valid_starts))
             shuffled_starts = valid_starts[perm]
             # print(f"[Epoch {epoch+1}] Valid starts size: {len(shuffled_starts)}")
@@ -1044,16 +1047,16 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
             for i in range(step_per_epoch):
                 step = i * batch_size
                 batch_indices = shuffled_starts[step:step+batch_size]
-                batch_obs = np.stack([observations[i:i+self.seq_len+1] for i in batch_indices])
-                batch_means = np.stack([teacher_means[i:i+self.seq_len+1] for i in batch_indices])
-                batch_stds  = np.stack([teacher_stds[i:i+self.seq_len+1] for i in batch_indices])
+                batch_obs = np.stack([observations[i:i+self.seq_len] for i in batch_indices])
+                batch_means = np.stack([teacher_means[i:i+self.seq_len] for i in batch_indices])
+                batch_stds  = np.stack([teacher_stds[i:i+self.seq_len] for i in batch_indices])
                 batch_id = np.stack([task_ids[i:i+self.seq_len] for i in batch_indices])
                 
                 # print(batch_id.shape)
                 dropout_key, new_dropout_key = jax.random.split(self.stats['dropout_key'])
 
                 # 学习目标是最后一个时间步
-                model_input_obs = batch_obs[:, :-1]
+                model_input_obs = batch_obs
                 
                 batch = {
                     "observations": model_input_obs,
@@ -1087,7 +1090,12 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
                 #     print(f"[Sequpdate] Step {i+1}/{step_per_epoch} took {time.time() - start_tmp:.4f} seconds.")
 
                 if self.moe_vis:
-                    self.log_expert_usage(expert_assign, expert_weight, batch_id, self.stats['step'])
+                    self.log_expert_usage(
+                        expert_assign,
+                        expert_weight,
+                        self.stats['step'],
+                        wandb_enabled,
+                    )
 
                 self.stats['step'] += 1
                 self.stats['round_step'] += 1
@@ -1675,6 +1683,37 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
         return updated_self, final_logs
 
 
+    def log_expert_usage(
+        self,
+        expert_ids: Array,
+        expert_weights: Array,
+        step: int,
+        wandb_enabled: bool,
+    ) -> None:
+        """Log top-k assignment counts and weights for dead-expert diagnosis."""
+        if not wandb_enabled or step % 100 != 0:
+            return
+
+        ids = np.asarray(jax.device_get(expert_ids))
+        weights = np.asarray(jax.device_get(expert_weights))
+        log_data = {}
+        for layer_idx in range(ids.shape[0]):
+            counts = np.bincount(
+                ids[layer_idx].reshape(-1).astype(np.int32),
+                minlength=self.num_experts,
+            )
+            weighted = np.bincount(
+                ids[layer_idx].reshape(-1).astype(np.int32),
+                weights=weights[layer_idx].reshape(-1),
+                minlength=self.num_experts,
+            )
+            for expert_idx in range(self.num_experts):
+                prefix = f"experts/layer_{layer_idx}/expert_{expert_idx}"
+                log_data[f"{prefix}/assignment_count"] = int(counts[expert_idx])
+                log_data[f"{prefix}/assignment_weight"] = float(weighted[expert_idx])
+            log_data[f"experts/layer_{layer_idx}/dead_count"] = int(np.sum(counts == 0))
+        wandb.log(log_data, step=step)
+
     # def log_expert_usage(self, expert_ids, expert_weights, task_ids, step):
     #     """
     #     方法主要绘制两种图像：
@@ -1778,6 +1817,9 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
         if self.policy_kind != "SeqTransformerPolicy":
             print(f"\033[31m[CPD Expand] Skipped. Policy is {self.policy_kind}, expected SeqTransformerPolicy.\033[0m")
             return self
+        if num_experts_to_add <= 0:
+            print("\033[33m[CPD Expand] No experts requested; keeping the current model unchanged.\033[0m")
+            return self.replace(_param_mask=None)
 
         print(f"\033[33m[CPD Expand] Expanding experts by {num_experts_to_add} per layer...\033[0m")
 
@@ -1794,6 +1836,11 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
             dummy_obs = jnp.concatenate([dummy_obs, dummy_action], axis=-1)
         if self.use_te:
             dummy_obs = jnp.concatenate([dummy_obs, jnp.zeros((self.num_tasks, config.te_len))], axis=-1)
+        if self.use_task_one_hot:
+            dummy_obs = jnp.concatenate(
+                [dummy_obs, jnp.zeros((self.num_tasks, config.task_one_hot_dim))],
+                axis=-1,
+            )
 
         new_config = copy.deepcopy(config)
         old_num_experts = self.num_experts
@@ -1828,7 +1875,14 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
         old_params_flat = flatten_dict(unfreeze(self.policy.params))
         merged_params_flat = {}
         mask_flat = {}
-        rng = self.key 
+        rng = self.key
+        rng, source_rng = jax.random.split(rng)
+        source_indices = jax.random.randint(
+            source_rng,
+            (num_experts_to_add,),
+            minval=0,
+            maxval=old_num_experts,
+        )
         
         for key, new_val in new_params_flat.items():
             # 默认设为 1.0 (全训练)
@@ -1843,6 +1897,12 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
                         # shape: (hidden, new_total_experts)
                         # 1. 恢复旧权重
                         merged_val = new_val.at[:, :old_num_experts].set(old_val)
+                        rng, noise_rng = jax.random.split(rng)
+                        copied_columns = old_val[:, source_indices]
+                        copied_columns += (
+                            jax.random.normal(noise_rng, copied_columns.shape) * 1e-4
+                        )
+                        merged_val = merged_val.at[:, old_num_experts:].set(copied_columns)
                         
                         # 2. 构建掩码 (0.0 = Freeze, 1.0 = Train)
                         # 冻结指向旧专家的路由权重 (前 old_num_experts 列设为 0)
@@ -1853,10 +1913,11 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
                         
                     elif 'bias' in key:
                         merged_val = new_val.at[:old_num_experts].set(old_val)
-                        
-                        # 新专家的 bias 设为较小的负值，初始时被选中概率较低但不是零
-                        # -5.0 经过 softmax 后大约是 e^(-5) ≈ 0.007，给新专家一个小的初始概率
-                        merged_val = merged_val.at[old_num_experts:].set(-5.0)
+                        # Copy the source bias with a small penalty. Unlike -5,
+                        # this lets the copied experts enter hard top-k routing.
+                        merged_val = merged_val.at[old_num_experts:].set(
+                            old_val[source_indices] - 0.1
+                        )
 
                         mask_val = jnp.ones_like(merged_val, dtype=jnp.float32)
                         # mask_val = mask_val.at[:old_num_experts].set(0.0)
@@ -1875,7 +1936,6 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
                     
                     # 2. Net2WiderNet 初始化
                     if num_experts_to_add > 0:
-                        source_indices = jnp.array([i % old_num_experts for i in range(num_experts_to_add)])
                         source_experts = old_val[source_indices]
                         rng, noise_rng = jax.random.split(rng)
                         expert_noise = jax.random.normal(noise_rng, source_experts.shape) * 1e-4
@@ -1892,7 +1952,10 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
                 # === Case C: 共享层 (Embed, Attention, LN) ===
                 else:
                     merged_params_flat[key] = old_val
-                    mask_flat[key] = jnp.ones_like(old_val, dtype=jnp.float32)  # 全部可训练
+                    # During expansion warm-up, shared layers and heads stay
+                    # fixed so learning new tasks cannot immediately corrupt
+                    # the old policy.
+                    mask_flat[key] = jnp.zeros_like(old_val, dtype=jnp.float32)
                     # if 'fc' in key or 'log_head' in key:
                     #     mask_flat[key] = jnp.ones_like(old_val, dtype=jnp.float32)  # 可训练
                     # else:
@@ -1954,7 +2017,11 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
         )
 
 
-    def freeze_params(self, type: Literal['experts', 'gating', 'unfreeze'], old_num_experts: int | None = None):
+    def freeze_params(
+        self,
+        type: Literal['experts', 'gating', 'unfreeze'],
+        old_num_experts: int | None = None,
+    ) -> "CPD":
         params = self.policy.params
         if type == 'experts':
             assert old_num_experts is not None, "old_num_experts must be provided when freezing experts"
@@ -1972,7 +2039,7 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
             param_mask = None
         else:
             raise ValueError(f"Unknown freeze type: {type}")
-        self.replace(_param_mask=param_mask)
+        return self.replace(_param_mask=param_mask)
 
     def build_mask_for_frozen_experts(self, params: FrozenDict, old_num_experts: int) -> FrozenDict:
         """
@@ -1981,12 +2048,12 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
         params_flat = flatten_dict(unfreeze(params))
         mask_flat = {}
         for key, leaf in params_flat.items():
-            # 默认 mask 为 ones
-            mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
-            # 判断是否是专家叶子
+            # Expansion warm-up: train the router and newly added experts only.
+            mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
             if 'moe' in key and 'experts' in key:
-                # decide which expert indices to freeze for this leaf
-                mask_val = mask_val.at[:old_num_experts, ...].set(0.0)
+                mask_val = mask_val.at[old_num_experts:, ...].set(1.0)
+            elif 'moe' in key and 'gate' in key:
+                mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
 
             mask_flat[key] = jnp.asarray(mask_val)
             
@@ -1994,15 +2061,15 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
 
     def build_mask_for_gating(self, params: FrozenDict, old_num_experts: int) -> FrozenDict:
         """
-        仅冻结gating
+        Freeze the router, old experts, and shared trunk. Train only new experts.
         """
         params_flat = flatten_dict(unfreeze(params))
         mask_flat = {}
         for key, leaf in params_flat.items():
-            # 默认 mask 为 ones
-            mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
-            if 'moe' in key and 'gate' in key:
-                mask_flat[key] = jnp.zeros_like(leaf, dtype=jnp.float32)
+            mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
+            if 'moe' in key and 'experts' in key:
+                mask_val = mask_val.at[old_num_experts:, ...].set(1.0)
+            mask_flat[key] = mask_val
 
         return freeze(unflatten_dict(mask_flat))
 

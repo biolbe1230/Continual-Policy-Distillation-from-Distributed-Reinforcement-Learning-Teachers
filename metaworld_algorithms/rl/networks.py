@@ -92,6 +92,74 @@ class ContinuousActionPolicy(nn.Module):
         return distrax.MultivariateNormalDiag(loc=mean, scale_diag=std)
 
 
+class GsdeContinuousActionPolicy(nn.Module):
+    """Continuous policy that can expose a latent feature for gSDE evaluation."""
+
+    action_dim: int
+    config: ContinuousActionPolicyConfig
+
+    @nn.compact
+    def __call__(
+        self,
+        x: jax.Array,
+        return_latent: bool = False,
+    ) -> distrax.Distribution | tuple[distrax.Distribution, jax.Array]:
+        network_config = self.config.network_config
+        if not hasattr(network_config, "width") or not hasattr(network_config, "depth"):
+            raise TypeError("GsdeContinuousActionPolicy currently expects a vanilla MLP network config.")
+
+        for i in range(network_config.depth):
+            x = nn.Dense(
+                network_config.width,
+                name=f"latent_layer_{i}",
+                kernel_init=network_config.kernel_init(),
+                bias_init=network_config.bias_init(),
+                use_bias=network_config.use_bias,
+            )(x)
+            x = network_config.activation(x)
+            if getattr(network_config, "use_layer_norm", False):
+                x = nn.LayerNorm(name=f"latent_ln_{i}")(x)
+            self.sow("intermediates", f"gsde_latent_layer_{i}", x)
+
+        latent = x
+        self.sow("intermediates", "gsde_latent", latent)
+        mean = nn.Dense(
+            self.action_dim,
+            name="mean_head",
+            kernel_init=uniform(1e-3),
+            bias_init=uniform(1e-3),
+            use_bias=network_config.use_bias,
+        )(latent)
+
+        if self.config.std_type == StdType.MLP_HEAD:
+            log_std = nn.Dense(
+                self.action_dim,
+                name="log_std_head",
+                kernel_init=uniform(1e-3),
+                bias_init=uniform(1e-3),
+                use_bias=network_config.use_bias,
+            )(latent)
+        elif self.config.std_type == StdType.PARAM:
+            log_std = self.param("log_std", nn.initializers.zeros_init(), (self.action_dim,))
+            log_std = jnp.broadcast_to(log_std, mean.shape)
+        else:
+            raise ValueError("Invalid std_type: %s" % self.config.std_type)
+
+        log_std = jnp.clip(log_std, min=self.config.log_std_min, max=self.config.log_std_max)
+        self.sow("intermediates", "gsde_mean", mean)
+        self.sow("intermediates", "gsde_log_std", log_std)
+        std = jnp.exp(log_std)
+
+        if self.config.squash_tanh:
+            dist = TanhMultivariateNormalDiag(loc=mean, scale_diag=std)
+        else:
+            dist = distrax.MultivariateNormalDiag(loc=mean, scale_diag=std)
+
+        if return_latent:
+            return dist, latent
+        return dist
+
+
 class RecurrentContinuousActionPolicy(nn.Module):
     """A Flax module representing the policy network for continous action spaces."""
 

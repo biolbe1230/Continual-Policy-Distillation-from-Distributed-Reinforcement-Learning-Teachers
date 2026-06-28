@@ -12,7 +12,7 @@ from metaworld_algorithms.config.nn import VanillaNetworkConfig
 from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.rl import OnPolicyTrainingConfig
 from metaworld_algorithms.envs import MetaworldConfig
-from metaworld_algorithms.rl.algorithms import WorkerPPOConfig, PPOConfig
+from metaworld_algorithms.rl.algorithms import PPOConfig, GsdePPOConfig
 from metaworld_algorithms.train_teacher import Run
 
 
@@ -51,7 +51,7 @@ def main() -> None:
         #     terminate_on_success=False,
         #     use_one_hot=False,
         # ),
-        algorithm=PPOConfig(
+        algorithm=GsdePPOConfig(
             num_tasks=1,
             gamma=0.99,
             policy_config=ContinuousActionPolicyConfig(
@@ -73,12 +73,13 @@ def main() -> None:
             num_gradient_steps=32,
             gae_lambda=0.97,
             normalize_advantages=True,
-            clip_eps=0.1,
+            clip_eps=0.2,
             entropy_coefficient=0.005,
+            gsde_noise_std=0.15,
         ),
         training_config=OnPolicyTrainingConfig(
             total_steps=int(1e7), # 2e7
-            rollout_steps=10_000,
+            rollout_steps=20_000,
             evaluation_frequency=100_000 // 500,
         ),
         checkpoint=True,

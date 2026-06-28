@@ -44,7 +44,7 @@ def main() -> None:
         data_dir=args.data_dir,
         teacher_dir=args.teacher_dir,
         te_dir=args.te_dir,
-        rounds = 7,
+        rounds = 6,
         env=MetaworldConfig(
             env_id="MT50",
             terminate_on_success=True,
@@ -81,7 +81,7 @@ def main() -> None:
                 use_tanh = False,
             ),
             hidden_size=256,
-            distill_num_epochs=6,
+            distill_num_epochs=3,
             seq_len=20,
             test_envs=50,
             use_action =False,
@@ -92,7 +92,7 @@ def main() -> None:
             moe_vis = False,
         ),
         test_worker_config = WorkerPPOConfig(
-            num_tasks=10,
+            num_tasks=1,
             gamma=0.99,
             policy_config=ContinuousActionPolicyConfig(
                 network_config=VanillaNetworkConfig(
@@ -121,8 +121,8 @@ def main() -> None:
         teacher_configs=worker_configs,
         load_pretrained=False,
         load_cm_path="first_stage_cm",
-        distill_batch_size=256,
-        num_steps=1000,
+        distill_batch_size=512,
+        num_steps=60000,
         # replay params
         use_replay=True,
         # expand params

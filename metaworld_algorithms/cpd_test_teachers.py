@@ -466,8 +466,8 @@ class TestRun:
         random.seed(self.seed)
         np.random.seed(self.seed)
 
-        # sample_env_names = ENVLIST[self.env.env_id]
-        sample_env_names = TEST_ENV
+        sample_env_names = ENVLIST[self.env.env_id]
+        # sample_env_names = TEST_ENV
 
         print("Initializing workers...")
         self.workers = self._init_workers(sample_env_names)
@@ -489,7 +489,7 @@ class TestRun:
             if self.test_save_video:
                 camera_name = "corner2"  # one of: ['corner', 'corner2', 'corner3', 'corner4', 'topview', 'behindGripper', 'gripperPOV']
                 worker_env = env_config.spawn(seed=self.seed + 42, render_mode="rgb_array", vector_strategy="sync", camera_name=camera_name)
-                video_path = f"{self.test_video_path}/teacher_test_0602/{worker.task_id}"
+                video_path = f"{self.test_video_path}/{self.run_name}_{self.seed}/{worker.task_id}"
 
                 worker_env.envs[0] = RecordVideo(
                     FlipVerticalRender(worker_env.envs[0]),
