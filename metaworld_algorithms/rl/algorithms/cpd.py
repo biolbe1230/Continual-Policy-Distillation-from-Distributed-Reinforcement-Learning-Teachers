@@ -471,7 +471,16 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
             for i in range(self.stats['current_test_envs']):
                 if self.task_embed:
                     task_vector = np.asarray(self.task_embed[i], dtype=observations.dtype)
-                    concatenated_obs = np.concatenate([observations[i], task_vector], axis=-1)
+                    if self.use_task_one_hot:
+                        concatenated_obs = np.concatenate(
+                            [observations[i], task_vector],
+                            axis=-1,
+                        )
+                    else:
+                        concatenated_obs = np.concatenate(
+                            [task_vector, observations[i]],
+                            axis=-1,
+                        )
                 else:
                     dim = (
                         self.CPD_config_copy.task_one_hot_dim
@@ -479,7 +488,16 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
                         else self.CPD_config_copy.te_len
                     )
                     task_vector = np.zeros((dim,), dtype=observations.dtype)
-                    concatenated_obs = np.concatenate([observations[i], task_vector], axis=-1)
+                    if self.use_task_one_hot:
+                        concatenated_obs = np.concatenate(
+                            [observations[i], task_vector],
+                            axis=-1,
+                        )
+                    else:
+                        concatenated_obs = np.concatenate(
+                            [task_vector, observations[i]],
+                            axis=-1,
+                        )
                 processed_observations.append(concatenated_obs)
 
             observations = np.array(processed_observations) 
@@ -881,6 +899,7 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
         distillation_dataset: dict[str, Array],
         learning_rate: float = 3e-4,
         batch_size: int = 256,
+        replay_dataset: dict[str, dict[str, Array]] | None = None,
         gating_buffer: dict[str, Array] | None = None,
         wandb_enabled: bool = False,
     ) -> tuple[Self, LogDict]:
@@ -889,6 +908,30 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
         teacher_stds = distillation_dataset["action_stds"]
         dones = distillation_dataset["dones"] 
         task_ids = distillation_dataset["task_id"]
+
+        # Backward compatibility for older runners. The main continual runner
+        # now performs replay preprocessing and merging before calling update.
+        if replay_dataset:
+            observations = jnp.concatenate(
+                [observations] + [d["observations"] for d in replay_dataset.values()],
+                axis=0,
+            )
+            teacher_means = jnp.concatenate(
+                [teacher_means] + [d["action_means"] for d in replay_dataset.values()],
+                axis=0,
+            )
+            teacher_stds = jnp.concatenate(
+                [teacher_stds] + [d["action_stds"] for d in replay_dataset.values()],
+                axis=0,
+            )
+            dones = jnp.concatenate(
+                [dones] + [d["dones"] for d in replay_dataset.values()],
+                axis=0,
+            )
+            task_ids = jnp.concatenate(
+                [task_ids] + [d["task_id"] for d in replay_dataset.values()],
+                axis=0,
+            )
 
         if "difficulty" in self.stats and self.stats["difficulty"]:
             difficulty_array = jnp.array(
@@ -1913,10 +1956,11 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
                         
                     elif 'bias' in key:
                         merged_val = new_val.at[:old_num_experts].set(old_val)
-                        # Copy the source bias with a small penalty. Unlike -5,
-                        # this lets the copied experts enter hard top-k routing.
+                        # Give copied experts a short warm-up advantage. With
+                        # hard top-k, a negative bias can leave them with zero
+                        # gradient forever.
                         merged_val = merged_val.at[old_num_experts:].set(
-                            old_val[source_indices] - 0.1
+                            jnp.max(old_val) + 0.1
                         )
 
                         mask_val = jnp.ones_like(merged_val, dtype=jnp.float32)
@@ -2053,7 +2097,9 @@ class CPD(OnPolicyAlgorithm[CPDConfig]):
             if 'moe' in key and 'experts' in key:
                 mask_val = mask_val.at[old_num_experts:, ...].set(1.0)
             elif 'moe' in key and 'gate' in key:
-                mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
+                # Preserve all old router logits; train only columns/biases
+                # belonging to the newly appended experts.
+                mask_val = mask_val.at[..., old_num_experts:].set(1.0)
 
             mask_flat[key] = jnp.asarray(mask_val)
             

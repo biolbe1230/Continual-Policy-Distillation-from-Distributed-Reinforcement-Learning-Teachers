@@ -69,6 +69,8 @@ class Run:
 
     # Replay params
     use_replay: bool = True
+    replay_threshold: int = 250
+    replay_seq_len: int = 20
 
     # expand expert params
     use_expand: bool = True
@@ -77,7 +79,31 @@ class Run:
     def __post_init__(self) -> None:
         self._timestamp = str(int(time.time()))
         self._wandb_enabled = False
-        # assert isinstance(self.central_algorithm_config, CPDConfig) # only support CPD
+        if isinstance(self.central_algorithm_config, CPDConfig):
+            if self.use_te != self.central_algorithm_config.use_te:
+                raise ValueError(
+                    "Run.use_te and CPDConfig.use_te must be identical; otherwise "
+                    "the collected observation size and policy input size diverge. "
+                    f"Got Run.use_te={self.use_te}, "
+                    f"CPDConfig.use_te={self.central_algorithm_config.use_te}."
+                )
+            if self.use_te:
+                embedding_dim = (
+                    self.task_embedding_config.policy_config.embedding_dim
+                )
+                if self.central_algorithm_config.te_len != embedding_dim:
+                    raise ValueError(
+                        "CPDConfig.te_len must match the task embedder output: "
+                        f"{self.central_algorithm_config.te_len} != {embedding_dim}"
+                    )
+            if (
+                self.central_algorithm_config.use_te
+                and self.central_algorithm_config.use_task_one_hot
+            ):
+                raise ValueError(
+                    "Task embedding and task one-hot conditioning are mutually "
+                    "exclusive in the current student input pipeline."
+                )
         get_algorithm_for_config(self.test_worker_config)
         if self.teacher_configs is not None:
             for teacher_config in self.teacher_configs.values():
@@ -271,21 +297,33 @@ class Run:
 
             rng = jax.random.PRNGKey(self.seed + worker_id)
 
-            # === 2. 拆分轨迹 ===
-            cur_trajs = self.split_into_trajectories(distillation_dataset)
-            for traj in cur_trajs:
-                traj["task_id"] = worker_id  
+            if getattr(self.central_algorithm_config, "use_task_one_hot", False):
+                task_vector = self.task_embed[env_name]
+                task_array = jnp.broadcast_to(
+                    task_vector[None, None, :],
+                    (
+                        distillation_dataset["observations"].shape[0],
+                        distillation_dataset["observations"].shape[1],
+                        task_vector.shape[0],
+                    ),
+                )
+                distillation_dataset["observations"] = jnp.concatenate(
+                    [distillation_dataset["observations"], task_array],
+                    axis=-1,
+                )
 
-            # === 3. 筛选最优轨迹集合 ===
-            best_traj = TrajectorySelector.select_topk_trajs(
-                cur_trajs, 
-                10, 
-                score_method='random',      # Literal['ffs', 'dpp']
-                emb_method='base',   # Literal['base', 'keyframe']
-            )
-            
-            # === 4. 嵌入任务表示 ===
+            # TE is retained only for backward compatibility. The default
+            # continual baseline uses an explicit task one-hot instead.
             if self.use_te:
+                cur_trajs = self.split_into_trajectories(distillation_dataset)
+                for traj in cur_trajs:
+                    traj["task_id"] = worker_id
+                best_traj = TrajectorySelector.select_topk_trajs(
+                    cur_trajs,
+                    10,
+                    score_method='random',
+                    emb_method='base',
+                )
                 worker_te = [self.task_embedder.get_embedding(traj) for traj in best_traj]
                 # NOTE: 根据筛选的轨迹得到 te 的平均作为 task_id，并更新 task_embed
                 self.task_embed[env_name] = jnp.mean(jnp.stack(worker_te), axis=0)
@@ -299,6 +337,19 @@ class Run:
                     B, S, D = traj['observations'].shape  # shape should be (batch, seq_len, obs_dim)
                     embedding_array = jnp.broadcast_to(self.task_embed[env_name][None, None, :], (B, S, self.task_embed[env_name].shape[-1]))
                     traj['observations'] = jnp.concatenate([embedding_array, traj['observations']], axis=-1)
+
+            expected_obs_dim = self.env.observation_space.shape[-1]
+            if self.central_algorithm_config.use_te:
+                expected_obs_dim += self.central_algorithm_config.te_len
+            if self.central_algorithm_config.use_task_one_hot:
+                expected_obs_dim += self.central_algorithm_config.task_one_hot_dim
+            actual_obs_dim = distillation_dataset["observations"].shape[-1]
+            if actual_obs_dim != expected_obs_dim:
+                raise ValueError(
+                    "Student observation dimension mismatch after conditioning: "
+                    f"expected {expected_obs_dim}, got {actual_obs_dim} "
+                    f"for task {env_name}."
+                )
             
             # === 5. 聚合数据操作 ===
             if accumulated_dataset is None:
@@ -310,14 +361,97 @@ class Run:
                 }
 
             # Accumulate replay buffer
-            replay_buffer[env_name] = self.traj2dataset(best_traj)
-            print(f"[Collect Workers] Dataset shape: {replay_buffer[env_name]['observations'].shape}")
+            replay_buffer[env_name] = self._build_replay_sequences(
+                distillation_dataset,
+                max_sequences=self.replay_threshold,
+                seq_len=self.replay_seq_len,
+                seed=self.seed + worker_id,
+            )
+            print(
+                "[Collect Workers] Replay sequence shape: "
+                f"{replay_buffer[env_name]['observations'].shape}"
+            )
             # print(f"[Collect Workers] Add {len(best_traj)} trajs to replay buffer.")
 
             # Clean up
             worker_env.close()
 
         return accumulated_dataset, replay_buffer
+
+    @staticmethod
+    def _build_replay_sequences(
+        dataset: dict[str, Array],
+        max_sequences: int,
+        seq_len: int,
+        seed: int,
+    ) -> dict[str, Array]:
+        """Store a bounded set of fixed-length sequences without crossing episodes."""
+        if max_sequences <= 0:
+            raise ValueError("replay_threshold must be positive")
+        if seq_len <= 0:
+            raise ValueError("replay_seq_len must be positive")
+
+        dones = np.asarray(dataset["dones"]).reshape(-1).astype(bool)
+        episode_ends = np.flatnonzero(dones) + 1
+        if len(episode_ends) == 0 or episode_ends[-1] != len(dones):
+            episode_ends = np.concatenate([episode_ends, [len(dones)]])
+
+        candidates: list[int] = []
+        episode_start = 0
+        for episode_end in episode_ends:
+            if episode_end - episode_start >= seq_len:
+                candidates.extend(
+                    range(episode_start, episode_end - seq_len + 1, seq_len)
+                )
+            episode_start = episode_end
+
+        if not candidates:
+            raise ValueError(
+                f"No complete replay sequences of length {seq_len} were collected"
+            )
+
+        rng = np.random.default_rng(seed)
+        if len(candidates) > max_sequences:
+            candidates = rng.choice(
+                np.asarray(candidates),
+                size=max_sequences,
+                replace=False,
+            ).tolist()
+
+        return {
+            key: jnp.stack([value[start:start + seq_len] for start in candidates])
+            for key, value in dataset.items()
+        }
+
+    @staticmethod
+    def _merge_replay_before_update(
+        current_dataset: dict[str, Array],
+        replay_buffer: dict[str, dict[str, Array]],
+    ) -> dict[str, Array]:
+        """Flatten stored sequences and merge them with current data before update."""
+        if not replay_buffer:
+            return current_dataset
+
+        replay_datasets = []
+        for task_dataset in replay_buffer.values():
+            replay_datasets.append({
+                key: value.reshape((-1, *value.shape[2:]))
+                for key, value in task_dataset.items()
+            })
+
+        merged = {
+            key: jnp.concatenate(
+                [current_dataset[key]] + [dataset[key] for dataset in replay_datasets],
+                axis=0,
+            )
+            for key in current_dataset
+        }
+        print(
+            f"[Replay] current={len(current_dataset['observations'])}, "
+            f"replay={len(merged['observations']) - len(current_dataset['observations'])}, "
+            f"merged={len(merged['observations'])}"
+        )
+        return merged
     
     def get_num_to_expand(self) -> int:
         return self.num_experts_to_add
@@ -385,17 +519,15 @@ class Run:
             self.task_embedder = self._init_task_embedder()
             
         # Get environment names
-        sample_env_names = ENVLIST[self.env.env_id]
-        # sample_env_names = TRAIN_ENV_LIST
+        # This experiment distils the explicit 45-task curriculum below. Do
+        # not require checkpoints for the five held-out MT50 tasks.
+        sample_env_names = list(TRAIN_ENV_LIST)
 
         # Initialize workers
         print(f"\033[1;32mInitializing workers...\033[0m")
         self.workers = self._init_workers(sample_env_names)
 
-        self.task_embed = {
-            sample_env_names[w.worker_id]: jnp.zeros((self.task_embedding_config.policy_config.embedding_dim,))
-            for w in self.workers
-        }
+        self.task_embed = {}
 
         # Evaluate Teachers (Baseline)
         print(f"\033[1;36m=== Evaluating Teachers (Baseline) ===\033[0m")
@@ -413,6 +545,25 @@ class Run:
         
         self.workers = sorted_workers
         sample_env_names = [worker.task_id for worker in self.workers]
+        if getattr(self.central_algorithm_config, "use_task_one_hot", False):
+            one_hot_dim = self.central_algorithm_config.task_one_hot_dim
+            if one_hot_dim != len(sample_env_names):
+                raise ValueError(
+                    "task_one_hot_dim must equal the number of distilled tasks: "
+                    f"{one_hot_dim} != {len(sample_env_names)}"
+                )
+            identity = jnp.eye(one_hot_dim, dtype=jnp.float32)
+            self.task_embed = {
+                task_name: identity[task_id]
+                for task_id, task_name in enumerate(sample_env_names)
+            }
+        elif self.use_te:
+            self.task_embed = {
+                task_name: jnp.zeros(
+                    (self.task_embedding_config.policy_config.embedding_dim,)
+                )
+                for task_name in sample_env_names
+            }
         print(f"\033[32mSorted workers by predefined task sequence: {sample_env_names}\033[0m")
 
 
@@ -441,8 +592,10 @@ class Run:
 
         # Define 5 stages (5 tasks each)
         group_size = 5
-        stages = [set(sample_env_names[i:i+group_size]) for i in range(0, len(sample_env_names), group_size)]
-        accumulated_dataset_for_buffer = None # To store all data for generating gating buffer
+        stages = [
+            sample_env_names[i:i + group_size]
+            for i in range(0, len(sample_env_names), group_size)
+        ]
         accumulated_replay_buffer = {}
         add_experts_meta = []
 
@@ -471,15 +624,6 @@ class Run:
                 current_workers, sample_env_names
             )
             
-            # Update accumulated dataset for gating buffer generation
-            if accumulated_dataset_for_buffer is None:
-                accumulated_dataset_for_buffer = dataset_current_stage
-            else:
-                accumulated_dataset_for_buffer = {
-                    k: jnp.concatenate([accumulated_dataset_for_buffer[k], dataset_current_stage[k]], axis=0)
-                    for k in accumulated_dataset_for_buffer.keys()
-                }
-
             # Update Task Embeddings (if used)
             # Ensure the order of task embeddings matches the order of workers (and thus task_ids in data)
 
@@ -491,16 +635,26 @@ class Run:
 
             # Prepare for Distillation
             # NOTE: 使用动态专家拓展
+            experts_added_this_stage = 0
             if self.use_expand and stage_idx > 0:
                 current_experts = self.central_model.num_experts
-                new_experts = current_experts + self.num_experts_to_add
-                print(f"\033[1;33mExpanding experts from {current_experts} to {new_experts} (adding {self.num_experts_to_add})...\033[0m")
-                
-                self.central_model = self.central_model.expand_experts(self.num_experts_to_add)
-                self.central_model.freeze_params(type='experts', old_num_experts=current_experts)
-                self.central_model = self.central_model.replace(distill_epoch=2)
+                experts_added_this_stage = self.num_experts_to_add
+                new_experts = current_experts + experts_added_this_stage
+                print(f"\033[1;33mExpanding experts from {current_experts} to {new_experts} (adding {experts_added_this_stage})...\033[0m")
 
-                add_experts_meta.append(self.num_experts_to_add)
+                if experts_added_this_stage > 0:
+                    self.central_model = self.central_model.expand_experts(
+                        experts_added_this_stage
+                    )
+                    self.central_model = self.central_model.freeze_params(
+                        type='experts',
+                        old_num_experts=current_experts,
+                    )
+                    self.central_model = self.central_model.replace(distill_epoch=2)
+                else:
+                    self.central_model = self.central_model.freeze_params(type='unfreeze')
+
+                add_experts_meta.append(experts_added_this_stage)
 
             if self._wandb_enabled:
                 wandb.log({
@@ -513,12 +667,14 @@ class Run:
                 
                 # Update
                 start = time.time()
-                self.central_model, log_dict = self.central_model.Sequpdate(
+                merged_training_dataset = self._merge_replay_before_update(
                     dataset_current_stage,
+                    accumulated_replay_buffer if self.use_replay else {},
+                )
+                self.central_model, log_dict = self.central_model.Sequpdate(
+                    merged_training_dataset,
                     learning_rate=self.central_algorithm_config.learning_rate,
                     batch_size=self.distill_batch_size,
-                    # NOTE: 使用累积重放缓冲区
-                    replay_dataset=accumulated_replay_buffer if (self.use_replay and len(accumulated_replay_buffer) > 0) else None,
                     wandb_enabled=self._wandb_enabled
                 )
                 end = time.time()
@@ -665,14 +821,22 @@ class Run:
                         "data/round": j + 1,
                     }, step=self.central_model.stats['step'])
 
-                if self.use_expand and stage_idx > 0 and j == 0:
+                if (
+                    self.use_expand
+                    and stage_idx > 0
+                    and experts_added_this_stage > 0
+                    and j == 0
+                ):
                     # 过第一轮，冻结gating，只更新专家进行pureMSE蒸馏
                     print("\033[1;33mFreezing gating network parameters for subsequent rounds...\033[0m")
-                    self.central_model.freeze_params(type='gating', old_num_experts=current_experts)
+                    self.central_model = self.central_model.freeze_params(
+                        type='gating',
+                        old_num_experts=current_experts,
+                    )
                     self.central_model = self.central_model.replace(distill_epoch=3, distill_loss='pureMSE')
 
             # Unfreeze everything for next stage
-            self.central_model.freeze_params(type='unfreeze')
+            self.central_model = self.central_model.freeze_params(type='unfreeze')
 
             # Update accumulated replay buffer
             # NOTE: 使用累积重放缓冲区
@@ -706,22 +870,32 @@ class Run:
 
 
         # Final Evaluation
-        print(f"\033[1;36m=== Final Evaluation on MT50 ===\033[0m")
+        print(f"\033[1;36m=== Final Evaluation on the 45 Distilled Tasks ===\033[0m")
         
         # Restore full task embeddings
-        mt50_tasks = ENVLIST["MT50"]
-        full_task_embed_list = [self.task_embed[name] for name in mt50_tasks]
+        distilled_tasks = list(TRAIN_ENV_LIST)
+        full_task_embed_list = [self.task_embed[name] for name in distilled_tasks]
         
         stats = dict(self.central_model.stats)
-        stats['current_test_envs'] = len(mt50_tasks)
+        stats['current_test_envs'] = len(distilled_tasks)
         self.central_model = self.central_model.replace(
             task_embed=full_task_embed_list,
             stats=stats
         )
 
-        env_config = MetaworldConfig(env_id="MT50", terminate_on_success=False, use_one_hot=self.env.use_one_hot)
+        env_config = MetaworldConfig(
+            env_id="custom-mt-envs",
+            terminate_on_success=False,
+            use_one_hot=False,
+            envs_list=distilled_tasks,
+        )
         env_mt50 = env_config.spawn(seed=self.seed + 42)
-        self.central_model.evaluate(env_mt50, env_config, f"test_MT50_after_distill", num_episodes = 20)
+        self.central_model.evaluate(
+            env_mt50,
+            env_config,
+            "test_45_tasks_after_distill",
+            num_episodes=20,
+        )
         env_mt50.close()
 
         # save meta again
@@ -789,8 +963,16 @@ class Run:
         num_stages = len(ckpts)
         print(f"Found {num_stages} checkpoints.")
 
-        # task_embed ckpt
-        if self.use_te:
+        # Task conditioning used by evaluation.
+        self.task_embed = {}
+        if getattr(self.central_algorithm_config, "use_task_one_hot", False):
+            task_names = list(TRAIN_ENV_LIST)
+            identity = jnp.eye(len(task_names), dtype=jnp.float32)
+            self.task_embed = {
+                task_name: identity[task_id]
+                for task_id, task_name in enumerate(task_names)
+            }
+        elif self.use_te:
             self.task_embed = stage_dict['task_embed']
 
         # ==========================================================
@@ -952,23 +1134,18 @@ class Run:
 
     @staticmethod
     def split_into_trajectories(dataset):
-        dones = np.array(dataset['dones'])
-        done_indices = np.where(dones)[0]
+        dones = np.asarray(dataset['dones']).reshape(-1).astype(bool)
+        done_indices = np.flatnonzero(dones)
         trajs = []
         start = 0
         for done_idx in done_indices:
-            end = done_idx 
-            # print(end,end+1)
-            if start == 0:
-                end = done_idx + 1
+            end = done_idx + 1
             traj = {k: v[start:end] for k, v in dataset.items()}
-            # print(start,end)
             trajs.append(traj)
             start = end
-        # 若最后一段没done也保存
         if start < len(dones):
             traj = {k: v[start:] for k, v in dataset.items()}
-            # trajs.append(traj)
+            trajs.append(traj)
         return trajs
 
     @staticmethod
@@ -1126,7 +1303,7 @@ TRAIN_ENV_LIST = [
     # Stage 6
     "plate-slide-v3", "plate-slide-side-v3", "plate-slide-back-v3", "plate-slide-back-side-v3", "soccer-v3",
     # Stage 7
-    "pick-out-of-hole-v3", "peg-insert-side-v3", "peg-unplug-side-v3", "hand-insert-v3", "shelf-place-v3",
+    "pick-out-of-hole-v3", "peg-insert-side-v3", "peg-unplug-side-v3", "bin-picking-v3", "shelf-place-v3",
     # Stage 8
     "stick-push-v3", "stick-pull-v3", "hammer-v3", "lever-pull-v3", "box-close-v3",
     # Stage 9

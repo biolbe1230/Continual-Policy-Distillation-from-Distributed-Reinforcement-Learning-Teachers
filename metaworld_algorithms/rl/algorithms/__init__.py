@@ -8,6 +8,7 @@ from .sac import SAC, SACConfig
 from .mamltrpo import MAMLTRPO, MAMLTRPOConfig
 from .rl2 import RL2, RL2Config
 from .cpd import CPD, CPDConfig
+from .cpd_dagger import CPDDAgger, CPDDAggerConfig
 from .worker_ppo import WorkerPPO, WorkerPPOConfig
 from .taskembedder import TE, TEConfig
 
@@ -26,6 +27,8 @@ def get_algorithm_for_config(config: AlgorithmConfig) -> type[Algorithm]:
         return RL2
     elif type(config) is CPDConfig:
         return CPD
+    elif type(config) is CPDDAggerConfig:
+        return CPDDAgger
     elif type(config) is WorkerPPOConfig:
         return WorkerPPO
     elif type(config) is TEConfig:
@@ -45,6 +48,8 @@ __all__ = [
     "GsdePPOConfig",
     "CPD",
     "CPDConfig",
+    "CPDDAgger",
+    "CPDDAggerConfig",
     "WorkerPPO",
     "WorkerPPOConfig",
 ]

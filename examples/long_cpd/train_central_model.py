@@ -39,7 +39,7 @@ def main() -> None:
     args = tyro.cli(Args)
     
     run = Run(
-        run_name=args.run_name,
+        run_name=f"{args.run_name}",
         seed=args.seed,
         data_dir=args.data_dir,
         teacher_dir=args.teacher_dir,
@@ -50,7 +50,7 @@ def main() -> None:
             terminate_on_success=True,
             use_one_hot=False,
         ),
-        use_te=True,
+        use_te=False,
         load_task_embedder=True,
         task_embedding_config = TEConfig(
             learning_rate=5e-5,
@@ -82,14 +82,17 @@ def main() -> None:
             ),
             hidden_size=256,
             distill_num_epochs=3,
-            seq_len=20,
-            test_envs=50,
+            # Context-1 baseline: the policy receives only the current state.
+            seq_len=1,
+            test_envs=45,
             use_action =False,
             use_demo = False,
-            use_te = True,
-            te_len=128,     # 必须与TE输出一致
+            use_te = False,
+            te_len=128,
+            use_task_one_hot=False,
+            task_one_hot_dim=45,
             use_tanh = False,
-            moe_vis = False,
+            moe_vis = True,
         ),
         test_worker_config = WorkerPPOConfig(
             num_tasks=1,
@@ -125,6 +128,8 @@ def main() -> None:
         num_steps=60000,
         # replay params
         use_replay=True,
+        replay_threshold=250,
+        replay_seq_len=20,
         # expand params
         use_expand=True,
     )
@@ -139,8 +144,8 @@ def main() -> None:
             resume="allow",
         )
 
-    run.start()
-    # run.test()
+    # run.start()
+    run.test()
 
 if __name__ == "__main__":
     main()

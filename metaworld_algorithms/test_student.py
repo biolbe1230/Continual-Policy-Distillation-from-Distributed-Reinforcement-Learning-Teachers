@@ -146,11 +146,31 @@ class Run:
         # ==========================================================
         assert self.load_cm_path is not None, "Please specify load_cm_path to load central model checkpoint for testing."
         if self.use_expand and self.completed_stages > 0:
-            self.central_model = self.central_model.expand_experts((self.completed_stages - 1) * self.num_experts_to_add)
+            additions = stage_dict.get("num_experts_to_add", [])
+            total_to_add = (
+                sum(additions[: self.completed_stages - 1])
+                if additions
+                else (self.completed_stages - 1) * self.num_experts_to_add
+            )
+            self.central_model = self.central_model.expand_experts(total_to_add)
         self._load_params(self.load_cm_path)
 
-        # task_embed ckpt
-        if self.use_te:
+        if getattr(self.central_algorithm_config, "use_task_one_hot", False):
+            ordered_tasks = []
+            for stage_idx in range(1, len(stage_dict["stage_tasks"]) + 1):
+                ordered_tasks.extend(stage_dict["stage_tasks"][f"stage{stage_idx}"])
+            if len(ordered_tasks) != self.central_algorithm_config.task_one_hot_dim:
+                raise ValueError(
+                    "Checkpoint task count does not match task_one_hot_dim: "
+                    f"{len(ordered_tasks)} != "
+                    f"{self.central_algorithm_config.task_one_hot_dim}"
+                )
+            identity = jnp.eye(len(ordered_tasks), dtype=jnp.float32)
+            self.task_embed = {
+                task_name: identity[task_id]
+                for task_id, task_name in enumerate(ordered_tasks)
+            }
+        elif self.use_te:
             self.task_embed = stage_dict['task_embed']
 
         # ==========================================================
@@ -402,4 +422,3 @@ class TrajectorySelector:
             selected.append(best_idx)
             remaining.remove(best_idx)
         return selected
-

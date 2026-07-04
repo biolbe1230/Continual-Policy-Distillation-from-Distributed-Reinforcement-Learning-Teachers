@@ -55,25 +55,27 @@ def main() -> None:
             ),
             hidden_size=256,
             distill_num_epochs=3,
-            seq_len=20,
-            test_envs=50,
+            seq_len=1,
+            test_envs=45,
             use_action =False,
             use_demo = False,
             use_te = True,
-            te_len=128,     # 必须与TE输出一致
+            te_len=128,
+            use_task_one_hot=False,
+            task_one_hot_dim=0,
             use_tanh = False,
             moe_vis = False,
         ),
-        load_cm_path="2026-06-04_13-45-43_stage_10_best_ckpt",
+        load_cm_path="stage_9_best_ckpt",
         # expand experts config
         use_expand=True,
         num_experts_to_add=2,
         # test config
         num_episodes=50,
-        completed_stages=10,
+        completed_stages=9,
         test_save_video=True,
         camera_name="corner2", # one of: ['corner', 'corner2', 'corner3', 'corner4', 'topview', 'behindGripper', 'gripperPOV']
-        test_task_mixture="stage10"
+        test_task_mixture="stage9"
     )
 
     run.start()
