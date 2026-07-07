@@ -20,24 +20,23 @@ exec 2>&1                 # Debug
 #     --teacher_dir /data/models/hqj/metaworld/teachers \
 #     --track
 
-# CUDA_VISIBLE_DEVICES=1 PYTHONWARNINGS="ignore::UserWarning" \
-# python examples/long_cpd/train_central_model.py \
-#     --wandb_project cpd_metaworld \
-#     --wandb_entity CPD-VLA\
-#     --seed 42 \
-#     --run_name mt45_cpd_no_onehot_42 \
-#     --data_dir ${root_dir} \
-#     --teacher_dir /data/models/hqj/metaworld/teachers \
-#     --te_dir ${root_dir}/mt50_te_by_teacher \
-#     --track
-
-CUDA_VISIBLE_DEVICES=6 PYTHONWARNINGS="ignore::UserWarning" \
-python examples/long_cpd/train_on_policy.py \
+CUDA_VISIBLE_DEVICES=1 PYTHONWARNINGS="ignore::UserWarning" \
+python examples/long_cpd/train_central_model.py \
     --wandb_project cpd_metaworld \
     --wandb_entity CPD-VLA\
-    --seed 24 \
-    --run_name mt45_cpd_dagger \
+    --seed 42 \
+    --run_name mt40_1 \
     --data_dir ${root_dir} \
     --teacher_dir /data/models/hqj/metaworld/teachers \
     --te_dir ${root_dir}/mt50_te_by_teacher \
     --track
+
+# CUDA_VISIBLE_DEVICES=6 PYTHONWARNINGS="ignore::UserWarning" \
+# python examples/long_cpd/train_on_policy.py \
+#     --wandb_project cpd_metaworld \
+#     --wandb_entity CPD-VLA\
+#     --seed 24 \
+#     --run_name mt45_cpd_dagger_moe \
+#     --data_dir ${root_dir} \
+#     --teacher_dir /data/models/hqj/metaworld/teachers \
+#     --track

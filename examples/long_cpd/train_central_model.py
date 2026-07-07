@@ -44,7 +44,6 @@ def main() -> None:
         data_dir=args.data_dir,
         teacher_dir=args.teacher_dir,
         te_dir=args.te_dir,
-        rounds = 6,
         env=MetaworldConfig(
             env_id="MT50",
             terminate_on_success=True,
@@ -84,13 +83,13 @@ def main() -> None:
             distill_num_epochs=3,
             # Context-1 baseline: the policy receives only the current state.
             seq_len=1,
-            test_envs=45,
+            test_envs=40,
             use_action =False,
             use_demo = False,
             use_te = False,
             te_len=128,
             use_task_one_hot=False,
-            task_one_hot_dim=45,
+            task_one_hot_dim=40,
             use_tanh = False,
             moe_vis = True,
         ),
@@ -125,6 +124,11 @@ def main() -> None:
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         distill_batch_size=512,
+        distill_total_steps=2000,
+        log_frequency=100,
+        eval_frequency=500,
+        expand_warmup_steps=500,
+        eval_num_episodes=10,
         num_steps=60000,
         # replay params
         use_replay=True,
@@ -144,8 +148,7 @@ def main() -> None:
             resume="allow",
         )
 
-    # run.start()
-    run.test()
+    run.start()
 
 if __name__ == "__main__":
     main()

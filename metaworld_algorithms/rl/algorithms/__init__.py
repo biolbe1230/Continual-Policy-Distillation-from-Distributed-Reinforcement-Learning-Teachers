@@ -8,7 +8,12 @@ from .sac import SAC, SACConfig
 from .mamltrpo import MAMLTRPO, MAMLTRPOConfig
 from .rl2 import RL2, RL2Config
 from .cpd import CPD, CPDConfig
-from .cpd_dagger import CPDDAgger, CPDDAggerConfig
+from .cpd_dagger import (
+    CPDDAgger,
+    CPDDAggerConfig,
+    CPDDAggerTrainingConfig,
+    DAggerStageContext,
+)
 from .worker_ppo import WorkerPPO, WorkerPPOConfig
 from .taskembedder import TE, TEConfig
 
@@ -50,6 +55,8 @@ __all__ = [
     "CPDConfig",
     "CPDDAgger",
     "CPDDAggerConfig",
+    "CPDDAggerTrainingConfig",
+    "DAggerStageContext",
     "WorkerPPO",
     "WorkerPPOConfig",
 ]

@@ -26,7 +26,7 @@ from metaworld.policies import ENV_POLICY_MAP
 from metaworld_algorithms.config.envs import EnvConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from gymnasium.vector.vector_env import AutoresetMode
-from metaworld_algorithms.config.rl import AlgorithmConfig
+from metaworld_algorithms.config.rl import AlgorithmConfig, OffPolicyTrainingConfig
 from metaworld_algorithms.types import CheckpointMetadata, GymVectorEnv, METAWORLD_ENV_NAMES
 from metaworld_algorithms.rl.algorithms import (
     get_algorithm_for_config, 
@@ -64,8 +64,12 @@ class Run:
     distill_batch_size: int = 256  # 每次蒸馏的批次大小
     distill_num_epochs: int =  8   # 蒸馏的 epoch 数
     num_steps: int = 16384         # 每个worker收集的数据量
-    rounds: int = 8
     use_te: bool = False
+    distill_total_steps: int = 2_000
+    log_frequency: int = 100
+    eval_frequency: int = 500
+    expand_warmup_steps: int = 500
+    eval_num_episodes: int = 10
 
     # Replay params
     use_replay: bool = True
@@ -493,6 +497,118 @@ class Run:
         )
         print(f"\033[1;34m[Checkpoint] Loaded model from {save_name}\033[0m")
 
+    def _evaluate_model_on_tasks(
+        self,
+        model: Algorithm,
+        tasks: list[str],
+        seed: int,
+        num_episodes: int | None = None,
+    ) -> tuple[float, dict[str, float]]:
+        if not tasks:
+            return 0.0, {}
+
+        env_config = MetaworldConfig(
+            env_id="custom-mt-envs",
+            terminate_on_success=False,
+            use_one_hot=self.env.use_one_hot,
+            envs_list=tasks,
+        )
+        env = env_config.spawn(seed=seed)
+
+        stats = dict(model.stats)
+        stats["current_test_envs"] = len(tasks)
+        task_embed_list = [self.task_embed.get(task) for task in tasks]
+        eval_model = model.replace(task_embed=task_embed_list, stats=stats)
+
+        mean_success_rate, _, mean_success_per_task = env_config.evaluate(
+            env,
+            eval_model,
+            num_episodes=self.eval_num_episodes if num_episodes is None else num_episodes,
+        )
+        env.close()
+        return float(mean_success_rate), {
+            task: float(mean_success_per_task.get(task, 0.0))
+            for task in tasks
+        }
+
+    def _stage_score(
+        self,
+        model: Algorithm,
+        current_tasks: list[str],
+        trained_tasks: list[str],
+        baseline_success: dict[str, float],
+        stage_idx: int,
+    ) -> tuple[float, dict[str, float]]:
+        current_mean, current_per_task = self._evaluate_model_on_tasks(
+            model,
+            current_tasks,
+            seed=self.seed + 1000 + stage_idx,
+        )
+        previous_tasks = trained_tasks[:-len(current_tasks)] if current_tasks else trained_tasks
+        prev_mean = 0.0
+        prev_per_task = {}
+        if previous_tasks:
+            prev_mean, prev_per_task = self._evaluate_model_on_tasks(
+                model,
+                previous_tasks,
+                seed=self.seed + 2000 + stage_idx,
+            )
+
+        current_baseline = [
+            float(baseline_success.get(task, 0.0)) for task in current_tasks
+        ]
+        avg_baseline = float(np.mean(current_baseline)) if current_baseline else 0.0
+        avg_ratio = current_mean / avg_baseline if avg_baseline > 0 else current_mean
+        total_score = (
+            (current_mean + prev_mean * stage_idx) / (stage_idx + 1)
+            if stage_idx > 0
+            else current_mean
+        )
+        logs = {
+            "score/avg_current": current_mean,
+            "score/avg_ratio": avg_ratio,
+            "score/avg_previous": prev_mean,
+            "score/total_score": total_score,
+        }
+        for task, success in current_per_task.items():
+            logs[f"eval/{task}_success"] = success
+        for task, success in prev_per_task.items():
+            logs[f"eval/{task}_success"] = success
+        return total_score, logs
+
+    def _log_stage_transfer(
+        self,
+        stage_idx: int,
+        all_tasks: list[str],
+        trained_tasks: list[str],
+    ) -> dict[str, float]:
+        _, per_task = self._evaluate_model_on_tasks(
+            self.central_model,
+            all_tasks,
+            seed=self.seed + 3000 + stage_idx,
+        )
+        untrained_tasks = [task for task in all_tasks if task not in trained_tasks]
+        avg_backward = (
+            float(np.mean([per_task.get(task, 0.0) for task in trained_tasks]))
+            if trained_tasks
+            else 0.0
+        )
+        avg_forward = (
+            float(np.mean([per_task.get(task, 0.0) for task in untrained_tasks]))
+            if untrained_tasks
+            else 0.0
+        )
+        logs = {
+            f"eval/{task}_success": float(per_task.get(task, 0.0))
+            for task in all_tasks
+        }
+        logs["score/avg_backward_transfer"] = avg_backward
+        logs["score/avg_forward_transfer"] = avg_forward
+        logs["data/stage"] = stage_idx + 1
+        if self._wandb_enabled:
+            wandb.log(logs, step=self.central_model.stats["step"])
+        return logs
+
 
     def start(self):
         if jax.device_count("gpu") < 1 and jax.device_count("tpu") < 1:
@@ -505,7 +621,6 @@ class Run:
 
         local_time = time.localtime()
         formatted_start_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
-        safe_time = formatted_start_time.replace(" ", "_").replace(":", "-")
         print(self.central_algorithm_config)
         
         # create run dir
@@ -519,9 +634,9 @@ class Run:
             self.task_embedder = self._init_task_embedder()
             
         # Get environment names
-        # This experiment distils the explicit 45-task curriculum below. Do
-        # not require checkpoints for the five held-out MT50 tasks.
-        sample_env_names = list(TRAIN_ENV_LIST)
+        # This experiment distils the first 40 tasks in the explicit
+        # curriculum below and leaves the final five MT50 tasks held out.
+        sample_env_names = list(TRAIN_ENV_LIST[:40])
 
         # Initialize workers
         print(f"\033[1;32mInitializing workers...\033[0m")
@@ -534,7 +649,7 @@ class Run:
         baseline_success = {}
         
         # 重排workers
-        sorted_task_sequence = TRAIN_ENV_LIST
+        sorted_task_sequence = sample_env_names
         sorted_workers = []
         for idx, task in enumerate(sorted_task_sequence):
             for worker in self.workers:
@@ -590,8 +705,8 @@ class Run:
                 "baselines": baseline_success,
             }, allow_val_change=True)
 
-        # Define 5 stages (5 tasks each)
-        group_size = 5
+        # Define 40 stages (1 tasks each)
+        group_size = 1
         stages = [
             sample_env_names[i:i + group_size]
             for i in range(0, len(sample_env_names), group_size)
@@ -661,179 +776,81 @@ class Run:
                     "data/num_experts": self.central_model.num_experts,
                 }, step=self.central_model.stats['step'])
             
-            # Distill Loop
-            for j in range(self.rounds):
-                print(f"\n--- Round {j+1} / {self.rounds} ---")
-                
-                # Update
-                start = time.time()
-                merged_training_dataset = self._merge_replay_before_update(
-                    dataset_current_stage,
-                    accumulated_replay_buffer if self.use_replay else {},
+            print(f"\n--- CPD offline train ---")
+            start = time.time()
+            merged_training_dataset = self._merge_replay_before_update(
+                dataset_current_stage,
+                accumulated_replay_buffer if self.use_replay else {},
+            )
+            trained_tasks = [
+                task
+                for stage in stages[:stage_idx + 1]
+                for task in stage
+            ]
+            latest_eval_logs: dict[str, float] = {}
+
+            def eval_stage(model: Algorithm) -> tuple[float, dict[str, float]]:
+                nonlocal latest_eval_logs
+                total_score, eval_logs = self._stage_score(
+                    model,
+                    sorted_env_names,
+                    trained_tasks,
+                    baseline_success,
+                    stage_idx,
                 )
-                self.central_model, log_dict = self.central_model.Sequpdate(
-                    merged_training_dataset,
-                    learning_rate=self.central_algorithm_config.learning_rate,
-                    batch_size=self.distill_batch_size,
-                    wandb_enabled=self._wandb_enabled
+                eval_logs["data/stage"] = stage_idx + 1
+                latest_eval_logs = eval_logs
+                return total_score, eval_logs
+
+            def save_stage_best(model: Algorithm, score: float) -> None:
+                nonlocal best_stage_score
+                best_stage_score = score
+                current_ratio = latest_eval_logs.get("score/avg_ratio", 0.0)
+                if current_ratio > 0.90:
+                    self.num_experts_to_add = 0
+                elif current_ratio > 0.80:
+                    self.num_experts_to_add = 1
+                else:
+                    self.num_experts_to_add = 2
+
+                self.central_model = model
+                self._save_params(f"stage_{stage_idx+1}_best_ckpt")
+                print(
+                    "\033[1;32m[Checkpoint] New best model saved "
+                    f"with score {score:.4f}; next add={self.num_experts_to_add}\033[0m"
                 )
-                end = time.time()
-                print(f"Update finished in {end - start:.2f}s")
 
-                # Evaluate on Current Stage Tasks
-                print(f"\033[1;36m=== Evaluating on Current Stage Tasks (Round {j+1}) ===\033[0m")
-                
-                # Use custom-mt-envs to evaluate only specific tasks
-                env_config_eval = MetaworldConfig(
-                    env_id="custom-mt-envs", 
-                    terminate_on_success=False, 
-                    use_one_hot=self.env.use_one_hot,
-                    envs_list=sorted_env_names # Use the sorted list of current tasks
-                )
-                env_eval = env_config_eval.spawn(seed=self.seed + 100 + j) 
-                
-                # Update stats for evaluation
-                stats = dict(self.central_model.stats)
-                stats['current_test_envs'] = len(sorted_env_names)
-                self.central_model = self.central_model.replace(stats=stats)
-
-                # Evaluate
-                mean_success_rate, _, mean_success_per_task = env_config_eval.evaluate(
-                    env_eval, self.central_model, num_episodes=10 
-                )
-                env_eval.close()
-
-                # Print Current Tasks Success
-                print(f"\033[1;33m[Current Tasks Performance]\033[0m")
-                current_stage_success = []
-                current_stage_baseline = []
-                for task in sorted_env_names:
-                    success = mean_success_per_task.get(task, 0.0)
-                    baseline = baseline_success.get(task, 0.0)
-                    current_stage_success.append(success)
-                    current_stage_baseline.append(baseline)
-                    if baseline > 0:
-                        ratio = success / baseline
-                    else:
-                        ratio = 1.0 if success >= baseline else 0.0
-                    print(f"  {task}: {success:.2f} ({baseline:.2f},{ratio*100:.0f}%)")
-                
-                avg_current = np.mean(current_stage_success) if current_stage_success else 0.0
-                avg_baseline = np.mean(current_stage_baseline) if current_stage_baseline else 0.0
-                avg_ratio = avg_current / avg_baseline if avg_baseline > 0 else 0.0
-                print(f"  Average Current Stage: {avg_current:.4f} ({avg_baseline:.4f},{avg_ratio*100:.0f}%)")
-
-
-                # # Save Latest Model
-                # self._save_params(f"{safe_time}_stage_{stage_idx+1}_latest_ckpt")
-
-                # Print Mean Success Rate
-                print(f"✅ Mean Success Rate: {mean_success_rate:.4f}")
-
-                # Evaluate Previous Tasks (if any)
-                avg_prev = 0
-                if stage_idx > 0:
-                    previous_tasks = set()
-                    for prev_stage_idx in range(stage_idx):
-                        previous_tasks.update(stages[prev_stage_idx])
-                    
-                    sorted_prev_tasks = sorted(list(previous_tasks))
-                    print(f"\n\033[1;36m=== Evaluating on Previous Tasks (Round {j+1}) ===\033[0m")
-                    
-                    env_config_prev = MetaworldConfig(
-                        env_id="custom-mt-envs", 
-                        terminate_on_success=True, 
-                        use_one_hot=self.env.use_one_hot,
-                        envs_list=sorted_prev_tasks
-                    )
-                    env_prev = env_config_prev.spawn(seed=self.seed + 200 + j)
-                    
-                    # Update stats
-                    stats = dict(self.central_model.stats)
-                    stats['current_test_envs'] = len(sorted_prev_tasks)
-                    # Need to update task_embed to include previous tasks for evaluation
-                    # But we should be careful not to mess up the training embedding which is currently set to current_tasks
-                    # Actually, for evaluation, we need the embeddings for the tasks being evaluated.
-                    # The central_model.task_embed currently only has current_tasks.
-                    # We need to temporarily swap it.
-                    
-                    current_task_embed_backup = self.central_model.task_embed
-                    prev_task_embed_list = [self.task_embed.get(name) for name in sorted_prev_tasks]
-                    
-                    self.central_model = self.central_model.replace(
-                        task_embed=prev_task_embed_list,
-                        stats=stats
-                    )
-                    
-                    mean_success_prev, _, mean_success_per_task_prev = env_config_prev.evaluate(
-                        env_prev, self.central_model, num_episodes=10
-                    )
-                    env_prev.close()
-                    
-                    # Restore central model state for training
-                    stats['current_test_envs'] = len(sorted_env_names)
-                    self.central_model = self.central_model.replace(
-                        task_embed=current_task_embed_backup,
-                        stats=stats
-                    )
-                    
-                    print(f"\033[1;33m[Previous Tasks Performance]\033[0m")
-                    prev_stage_success = []
-                    prev_stage_baseline = []
-                    for task in sorted_prev_tasks:
-                        success = mean_success_per_task_prev.get(task, 0.0)
-                        baseline = baseline_success.get(task, 0.0)
-                        prev_stage_success.append(success)
-                        prev_stage_baseline.append(baseline)
-                        if baseline > 0:
-                            ratio = success / baseline
-                        else:
-                            ratio = 1.0 if success >= baseline else 0.0
-                            
-                        print(f"  {task}: {success:.2f} ({baseline:.2f},{ratio*100:.0f}%)")
-                    
-                    avg_prev = np.mean(prev_stage_success) if prev_stage_success else 0.0
-                    avg_prev_baseline = np.mean(prev_stage_baseline) if prev_stage_baseline else 0.0
-                    avg_prev_ratio = avg_prev / avg_prev_baseline if avg_prev_baseline > 0 else 0.0
-                    print(f"  Average Previous Stages: {avg_prev:.4f} ({avg_prev_baseline:.4f},{avg_prev_ratio*100:.0f}%)")
-                
-                # Save Best Model
-                total_score = (avg_current + avg_prev*(stage_idx))/(stage_idx+1) if stage_idx > 0 else avg_current
-                if total_score > best_stage_score:
-                    # 动态调整增加的专家数量，当前阶段表现越好，增加越少
-                    if avg_ratio > 0.85:
-                        self.num_experts_to_add = 0
-                    elif avg_ratio > 0.70:
-                        self.num_experts_to_add = 1
-                    else:
-                        self.num_experts_to_add = 2
-                    best_stage_score = total_score
-                    self._save_params(f"stage_{stage_idx+1}_best_ckpt")
-                    print(f"\033[1;32m[Checkpoint] New best model saved with score {best_stage_score:.4f} (Cur: {avg_current:.4f}, Prev: {avg_prev:.4f})\033[0m")
-                
-                # wandb log per round
+            train_config = OffPolicyTrainingConfig(
+                total_steps=self.distill_total_steps,
+                batch_size=self.distill_batch_size,
+            )
+            warmup_step = (
+                self.expand_warmup_steps
+                if self.use_expand and stage_idx > 0 and experts_added_this_stage > 0
+                else 0
+            )
+            self.central_model = self.central_model.train(
+                train_config,
+                envs=None,
+                env_config=self.env,
+                distillation_dataset=merged_training_dataset,
+                learning_rate=self.central_algorithm_config.learning_rate,
+                batch_size=self.distill_batch_size,
+                log_frequency=self.log_frequency,
+                eval_frequency=self.eval_frequency,
+                eval_fn=eval_stage,
+                checkpoint_fn=save_stage_best,
+                warmup_step=warmup_step,
+                post_warmup_freeze="gating",
+                old_num_experts=current_experts if warmup_step > 0 else None,
+                wandb_enabled=self._wandb_enabled,
+            )
+            if best_stage_score < 0:
+                score, eval_logs = eval_stage(self.central_model)
+                save_stage_best(self.central_model, score)
                 if self._wandb_enabled:
-                    wandb.log({
-                        "score/avg_current": avg_current,
-                        "score/avg_ratio": avg_ratio,
-                        "score/total_score": total_score,
-                        "data/stage": stage_idx + 1,
-                        "data/round": j + 1,
-                    }, step=self.central_model.stats['step'])
-
-                if (
-                    self.use_expand
-                    and stage_idx > 0
-                    and experts_added_this_stage > 0
-                    and j == 0
-                ):
-                    # 过第一轮，冻结gating，只更新专家进行pureMSE蒸馏
-                    print("\033[1;33mFreezing gating network parameters for subsequent rounds...\033[0m")
-                    self.central_model = self.central_model.freeze_params(
-                        type='gating',
-                        old_num_experts=current_experts,
-                    )
-                    self.central_model = self.central_model.replace(distill_epoch=3, distill_loss='pureMSE')
+                    wandb.log(eval_logs, step=self.central_model.stats["step"])
+            print(f"Update finished in {time.time() - start:.2f}s")
 
             # Unfreeze everything for next stage
             self.central_model = self.central_model.freeze_params(type='unfreeze')
@@ -848,6 +865,21 @@ class Run:
             # Load Best Model for Next Stage (Disabled for independent stages)
             print(f"\n=== Loading Best Model from Stage {stage_idx+1} ===")
             self._load_params(f"stage_{stage_idx+1}_best_ckpt")
+            trained_tasks = [
+                task
+                for stage in stages[:stage_idx + 1]
+                for task in stage
+            ]
+            transfer_logs = self._log_stage_transfer(
+                stage_idx,
+                sample_env_names,
+                trained_tasks,
+            )
+            print(
+                "\033[1;33m[Transfer] "
+                f"backward={transfer_logs['score/avg_backward_transfer']:.4f}, "
+                f"forward={transfer_logs['score/avg_forward_transfer']:.4f}\033[0m"
+            )
 
             # # 加载后进行一次MT25测试
             # stage_mt25_eval_config = MetaworldConfig(env_id="MT25", terminate_on_success=False, use_one_hot=self.env.use_one_hot)
@@ -870,11 +902,11 @@ class Run:
 
 
         # Final Evaluation
-        print(f"\033[1;36m=== Final Evaluation on the 45 Distilled Tasks ===\033[0m")
+        print(f"\033[1;36m=== Final Evaluation on the 40 Distilled Tasks ===\033[0m")
         
         # Restore full task embeddings
-        distilled_tasks = list(TRAIN_ENV_LIST)
-        full_task_embed_list = [self.task_embed[name] for name in distilled_tasks]
+        distilled_tasks = list(TRAIN_ENV_LIST[:40])
+        full_task_embed_list = [self.task_embed.get(name) for name in distilled_tasks]
         
         stats = dict(self.central_model.stats)
         stats['current_test_envs'] = len(distilled_tasks)
@@ -893,7 +925,7 @@ class Run:
         self.central_model.evaluate(
             env_mt50,
             env_config,
-            "test_45_tasks_after_distill",
+            "test_40_tasks_after_distill",
             num_episodes=20,
         )
         env_mt50.close()
@@ -966,7 +998,7 @@ class Run:
         # Task conditioning used by evaluation.
         self.task_embed = {}
         if getattr(self.central_algorithm_config, "use_task_one_hot", False):
-            task_names = list(TRAIN_ENV_LIST)
+            task_names = list(TRAIN_ENV_LIST[:40])
             identity = jnp.eye(len(task_names), dtype=jnp.float32)
             self.task_embed = {
                 task_name: identity[task_id]
@@ -1290,22 +1322,13 @@ class TrajectorySelector:
 
 
 TRAIN_ENV_LIST = [
-    # Stage 1
     "reach-v3", "reach-wall-v3", "push-v3", "push-wall-v3", "pick-place-v3",
-    # Stage 2
     "button-press-v3", "button-press-topdown-v3", "button-press-wall-v3", "button-press-topdown-wall-v3", "push-back-v3",
-    # Stage 3
     "drawer-open-v3", "drawer-close-v3", "window-open-v3", "window-close-v3", "door-open-v3",
-    # Stage 4
     "door-close-v3", "door-lock-v3", "door-unlock-v3", "faucet-open-v3", "faucet-close-v3",
-    # Stage 5
     "handle-press-v3", "handle-press-side-v3", "handle-pull-v3", "handle-pull-side-v3", "dial-turn-v3",
-    # Stage 6
     "plate-slide-v3", "plate-slide-side-v3", "plate-slide-back-v3", "plate-slide-back-side-v3", "soccer-v3",
-    # Stage 7
     "pick-out-of-hole-v3", "peg-insert-side-v3", "peg-unplug-side-v3", "bin-picking-v3", "shelf-place-v3",
-    # Stage 8
     "stick-push-v3", "stick-pull-v3", "hammer-v3", "lever-pull-v3", "box-close-v3",
-    # Stage 9
     "coffee-pull-v3", "coffee-push-v3", "coffee-button-v3", "sweep-v3", "sweep-into-v3",
 ]
