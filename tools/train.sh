@@ -31,11 +31,11 @@ exec 2>&1                 # Debug
 #     --te_dir ${root_dir}/mt50_te_by_teacher \
 #     --track
 
-CUDA_VISIBLE_DEVICES=1 PYTHONWARNINGS="ignore::UserWarning" \
+CUDA_VISIBLE_DEVICES=6 PYTHONWARNINGS="ignore::UserWarning" \
 python examples/long_cpd/train_on_policy.py \
     --wandb_project cpd_metaworld \
     --wandb_entity CPD-VLA\
-    --seed 48 \
+    --seed 24 \
     --run_name mt45_cpd_dagger \
     --data_dir ${root_dir} \
     --teacher_dir /data/models/hqj/metaworld/teachers \
