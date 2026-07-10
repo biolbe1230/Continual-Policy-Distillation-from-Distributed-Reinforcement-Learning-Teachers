@@ -7,7 +7,7 @@ root_dir=./run_results
 log_file=./logs/$(date +"%m%d")_$(date +"%H%M%S").log
 exec 2>&1
 
-CUDA_VISIBLE_DEVICES=0 PYTHONWARNINGS="ignore::UserWarning" \
+CUDA_VISIBLE_DEVICES=3 PYTHONWARNINGS="ignore::UserWarning" \
 python examples/long_cpd/test_central_model.py \
     --seed 42 \
     --data_dir ${root_dir} \

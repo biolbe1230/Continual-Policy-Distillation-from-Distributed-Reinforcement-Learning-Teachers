@@ -68,7 +68,7 @@ def main() -> None:
         central_algorithm_config = CPDConfig(
             num_tasks=1,
             learning_rate=1e-5,
-            distill_loss = "pureMSE",
+            distill_loss = "MSE",
             policy_config=SeqTransformerPolicyConfig(
                 network_config=SwitchTransformerBlockConfig(
                     dim=256,           # 需要与central_algorithm的hidden_size保持一致
@@ -76,7 +76,7 @@ def main() -> None:
                     num_experts=8,causal= True, 
                     mult=4, layer_norm_exp=False
                 ),
-                block_depth=4,
+                block_depth=3,
                 use_tanh = False,
             ),
             hidden_size=256,
@@ -123,19 +123,22 @@ def main() -> None:
         teacher_configs=worker_configs,
         load_pretrained=False,
         load_cm_path="first_stage_cm",
-        distill_batch_size=512,
-        distill_total_steps=2000,
+        distill_batch_size=128,
+        distill_total_steps=6000,
         log_frequency=100,
         eval_frequency=500,
-        expand_warmup_steps=500,
-        eval_num_episodes=10,
+        eval_num_episodes=20,
+        plateau_threshold=1e-5,
+        plateau_patience=3,
         num_steps=60000,
         # replay params
         use_replay=True,
-        replay_threshold=250,
-        replay_seq_len=20,
+        replay_ratio=0.05,
+        replay_merge_ratio=1.0,
         # expand params
         use_expand=True,
+        num_experts_to_add=2,
+        max_experts=16,
     )
 
 

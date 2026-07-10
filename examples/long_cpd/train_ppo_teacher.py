@@ -36,7 +36,7 @@ def main() -> None:
         env_name = "push-v3"
 
     run = Run(
-        run_name=f"ppo_teachers_{env_name}",
+        run_name=f"gsde_ppo_teachers_{env_name}",
         seed=args.seed,
         data_dir=args.data_dir,
         env=MetaworldConfig(

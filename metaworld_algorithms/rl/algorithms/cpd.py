@@ -198,6 +198,21 @@ def apply_mask_to_grads(self, grads: FrozenDict, mask_tree: FrozenDict):
     masked_un = _apply_mask_recursive(grads_un, mask_un)
     return freeze(masked_un)
 
+def _match_mask_to_params(mask_tree: FrozenDict | dict | None, params: FrozenDict | dict):
+    if mask_tree is None:
+        return None
+
+    mask_flat = flatten_dict(unfreeze(mask_tree) if isinstance(mask_tree, FrozenDict) else mask_tree)
+    params_is_frozen = isinstance(params, FrozenDict)
+    params_un = unfreeze(params) if params_is_frozen else params
+    params_flat = flatten_dict(params_un)
+    matched_flat = {
+        key: jnp.asarray(mask_flat.get(key, jnp.ones_like(value)), dtype=jnp.float32)
+        for key, value in params_flat.items()
+    }
+    matched = unflatten_dict(matched_flat)
+    return freeze(matched) if params_is_frozen else matched
+
             
 @dataclass(frozen=True)
 class CPDConfig(AlgorithmConfig):
@@ -398,6 +413,9 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         batch_size: int | None = None,
         log_frequency: int = 100,
         eval_frequency: int = 0,
+        plateau_threshold: float = 0.0,
+        plateau_patience: int = 3,
+        plateau_scale: float = 0.1,
         eval_fn: Callable[[Self], tuple[float, LogDict]] | None = None,
         checkpoint_fn: Callable[[Self, float], None] | None = None,
         warmup_step: int = 0,
@@ -421,6 +439,9 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             max_update_steps=config.total_steps,
             log_frequency=log_frequency,
             eval_frequency=eval_frequency,
+            plateau_threshold=plateau_threshold,
+            plateau_patience=plateau_patience,
+            plateau_scale=plateau_scale,
             eval_fn=eval_fn,
             checkpoint_fn=checkpoint_fn,
             warmup_step=warmup_step,
@@ -436,6 +457,50 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 self.reward_histories[i].clear()
                 self.action_histories[i].clear()
                 self.state_histories[i].clear()
+
+    def _record_eval_expert_assignments(
+        self,
+        expert_assignments: Array | None,
+        expert_weights: Array | None,
+    ) -> None:
+        if not self.stats.get("eval_record_expert_assignments", False):
+            return
+        if expert_assignments is None or expert_weights is None:
+            return
+
+        ids = np.asarray(jax.device_get(expert_assignments))
+        weights = np.asarray(jax.device_get(expert_weights))
+        if ids.ndim < 3:
+            return
+
+        num_layers = ids.shape[0]
+        num_tasks = int(self.stats.get("current_test_envs", ids.shape[1]))
+        max_experts = int(self.stats.get("eval_max_experts", 16))
+        counts = self.stats.get("eval_expert_assignment_counts")
+        totals = self.stats.get("eval_expert_assignment_totals")
+        if (
+            counts is None
+            or np.asarray(counts).shape != (num_layers, num_tasks, max_experts)
+        ):
+            counts = np.zeros((num_layers, num_tasks, max_experts), dtype=np.float32)
+            totals = np.zeros((num_layers, num_tasks), dtype=np.float32)
+
+        for layer_idx in range(num_layers):
+            for task_idx in range(min(num_tasks, ids.shape[1])):
+                task_ids = ids[layer_idx, task_idx].reshape(-1).astype(np.int32)
+                task_weights = weights[layer_idx, task_idx].reshape(-1)
+                valid = (task_ids >= 0) & (task_ids < max_experts)
+                if not np.any(valid):
+                    continue
+                counts[layer_idx, task_idx] += np.bincount(
+                    task_ids[valid],
+                    weights=task_weights[valid],
+                    minlength=max_experts,
+                ).astype(np.float32)
+                totals[layer_idx, task_idx] += float(np.sum(task_weights[valid]))
+
+        self.stats["eval_expert_assignment_counts"] = counts
+        self.stats["eval_expert_assignment_totals"] = totals
 
     # @override
     # def eval_action(self, observations: Observation) -> Action:
@@ -613,10 +678,14 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             self.stats['last_action'] = actions_np
             return actions_np
         
-        if self.use_tanh:
-            actions = _eval_action_tanh(self.policy, model_input)
-        else:
-            actions = _eval_action(self.policy, model_input)
+        dist, aux_info = self.policy.apply_fn(self.policy.params, model_input)
+        actions = dist.mode()
+        if not self.use_tanh:
+            actions = jnp.clip(actions, -1.0, 1.0)
+        self._record_eval_expert_assignments(
+            aux_info.get("expert_assignments") if aux_info is not None else None,
+            aux_info.get("expert_weights") if aux_info is not None else None,
+        )
 
         # if self.stats['count'] %1000 == 0:
         #     print("Has eval for",self.stats['count'] ,"steps")
@@ -969,6 +1038,9 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         max_update_steps: int | None = None,
         log_frequency: int = 100,
         eval_frequency: int = 0,
+        plateau_threshold: float = 0.0,
+        plateau_patience: int = 3,
+        plateau_scale: float = 0.1,
         eval_fn: Callable[[Self], tuple[float, LogDict]] | None = None,
         checkpoint_fn: Callable[[Self, float], None] | None = None,
         warmup_step: int = 0,
@@ -1016,7 +1088,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             self.stats['dropout_key'] = jax.random.PRNGKey(42)
 
         if 'aux_loss_coef' not in self.stats:
-            self.stats['aux_loss_coef'] = 0.01
+            self.stats['aux_loss_coef'] = 0.1
 
         if 'reg_loss_coef' not in self.stats:
             self.stats['reg_loss_coef'] = 0.00001
@@ -1066,7 +1138,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             aux_loss = aux_info.get("aux_loss", 0.0)
             expert_assign = aux_info.get("expert_assignments", None)
             expert_weight = aux_info.get("expert_weights", None)
-            aux_loss_coefficient = jnp.maximum(0.0001, self.stats['aux_loss_coef'] - (jnp.array(self.stats.get('round_step', 0)) * 0.05 / 1000))
+            aux_loss_coefficient = jnp.maximum(0.002, self.stats['aux_loss_coef'] - (jnp.array(self.stats.get('round_step', 0)) * 0.05 / 1000))
             # aux_loss_coefficient = 0.01
             # NOTE: ban ewc
             # if self.use_tanh:
@@ -1112,28 +1184,33 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
 
         # 获取 param_mask（在 JIT 外部）
         param_mask = getattr(self, "_param_mask", None)
+        param_mask_for_update = _match_mask_to_params(
+            param_mask,
+            distill_policy_state.params,
+        )
         
         if param_mask is not None:
-            print("[Sequpdate] Using param_mask for gradient masking (freezing old experts/shared layers).")
-            @jax.jit
-            def distill_update_step(
-                state: TrainState, batch: dict, mask: FrozenDict
-            ) -> tuple[TrainState, Float[Array, ""], dict]:
-                loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
-                (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
-                # 应用 mask：mask=0 的位置梯度为 0（冻结）
-                grads = jax.tree_map(lambda g, m: g * m, grads, mask)
-                state = state.apply_gradients(grads=grads)
-                return state, loss, aux_info, aux_info["expert_assign"]
-        else:
-            @jax.jit
-            def distill_update_step(
-                state: TrainState, batch: dict, mask: FrozenDict = None
-            ) -> tuple[TrainState, Float[Array, ""], dict]:
-                loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
-                (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
-                state = state.apply_gradients(grads=grads)
-                return state, loss, aux_info, aux_info["expert_assign"]
+            print("[Sequpdate] Using param_mask for gradient masking.")
+
+        @jax.jit
+        def distill_update_step_masked(
+            state: TrainState, batch: dict, mask: dict
+        ) -> tuple[TrainState, Float[Array, ""], dict]:
+            loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
+            (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
+            # Match the mask pytree to the current TrainState param container.
+            grads = jax.tree_util.tree_map(lambda g, m: g * m, grads, mask)
+            state = state.apply_gradients(grads=grads)
+            return state, loss, aux_info, aux_info["expert_assign"]
+
+        @jax.jit
+        def distill_update_step_unmasked(
+            state: TrainState, batch: dict
+        ) -> tuple[TrainState, Float[Array, ""], dict]:
+            loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
+            (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
+            state = state.apply_gradients(grads=grads)
+            return state, loss, aux_info, aux_info["expert_assign"]
 
         total_size = observations.shape[0]
 
@@ -1154,6 +1231,30 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         best_eval_score = -float("inf")
         warmup_switched = warmup_step <= 0
         total_epochs = self.distill_epoch if max_update_steps is None else 10**12
+        last_logged_mse_loss: float | None = None
+        plateau_count = 0
+        plateau_applied = False
+
+        def run_eval_and_checkpoint(
+            state: TrainState,
+            current_key: PRNGKeyArray,
+            current_mask: FrozenDict | None,
+        ) -> None:
+            nonlocal best_eval_score
+            if eval_fn is None:
+                return
+            current_model = self.replace(
+                policy=self.policy.replace(params=state.params),
+                key=current_key,
+                _param_mask=current_mask,
+            )
+            eval_score, eval_logs = eval_fn(current_model)
+            if wandb_enabled:
+                wandb.log(eval_logs, step=self.stats['step'])
+            if eval_score > best_eval_score:
+                best_eval_score = eval_score
+                if checkpoint_fn is not None:
+                    checkpoint_fn(current_model, eval_score)
 
         for epoch in range(total_epochs):
             key, shuffle_key = jax.random.split(key)
@@ -1230,14 +1331,26 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                         current_model = current_model.freeze_params(type="unfreeze")
                         print(
                             "\033[1;33m[CPD train] Warmup finished; unfreezing all parameters.\033[0m"
-                        )
+                    )
                     param_mask = getattr(current_model, "_param_mask", None)
+                    param_mask_for_update = _match_mask_to_params(
+                        param_mask,
+                        distill_policy_state.params,
+                    )
                     warmup_switched = True
 
                 # start_tmp = time.time()
-                distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step(
-                    distill_policy_state, batch, param_mask,
-                )
+                if param_mask_for_update is not None:
+                    distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked(
+                        distill_policy_state,
+                        batch,
+                        param_mask_for_update,
+                    )
+                else:
+                    distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_unmasked(
+                        distill_policy_state,
+                        batch,
+                    )
                 # if epoch == 0:
                 #     print(f"[Sequpdate] Step {i+1}/{step_per_epoch} took {time.time() - start_tmp:.4f} seconds.")
 
@@ -1273,28 +1386,47 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 # batch_ewc = aux_info.get("losses/ewc_penalty", 0)
                 # epoch_raw += batch_raw; epoch_aux += batch_aux; epoch_ewc += batch_ewc
 
-                if wandb_enabled and self.stats['step'] % max(1, log_frequency) == 0:
-                    wandb.log({
+                if self.stats['step'] % max(1, log_frequency) == 0:
+                    loss_logs = {
                         k: v for k, v in aux_info.items() if k.startswith("losses/")
-                    }, step=self.stats['step'])
+                    }
+                    if wandb_enabled:
+                        wandb.log(loss_logs, step=self.stats['step'])
+                    mse_loss = aux_info.get("losses/distill_mse_loss")
+                    if (
+                        mse_loss is not None
+                        and plateau_threshold > 0
+                        and not plateau_applied
+                    ):
+                        mse_loss_float = float(jax.device_get(mse_loss))
+                        if last_logged_mse_loss is not None:
+                            mse_delta = abs(last_logged_mse_loss - mse_loss_float)
+                            if mse_delta < plateau_threshold:
+                                plateau_count += 1
+                            else:
+                                plateau_count = 0
+                            if plateau_count >= max(1, plateau_patience):
+                                print(
+                                    "\033[1;33m[CPD train] Loss plateau reached; "
+                                    "freezing gates and reducing expert/shared LR scale.\033[0m"
+                                )
+                                param_mask = self.build_mask_for_plateau(
+                                    distill_policy_state.params,
+                                    scale=plateau_scale,
+                                )
+                                param_mask_for_update = _match_mask_to_params(
+                                    param_mask,
+                                    distill_policy_state.params,
+                                )
+                                plateau_applied = True
+                        last_logged_mse_loss = mse_loss_float
 
                 if (
                     eval_fn is not None
                     and eval_frequency > 0
                     and update_steps_done % eval_frequency == 0
                 ):
-                    current_model = self.replace(
-                        policy=self.policy.replace(params=distill_policy_state.params),
-                        key=key,
-                        _param_mask=param_mask,
-                    )
-                    eval_score, eval_logs = eval_fn(current_model)
-                    if wandb_enabled:
-                        wandb.log(eval_logs, step=self.stats['step'])
-                    if eval_score > best_eval_score:
-                        best_eval_score = eval_score
-                        if checkpoint_fn is not None:
-                            checkpoint_fn(current_model, eval_score)
+                    run_eval_and_checkpoint(distill_policy_state, key, param_mask)
 
                 epoch_loss += loss.item()
                 for k, v in aux_info.items():
@@ -1332,6 +1464,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             key=key,
             _param_mask=param_mask,
         )
+        run_eval_and_checkpoint(distill_policy_state, key, param_mask)
 
         # 8. 准备最终的日志
         final_logs = { "distill/loss": logs["distill/loss"][-1] }
@@ -1678,8 +1811,9 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
 
     def freeze_params(
         self,
-        type: Literal['experts', 'gating', 'unfreeze'],
+        type: Literal['experts', 'gating', 'permanent', 'expand', 'plateau', 'gate_only', 'unfreeze'],
         old_num_experts: int | None = None,
+        freeze_all_gate: bool = False,
     ) -> "CPD":
         params = self.policy.params
         if type == 'experts':
@@ -1694,11 +1828,118 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 params=params,
                 old_num_experts=old_num_experts
             )
+        elif type == 'permanent':
+            assert old_num_experts is not None, "old_num_experts must be provided when permanent freezing"
+            param_mask = self.build_mask_for_permanent_freeze(
+                params=params,
+                frozen_experts=old_num_experts,
+                freeze_all_gate=freeze_all_gate,
+            )
+        elif type == 'expand':
+            assert old_num_experts is not None, "old_num_experts must be provided when expansion freezing"
+            param_mask = self.build_mask_for_expand(
+                params=params,
+                old_num_experts=old_num_experts,
+                shared_scale=0.1,
+            )
+        elif type == 'plateau':
+            param_mask = self.build_mask_for_plateau(params=params, scale=0.1)
+        elif type == 'gate_only':
+            param_mask = self.build_mask_for_gate_only(params=params)
         elif type == 'unfreeze':
             param_mask = None
         else:
             raise ValueError(f"Unknown freeze type: {type}")
         return self.replace(_param_mask=param_mask)
+
+    def build_mask_for_expand(
+        self,
+        params: FrozenDict,
+        old_num_experts: int,
+        shared_scale: float = 0.1,
+    ) -> FrozenDict:
+        """
+        Expansion phase: keep all experts at the base learning rate, freeze
+        router parameters for old expert columns, and reduce shared/trunk LR.
+        """
+        params_un = unfreeze(params) if isinstance(params, FrozenDict) else params
+        params_flat = flatten_dict(params_un)
+        mask_flat = {}
+        old_num_experts = max(0, min(old_num_experts, self.num_experts))
+        for key, leaf in params_flat.items():
+            mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
+            if 'moe' in key and 'gate' in key and old_num_experts > 0:
+                mask_val = mask_val.at[..., :old_num_experts].set(0.0)
+            elif 'moe' not in key:
+                mask_val = jnp.full_like(leaf, shared_scale, dtype=jnp.float32)
+            mask_flat[key] = mask_val
+
+        return freeze(unflatten_dict(mask_flat))
+
+    def build_mask_for_plateau(
+        self,
+        params: FrozenDict,
+        scale: float = 0.1,
+    ) -> FrozenDict:
+        """
+        Plateau phase: freeze every router parameter and reduce expert/shared
+        learning-rate scale.
+        """
+        params_un = unfreeze(params) if isinstance(params, FrozenDict) else params
+        params_flat = flatten_dict(params_un)
+        mask_flat = {}
+        for key, leaf in params_flat.items():
+            if 'moe' in key and 'gate' in key:
+                mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
+            else:
+                mask_val = jnp.full_like(leaf, scale, dtype=jnp.float32)
+            mask_flat[key] = mask_val
+
+        return freeze(unflatten_dict(mask_flat))
+
+    def build_mask_for_gate_only(self, params: FrozenDict) -> FrozenDict:
+        """
+        Capacity limit phase: freeze all router parameters while keeping expert
+        and shared parameters at the base learning rate.
+        """
+        params_un = unfreeze(params) if isinstance(params, FrozenDict) else params
+        params_flat = flatten_dict(params_un)
+        mask_flat = {}
+        for key, leaf in params_flat.items():
+            if 'moe' in key and 'gate' in key:
+                mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
+            else:
+                mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
+            mask_flat[key] = mask_val
+
+        return freeze(unflatten_dict(mask_flat))
+
+    def build_mask_for_permanent_freeze(
+        self,
+        params: FrozenDict,
+        frozen_experts: int,
+        freeze_all_gate: bool,
+    ) -> FrozenDict:
+        """
+        Keep old experts permanently frozen. If freeze_all_gate is False, only
+        router parameters that point to frozen experts are frozen; otherwise
+        every router parameter is frozen.
+        """
+        params_flat = flatten_dict(unfreeze(params))
+        mask_flat = {}
+        frozen_experts = max(0, min(frozen_experts, self.num_experts))
+        for key, leaf in params_flat.items():
+            mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
+            if 'moe' in key and 'experts' in key and frozen_experts > 0:
+                mask_val = mask_val.at[:frozen_experts, ...].set(0.0)
+            elif 'moe' in key and 'gate' in key:
+                if freeze_all_gate:
+                    mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
+                elif frozen_experts > 0:
+                    mask_val = mask_val.at[..., :frozen_experts].set(0.0)
+            mask_flat[key] = mask_val
+
+        return freeze(unflatten_dict(mask_flat))
 
     def build_mask_for_frozen_experts(self, params: FrozenDict, old_num_experts: int) -> FrozenDict:
         """

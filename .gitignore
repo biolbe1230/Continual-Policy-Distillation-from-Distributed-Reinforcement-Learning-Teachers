@@ -203,4 +203,6 @@ logs/
 *.sh
 !train.sh
 !test.sh
-/test*.py
+
+test*.py
+MUJOCO_LOG.TXT

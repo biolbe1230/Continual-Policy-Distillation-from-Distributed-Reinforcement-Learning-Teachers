@@ -68,17 +68,19 @@ class Run:
     distill_total_steps: int = 2_000
     log_frequency: int = 100
     eval_frequency: int = 500
-    expand_warmup_steps: int = 500
     eval_num_episodes: int = 10
+    plateau_threshold: float = 1e-5
+    plateau_patience: int = 3
 
     # Replay params
     use_replay: bool = True
-    replay_threshold: int = 250
-    replay_seq_len: int = 20
+    replay_ratio: float = 0.05
+    replay_merge_ratio: float = 1.0
 
     # expand expert params
     use_expand: bool = True
     num_experts_to_add: int = 2
+    max_experts: int = 16
     
     def __post_init__(self) -> None:
         self._timestamp = str(int(time.time()))
@@ -365,14 +367,13 @@ class Run:
                 }
 
             # Accumulate replay buffer
-            replay_buffer[env_name] = self._build_replay_sequences(
+            replay_buffer[env_name] = self._build_replay_dataset(
                 distillation_dataset,
-                max_sequences=self.replay_threshold,
-                seq_len=self.replay_seq_len,
+                replay_ratio=self.replay_ratio,
                 seed=self.seed + worker_id,
             )
             print(
-                "[Collect Workers] Replay sequence shape: "
+                "[Collect Workers] Replay dataset shape: "
                 f"{replay_buffer[env_name]['observations'].shape}"
             )
             # print(f"[Collect Workers] Add {len(best_traj)} trajs to replay buffer.")
@@ -383,63 +384,46 @@ class Run:
         return accumulated_dataset, replay_buffer
 
     @staticmethod
-    def _build_replay_sequences(
+    def _build_replay_dataset(
         dataset: dict[str, Array],
-        max_sequences: int,
-        seq_len: int,
+        replay_ratio: float,
         seed: int,
     ) -> dict[str, Array]:
-        """Store a bounded set of fixed-length sequences without crossing episodes."""
-        if max_sequences <= 0:
-            raise ValueError("replay_threshold must be positive")
-        if seq_len <= 0:
-            raise ValueError("replay_seq_len must be positive")
+        """Store a random subset of single-step distillation samples."""
+        if not 0.0 < replay_ratio <= 1.0:
+            raise ValueError("replay_ratio must be in (0, 1]")
 
-        dones = np.asarray(dataset["dones"]).reshape(-1).astype(bool)
-        episode_ends = np.flatnonzero(dones) + 1
-        if len(episode_ends) == 0 or episode_ends[-1] != len(dones):
-            episode_ends = np.concatenate([episode_ends, [len(dones)]])
-
-        candidates: list[int] = []
-        episode_start = 0
-        for episode_end in episode_ends:
-            if episode_end - episode_start >= seq_len:
-                candidates.extend(
-                    range(episode_start, episode_end - seq_len + 1, seq_len)
-                )
-            episode_start = episode_end
-
-        if not candidates:
-            raise ValueError(
-                f"No complete replay sequences of length {seq_len} were collected"
-            )
-
+        total_size = int(dataset["observations"].shape[0])
+        replay_size = max(1, int(total_size * replay_ratio))
         rng = np.random.default_rng(seed)
-        if len(candidates) > max_sequences:
-            candidates = rng.choice(
-                np.asarray(candidates),
-                size=max_sequences,
-                replace=False,
-            ).tolist()
+        indices = rng.choice(total_size, size=replay_size, replace=False)
+        indices = np.sort(indices)
 
         return {
-            key: jnp.stack([value[start:start + seq_len] for start in candidates])
+            key: value[indices]
             for key, value in dataset.items()
         }
 
-    @staticmethod
     def _merge_replay_before_update(
+        self,
         current_dataset: dict[str, Array],
         replay_buffer: dict[str, dict[str, Array]],
     ) -> dict[str, Array]:
-        """Flatten stored sequences and merge them with current data before update."""
+        """Merge current data with a sampled fraction of each task replay set."""
         if not replay_buffer:
             return current_dataset
+        if not 0.0 < self.replay_merge_ratio <= 1.0:
+            raise ValueError("replay_merge_ratio must be in (0, 1]")
 
         replay_datasets = []
+        rng = np.random.default_rng(self.seed + int(self.central_model.stats.get("step", 0)))
         for task_dataset in replay_buffer.values():
+            total_size = int(task_dataset["observations"].shape[0])
+            sample_size = max(1, int(total_size * self.replay_merge_ratio))
+            indices = rng.choice(total_size, size=sample_size, replace=False)
+            indices = np.sort(indices)
             replay_datasets.append({
-                key: value.reshape((-1, *value.shape[2:]))
+                key: value[indices]
                 for key, value in task_dataset.items()
             })
 
@@ -517,6 +501,14 @@ class Run:
 
         stats = dict(model.stats)
         stats["current_test_envs"] = len(tasks)
+        stats["eval_record_expert_assignments"] = self._wandb_enabled
+        stats["eval_max_experts"] = self.max_experts
+        full_eval_tasks = list(TRAIN_ENV_LIST[:40])
+        stats["eval_task_indices"] = [
+            full_eval_tasks.index(task) for task in tasks if task in full_eval_tasks
+        ]
+        stats["eval_expert_assignment_counts"] = None
+        stats["eval_expert_assignment_totals"] = None
         task_embed_list = [self.task_embed.get(task) for task in tasks]
         eval_model = model.replace(task_embed=task_embed_list, stats=stats)
 
@@ -526,10 +518,49 @@ class Run:
             num_episodes=self.eval_num_episodes if num_episodes is None else num_episodes,
         )
         env.close()
+        if self._wandb_enabled:
+            self._log_eval_expert_assignment_heatmaps(
+                stats,
+                step=int(model.stats.get("step", 0)),
+            )
         return float(mean_success_rate), {
             task: float(mean_success_per_task.get(task, 0.0))
             for task in tasks
         }
+
+    def _log_eval_expert_assignment_heatmaps(
+        self,
+        stats: dict,
+        step: int,
+    ) -> None:
+        counts = stats.get("eval_expert_assignment_counts")
+        totals = stats.get("eval_expert_assignment_totals")
+        if counts is None or totals is None:
+            return
+
+        counts = np.asarray(counts, dtype=np.float32)
+        totals = np.asarray(totals, dtype=np.float32)
+        task_indices = stats.get("eval_task_indices", [])
+        max_experts = int(stats.get("eval_max_experts", self.max_experts))
+        num_layers = counts.shape[0]
+        for layer_idx in range(num_layers):
+            matrix = np.zeros((40, max_experts), dtype=np.float32)
+            for local_task_idx, global_task_idx in enumerate(task_indices):
+                if local_task_idx >= counts.shape[1] or global_task_idx >= 40:
+                    continue
+                denom = totals[layer_idx, local_task_idx]
+                if denom > 0:
+                    matrix[global_task_idx] = counts[layer_idx, local_task_idx] / denom
+
+            fig, ax = plt.subplots(figsize=(5, 8))
+            ax.imshow(matrix, aspect="auto", cmap="viridis", vmin=0.0, vmax=1.0)
+            ax.set_axis_off()
+            fig.tight_layout(pad=0)
+            wandb.log(
+                {f"eval/layer{layer_idx}_expert_assignment": wandb.Image(fig)},
+                step=step,
+            )
+            plt.close(fig)
 
     def _stage_score(
         self,
@@ -581,6 +612,8 @@ class Run:
         stage_idx: int,
         all_tasks: list[str],
         trained_tasks: list[str],
+        current_tasks: list[str],
+        stage_best_task_success: dict[str, float],
     ) -> dict[str, float]:
         _, per_task = self._evaluate_model_on_tasks(
             self.central_model,
@@ -588,9 +621,22 @@ class Run:
             seed=self.seed + 3000 + stage_idx,
         )
         untrained_tasks = [task for task in all_tasks if task not in trained_tasks]
+        current_task_set = set(current_tasks)
+        bwt_tasks = [
+            task
+            for task in trained_tasks
+            if task in stage_best_task_success and task not in current_task_set
+        ]
         avg_backward = (
-            float(np.mean([per_task.get(task, 0.0) for task in trained_tasks]))
-            if trained_tasks
+            float(
+                np.mean(
+                    [
+                        per_task.get(task, 0.0) - stage_best_task_success[task]
+                        for task in bwt_tasks
+                    ]
+                )
+            )
+            if bwt_tasks
             else 0.0
         )
         avg_forward = (
@@ -604,6 +650,11 @@ class Run:
         }
         logs["score/avg_backward_transfer"] = avg_backward
         logs["score/avg_forward_transfer"] = avg_forward
+        for task in bwt_tasks:
+            logs[f"transfer/{task}_backward"] = (
+                float(per_task.get(task, 0.0))
+                - float(stage_best_task_success[task])
+            )
         logs["data/stage"] = stage_idx + 1
         if self._wandb_enabled:
             wandb.log(logs, step=self.central_model.stats["step"])
@@ -719,8 +770,11 @@ class Run:
         stages_meta = {}
         stages_meta['stage_tasks'] = {f"stage{idx+1}": list(stage) for idx, stage in enumerate(stages)}
         stages_meta['success_rates'] = baseline_success
+        stages_meta['stage_best_task_success'] = {}
+        stages_meta['num_experts'] = {}
         with open(self._get_data_dir() / "stages_meta.json", "w") as f:
             json.dump(stages_meta, f, indent=4)
+        stage_best_task_success: dict[str, float] = {}
         
         # ====== Start Continual Policy Distillation ======
         for stage_idx, current_tasks in enumerate(stages):
@@ -753,21 +807,41 @@ class Run:
             experts_added_this_stage = 0
             if self.use_expand and stage_idx > 0:
                 current_experts = self.central_model.num_experts
-                experts_added_this_stage = self.num_experts_to_add
+                remaining_capacity = max(0, self.max_experts - current_experts)
+                experts_added_this_stage = min(
+                    self.num_experts_to_add,
+                    remaining_capacity,
+                )
                 new_experts = current_experts + experts_added_this_stage
-                print(f"\033[1;33mExpanding experts from {current_experts} to {new_experts} (adding {experts_added_this_stage})...\033[0m")
 
                 if experts_added_this_stage > 0:
+                    print(
+                        f"\033[1;33mExpanding experts from {current_experts} "
+                        f"to {new_experts} (adding {experts_added_this_stage})...\033[0m"
+                    )
                     self.central_model = self.central_model.expand_experts(
                         experts_added_this_stage
                     )
                     self.central_model = self.central_model.freeze_params(
-                        type='experts',
+                        type='expand',
                         old_num_experts=current_experts,
                     )
-                    self.central_model = self.central_model.replace(distill_epoch=2)
+                    print(
+                        "\033[1;33m[Expert Freeze] Expansion mask: froze old gate "
+                        "columns, kept experts at base LR, scaled shared LR by 0.1.\033[0m"
+                    )
+                elif current_experts >= self.max_experts:
+                    self.central_model = self.central_model.freeze_params(type='gate_only')
+                    print(
+                        "\033[1;33m[Expert Freeze] Max experts reached; froze all "
+                        "gates and kept expert/shared LR unchanged.\033[0m"
+                    )
                 else:
                     self.central_model = self.central_model.freeze_params(type='unfreeze')
+                    print(
+                        "\033[1;33m[Expert Freeze] No expansion requested; "
+                        "training without stage-start freeze.\033[0m"
+                    )
 
                 add_experts_meta.append(experts_added_this_stage)
 
@@ -805,29 +879,28 @@ class Run:
             def save_stage_best(model: Algorithm, score: float) -> None:
                 nonlocal best_stage_score
                 best_stage_score = score
-                current_ratio = latest_eval_logs.get("score/avg_ratio", 0.0)
-                if current_ratio > 0.90:
+                current_total = latest_eval_logs.get("score/total_score", 0.0)
+                avg_current = latest_eval_logs.get("score/avg_current", 0.0)
+                if (
+                    current_total > 0.8
+                    and avg_current > 0.9
+                ):
                     self.num_experts_to_add = 0
-                elif current_ratio > 0.80:
-                    self.num_experts_to_add = 1
-                else:
+                elif current_total < 0.6:
                     self.num_experts_to_add = 2
+                else:
+                    self.num_experts_to_add = 1
 
                 self.central_model = model
                 self._save_params(f"stage_{stage_idx+1}_best_ckpt")
                 print(
-                    "\033[1;32m[Checkpoint] New best model saved "
+                    f"\033[1;32m[Checkpoint] New best model saved "
                     f"with score {score:.4f}; next add={self.num_experts_to_add}\033[0m"
                 )
 
             train_config = OffPolicyTrainingConfig(
                 total_steps=self.distill_total_steps,
                 batch_size=self.distill_batch_size,
-            )
-            warmup_step = (
-                self.expand_warmup_steps
-                if self.use_expand and stage_idx > 0 and experts_added_this_stage > 0
-                else 0
             )
             self.central_model = self.central_model.train(
                 train_config,
@@ -838,11 +911,18 @@ class Run:
                 batch_size=self.distill_batch_size,
                 log_frequency=self.log_frequency,
                 eval_frequency=self.eval_frequency,
+                plateau_threshold=self.plateau_threshold,
+                plateau_patience=self.plateau_patience,
+                plateau_scale=(
+                    1.0
+                    if self.central_model.num_experts >= self.max_experts
+                    else 0.1
+                ),
                 eval_fn=eval_stage,
                 checkpoint_fn=save_stage_best,
-                warmup_step=warmup_step,
+                warmup_step=0,
                 post_warmup_freeze="gating",
-                old_num_experts=current_experts if warmup_step > 0 else None,
+                old_num_experts=None,
                 wandb_enabled=self._wandb_enabled,
             )
             if best_stage_score < 0:
@@ -865,6 +945,17 @@ class Run:
             # Load Best Model for Next Stage (Disabled for independent stages)
             print(f"\n=== Loading Best Model from Stage {stage_idx+1} ===")
             self._load_params(f"stage_{stage_idx+1}_best_ckpt")
+            _, current_best_success = self._evaluate_model_on_tasks(
+                self.central_model,
+                sorted_env_names,
+                seed=self.seed + 2500 + stage_idx,
+            )
+            stage_best_task_success.update(current_best_success)
+            stages_meta["stage_best_task_success"] = stage_best_task_success
+            stages_meta["num_experts"][f"stage{stage_idx+1}"] = self.central_model.num_experts
+            with open(self._get_data_dir() / "stages_meta.json", "w") as f:
+                json.dump(stages_meta, f, indent=4)
+
             trained_tasks = [
                 task
                 for stage in stages[:stage_idx + 1]
@@ -874,6 +965,8 @@ class Run:
                 stage_idx,
                 sample_env_names,
                 trained_tasks,
+                sorted_env_names,
+                stage_best_task_success,
             )
             print(
                 "\033[1;33m[Transfer] "
@@ -933,6 +1026,11 @@ class Run:
         # save meta again
         with open(self._get_data_dir() / "stages_meta.json", "r") as f:
             stages_meta = json.load(f)
+        stages_meta['stage_best_task_success'] = stage_best_task_success
+        stages_meta['num_experts'] = stages_meta.get(
+            'num_experts',
+            {},
+        )
         stages_meta['task_embed'] = {task: self.task_embed[task].tolist() for task in self.task_embed} if self.use_te else {}
         if self.use_expand:
             stages_meta['num_experts_to_add'] = add_experts_meta
