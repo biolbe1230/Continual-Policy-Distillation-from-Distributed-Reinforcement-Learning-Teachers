@@ -1212,6 +1212,83 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             state = state.apply_gradients(grads=grads)
             return state, loss, aux_info, aux_info["expert_assign"]
 
+        @partial(jax.pmap, axis_name="devices")
+        def distill_update_step_masked_pmap(
+            state: TrainState, batch: dict, mask: dict
+        ) -> tuple[TrainState, Float[Array, ""], dict]:
+            loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
+            (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
+            grads = jax.tree_util.tree_map(lambda g, m: g * m, grads, mask)
+            grads = jax.lax.pmean(grads, axis_name="devices")
+            loss = jax.lax.pmean(loss, axis_name="devices")
+            state = state.apply_gradients(grads=grads)
+            return state, loss, aux_info, aux_info["expert_assign"]
+
+        @partial(jax.pmap, axis_name="devices")
+        def distill_update_step_unmasked_pmap(
+            state: TrainState, batch: dict
+        ) -> tuple[TrainState, Float[Array, ""], dict]:
+            loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
+            (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
+            grads = jax.lax.pmean(grads, axis_name="devices")
+            loss = jax.lax.pmean(loss, axis_name="devices")
+            state = state.apply_gradients(grads=grads)
+            return state, loss, aux_info, aux_info["expert_assign"]
+
+        num_update_devices = min(jax.local_device_count(), 4)
+        use_parallel_update = num_update_devices > 1 and batch_size % num_update_devices == 0
+        parallel_policy_state = None
+        parallel_param_mask = None
+        if use_parallel_update:
+            devices = jax.local_devices()[:num_update_devices]
+            parallel_policy_state = jax.device_put_replicated(
+                distill_policy_state,
+                devices,
+            )
+            if param_mask_for_update is not None:
+                parallel_param_mask = jax.device_put_replicated(
+                    param_mask_for_update,
+                    devices,
+                )
+            print(
+                f"[CPD] Using data-parallel pmap update on {num_update_devices} devices "
+                f"(per-device batch={batch_size // num_update_devices})."
+            )
+        elif num_update_devices > 1:
+            print(
+                f"[CPD] Multiple devices visible ({num_update_devices}), but batch_size="
+                f"{batch_size} is not divisible by device count; falling back to single-device jit update."
+            )
+
+        def shard_batch(batch: dict) -> dict:
+            per_device_batch = batch_size // num_update_devices
+            sharded = {}
+            for key, value in batch.items():
+                if value is None:
+                    sharded[key] = None
+                else:
+                    sharded[key] = value.reshape(
+                        (num_update_devices, per_device_batch, *value.shape[1:])
+                    )
+            return sharded
+
+        def first_device_value(value):
+            try:
+                return value[0]
+            except (TypeError, IndexError):
+                return value
+
+        def unreplicate_tree(tree):
+            return jax.tree_util.tree_map(first_device_value, tree)
+
+        def state_for_eval() -> TrainState:
+            if parallel_policy_state is None:
+                return distill_policy_state
+            return distill_policy_state.replace(
+                params=unreplicate_tree(parallel_policy_state.params),
+                opt_state=unreplicate_tree(parallel_policy_state.opt_state),
+            )
+
         total_size = observations.shape[0]
 
         valid_starts = []
@@ -1337,10 +1414,36 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                         param_mask,
                         distill_policy_state.params,
                     )
+                    if use_parallel_update:
+                        parallel_param_mask = (
+                            jax.device_put_replicated(
+                                param_mask_for_update,
+                                jax.local_devices()[:num_update_devices],
+                            )
+                            if param_mask_for_update is not None
+                            else None
+                        )
                     warmup_switched = True
 
                 # start_tmp = time.time()
-                if param_mask_for_update is not None:
+                if use_parallel_update:
+                    sharded_batch = shard_batch(batch)
+                    if parallel_param_mask is not None:
+                        parallel_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked_pmap(
+                            parallel_policy_state,
+                            sharded_batch,
+                            parallel_param_mask,
+                        )
+                    else:
+                        parallel_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_unmasked_pmap(
+                            parallel_policy_state,
+                            sharded_batch,
+                        )
+                    loss = jax.device_get(loss[0])
+                    aux_info = jax.tree_util.tree_map(first_device_value, aux_info)
+                    expert_assign = jax.device_get(expert_assign[0])
+                    expert_weight = jax.device_get(expert_weight[0])
+                elif param_mask_for_update is not None:
                     distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked(
                         distill_policy_state,
                         batch,
@@ -1411,13 +1514,18 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                                     "freezing gates and reducing expert/shared LR scale.\033[0m"
                                 )
                                 param_mask = self.build_mask_for_plateau(
-                                    distill_policy_state.params,
+                                    state_for_eval().params,
                                     scale=plateau_scale,
                                 )
                                 param_mask_for_update = _match_mask_to_params(
                                     param_mask,
-                                    distill_policy_state.params,
+                                    state_for_eval().params,
                                 )
+                                if use_parallel_update:
+                                    parallel_param_mask = jax.device_put_replicated(
+                                        param_mask_for_update,
+                                        jax.local_devices()[:num_update_devices],
+                                    )
                                 plateau_applied = True
                         last_logged_mse_loss = mse_loss_float
 
@@ -1426,7 +1534,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     and eval_frequency > 0
                     and update_steps_done % eval_frequency == 0
                 ):
-                    run_eval_and_checkpoint(distill_policy_state, key, param_mask)
+                    run_eval_and_checkpoint(state_for_eval(), key, param_mask)
 
                 epoch_loss += loss.item()
                 for k, v in aux_info.items():
@@ -1459,12 +1567,13 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 # print(f"Distillation Epoch {epoch + 1}/{self.distill_epoch}, Loss: {avg_loss:.6f}")
 
 
+        final_policy_state = state_for_eval()
         updated_self = self.replace(
-            policy=self.policy.replace(params=distill_policy_state.params), 
+            policy=self.policy.replace(params=final_policy_state.params),
             key=key,
             _param_mask=param_mask,
         )
-        run_eval_and_checkpoint(distill_policy_state, key, param_mask)
+        run_eval_and_checkpoint(final_policy_state, key, param_mask)
 
         # 8. 准备最终的日志
         final_logs = { "distill/loss": logs["distill/loss"][-1] }
@@ -1486,22 +1595,22 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             return
 
         ids = np.asarray(jax.device_get(expert_ids))
-        weights = np.asarray(jax.device_get(expert_weights))
+        # weights = np.asarray(jax.device_get(expert_weights))
         log_data = {}
         for layer_idx in range(ids.shape[0]):
             counts = np.bincount(
                 ids[layer_idx].reshape(-1).astype(np.int32),
                 minlength=self.num_experts,
             )
-            weighted = np.bincount(
-                ids[layer_idx].reshape(-1).astype(np.int32),
-                weights=weights[layer_idx].reshape(-1),
-                minlength=self.num_experts,
-            )
+            # weighted = np.bincount(
+            #     ids[layer_idx].reshape(-1).astype(np.int32),
+            #     weights=weights[layer_idx].reshape(-1),
+            #     minlength=self.num_experts,
+            # )
             for expert_idx in range(self.num_experts):
                 prefix = f"experts/layer_{layer_idx}/expert_{expert_idx}"
                 log_data[f"{prefix}/assignment_count"] = int(counts[expert_idx])
-                log_data[f"{prefix}/assignment_weight"] = float(weighted[expert_idx])
+                # log_data[f"{prefix}/assignment_weight"] = float(weighted[expert_idx])
             log_data[f"experts/layer_{layer_idx}/dead_count"] = int(np.sum(counts == 0))
         wandb.log(log_data, step=step)
 

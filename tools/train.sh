@@ -4,11 +4,7 @@ export CODEX_API_KEY=sk-c139d61ea59f45d8a03a1814cc43ca39
 
 
 root_dir=./run_results
-
-# log file
-log_file=./logs/$(date +"%m%d")_$(date +"%H%M%S").log
-# exec &> >(tee -a "$log_file")   # Train/Test
-exec 2>&1                 # Debug
+exec 2>&1
 
 # CUDA_VISIBLE_DEVICES=3 PYTHONWARNINGS="ignore::UserWarning" \
 # python examples/long_cpd/train_te.py \
@@ -20,11 +16,11 @@ exec 2>&1                 # Debug
 #     --teacher_dir /data/models/hqj/metaworld/teachers \
 #     --track
 
-CUDA_VISIBLE_DEVICES=2 PYTHONWARNINGS="ignore::UserWarning" \
+CUDA_VISIBLE_DEVICES=1,2 SLCPD_EVAL_WORKERS_PER_DEVICE=3 PYTHONWARNINGS="ignore::UserWarning" \
 python examples/long_cpd/train_central_model.py \
     --wandb_project cpd_metaworld \
     --wandb_entity CPD-VLA\
-    --seed 64 \
+    --seed 48 \
     --run_name mt40_1 \
     --data_dir ${root_dir} \
     --teacher_dir /data/models/hqj/metaworld/teachers \

@@ -94,6 +94,8 @@ worker_configs = {
     "bin-picking-v3": gsde_ppo_teacher_config,
     "pick-place-wall-v3": gsde_ppo_teacher_config,
     "hand-insert-v3": gsde_ppo_teacher_config,
+    "coffee-push-v3": gsde_ppo_teacher_config,
+    "peg-unplug-side-v3": gsde_ppo_teacher_config,
 }
 
 def get_all_worker_configs() -> dict[str, WorkerPPOConfig | PPOConfig]:

@@ -83,8 +83,8 @@ class SwitchGate(nn.Module):
 
         gate_scores = nn.softmax(x, axis=-1)
 
-        # find top-2
-        top_k_value, top_k_indices = jax.lax.top_k(gate_scores, k=2)
+        # find top-1
+        top_k_value, top_k_indices = jax.lax.top_k(gate_scores, k=1)
 
         # Mask to enforce sparsity
         mask = jax.nn.one_hot(top_k_indices, self.num_experts, dtype=gate_scores.dtype)
@@ -105,7 +105,7 @@ class SwitchGate(nn.Module):
             aux_loss = self._compute_aux_loss(x, masked_gate_scores, top_k_indices)
             return gate_scores, aux_loss, top_k_indices
 
-        return gate_scores, None, top_k_indices  # if use_aux_loss, add 'if' branch here.
+        return gate_scores, None, top_k_indices
 
 
     def _compute_aux_loss(self, gate_logits, masked_gate_scores, top_k_indices):

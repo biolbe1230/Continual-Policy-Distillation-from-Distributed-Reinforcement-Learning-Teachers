@@ -2,9 +2,15 @@
 This script is used for testing distillation.
 If you save workers' params, then you can use this to directly distill a central model.
 """
+import os
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+
 import jax
 import re
 import json
+import enum
+import importlib
+import contextlib
 import matplotlib.pyplot as plt
 import seaborn as sns
 import jax.numpy as jnp
@@ -15,9 +21,11 @@ import shutil
 import time
 import random
 import pathlib
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from orbax.checkpoint import PyTreeCheckpointer
 from jaxtyping import Array
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import List, Optional, Tuple, Self
 from queue import PriorityQueue
 from collections import defaultdict
@@ -40,6 +48,93 @@ from metaworld_algorithms.types import ENCODERS,ENVLIST
 # from sklearn.cluster import KMeans
 # from sklearn.metrics.pairwise import rbf_kernel
 from .distribute_run import Worker, WorkerStatus
+
+_EVAL_CONTEXT: dict = {}
+_EVAL_DEVICE_ID: int | None = None
+
+
+def _serialize_eval_value(value):
+    if isinstance(value, enum.Enum):
+        return {
+            "__kind__": "enum",
+            "module": value.__class__.__module__,
+            "class": value.__class__.__qualname__,
+            "name": value.name,
+        }
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            "__kind__": "dataclass",
+            "module": value.__class__.__module__,
+            "class": value.__class__.__qualname__,
+            "fields": {
+                field.name: _serialize_eval_value(getattr(value, field.name))
+                for field in fields(value)
+            },
+        }
+    if isinstance(value, dict):
+        return {
+            "__kind__": "dict",
+            "items": [
+                (_serialize_eval_value(key), _serialize_eval_value(item_value))
+                for key, item_value in value.items()
+            ],
+        }
+    if isinstance(value, list):
+        return {
+            "__kind__": "list",
+            "items": [_serialize_eval_value(item) for item in value],
+        }
+    if isinstance(value, tuple):
+        return {
+            "__kind__": "tuple",
+            "items": [_serialize_eval_value(item) for item in value],
+        }
+    return value
+
+
+def _resolve_qualname(module_name: str, qualname: str):
+    obj = importlib.import_module(module_name)
+    for part in qualname.split("."):
+        obj = getattr(obj, part)
+    return obj
+
+
+def _deserialize_eval_value(value):
+    if not isinstance(value, dict) or "__kind__" not in value:
+        return value
+    kind = value["__kind__"]
+    if kind == "enum":
+        enum_cls = _resolve_qualname(value["module"], value["class"])
+        return enum_cls[value["name"]]
+    if kind == "dataclass":
+        cls = _resolve_qualname(value["module"], value["class"])
+        kwargs = {
+            key: _deserialize_eval_value(item_value)
+            for key, item_value in value["fields"].items()
+        }
+        return cls(**kwargs)
+    if kind == "dict":
+        return {
+            _deserialize_eval_value(key): _deserialize_eval_value(item_value)
+            for key, item_value in value["items"]
+        }
+    if kind == "list":
+        return [_deserialize_eval_value(item) for item in value["items"]]
+    if kind == "tuple":
+        return tuple(_deserialize_eval_value(item) for item in value["items"])
+    return value
+
+
+def _init_eval_worker(context: dict) -> None:
+    global _EVAL_CONTEXT, _EVAL_DEVICE_ID
+    _EVAL_CONTEXT = _deserialize_eval_value(context)
+    num_devices = max(1, int(_EVAL_CONTEXT.get("num_devices", 1)))
+    process_identity = mp.current_process()._identity
+    _EVAL_DEVICE_ID = (
+        (process_identity[0] - 1) % num_devices
+        if process_identity and num_devices > 1
+        else 0
+    )
 
 @dataclass
 class Run:
@@ -71,6 +166,7 @@ class Run:
     eval_num_episodes: int = 10
     plateau_threshold: float = 1e-5
     plateau_patience: int = 3
+    disable_param_freeze: bool = False
 
     # Replay params
     use_replay: bool = True
@@ -205,6 +301,7 @@ class Run:
         num_steps: int,
         worker_id: int,
         onehot_vec: np.ndarray | None = None,
+        device_id: int | None = None,
     ) -> tuple[dict, Algorithm]:
         """
         Collect teacher rollouts directly from the teacher policy distribution.
@@ -219,13 +316,38 @@ class Run:
 
         current_agent = teacher_algorithm
         timestep = 0
+        device = (
+            jax.local_devices()[device_id]
+            if device_id is not None and device_id < jax.local_device_count()
+            else None
+        )
+        policy_params = (
+            jax.device_put(current_agent.policy.params, device)
+            if device is not None
+            else current_agent.policy.params
+        )
         for _ in range(num_steps):
             key, action_key = jax.random.split(current_agent.key)
-            action_dist = current_agent.policy.apply_fn(current_agent.policy.params, obs)
-            action_jax = action_dist.sample(seed=action_key)
-            action_cpu = jax.device_get(action_jax)
-            action_mean = jax.device_get(action_dist.mode())
-            action_std = jax.device_get(action_dist.stddev())
+            if device is None:
+                action_dist = current_agent.policy.apply_fn(
+                    policy_params,
+                    obs,
+                )
+                action_jax = action_dist.sample(seed=action_key)
+                action_cpu = jax.device_get(action_jax)
+                action_mean = jax.device_get(action_dist.mode())
+                action_std = jax.device_get(action_dist.stddev())
+            else:
+                with jax.default_device(device):
+                    obs_device = jax.device_put(obs, device)
+                    action_dist = current_agent.policy.apply_fn(
+                        policy_params,
+                        obs_device,
+                    )
+                    action_jax = action_dist.sample(seed=action_key)
+                    action_cpu = jax.device_get(action_jax)
+                    action_mean = jax.device_get(action_dist.mode())
+                    action_std = jax.device_get(action_dist.stddev())
             current_agent = current_agent.replace(key=key)
 
             next_obs, reward, terminated, truncated, _ = envs.step(action_cpu)
@@ -260,6 +382,70 @@ class Run:
         }
         return final_data, current_agent
 
+    def _collect_distillation_data_parallel(
+        self,
+        teacher_algorithm: Algorithm,
+        env_config: MetaworldConfig,
+        num_steps: int,
+        worker_id: int,
+        num_devices: int,
+    ) -> tuple[dict, Algorithm]:
+        num_devices = max(1, min(num_devices, jax.local_device_count()))
+        if num_devices <= 1:
+            env = env_config.spawn(seed=self.seed + worker_id)
+            if env.autoreset_mode != AutoresetMode.SAME_STEP:
+                env.autoreset_mode = AutoresetMode.SAME_STEP
+            try:
+                return self._collect_distillation_data(
+                    teacher_algorithm,
+                    env,
+                    num_steps=num_steps,
+                    worker_id=worker_id,
+                    device_id=0 if jax.local_device_count() else None,
+                )
+            finally:
+                env.close()
+
+        base_steps = num_steps // num_devices
+        shard_steps = [base_steps] * num_devices
+        for shard_idx in range(num_steps % num_devices):
+            shard_steps[shard_idx] += 1
+
+        def collect_shard(device_id: int, steps: int) -> dict:
+            shard_env = env_config.spawn(seed=self.seed + worker_id * 100 + device_id)
+            if shard_env.autoreset_mode != AutoresetMode.SAME_STEP:
+                shard_env.autoreset_mode = AutoresetMode.SAME_STEP
+            shard_key = jax.random.fold_in(teacher_algorithm.key, device_id)
+            shard_algorithm = teacher_algorithm.replace(key=shard_key)
+            try:
+                dataset, _ = self._collect_distillation_data(
+                    shard_algorithm,
+                    shard_env,
+                    num_steps=steps,
+                    worker_id=worker_id,
+                    device_id=device_id,
+                )
+                return dataset
+            finally:
+                shard_env.close()
+
+        shard_datasets = []
+        with ThreadPoolExecutor(max_workers=num_devices) as executor:
+            futures = [
+                executor.submit(collect_shard, device_id, steps)
+                for device_id, steps in enumerate(shard_steps)
+                if steps > 0
+            ]
+            for future in as_completed(futures):
+                shard_datasets.append(future.result())
+
+        merged = {
+            key: jnp.concatenate([dataset[key] for dataset in shard_datasets], axis=0)
+            for key in shard_datasets[0]
+        }
+        new_key = jax.random.fold_in(teacher_algorithm.key, num_steps)
+        return merged, teacher_algorithm.replace(key=new_key)
+
     def _collect_workers_data(self, workers: List[Worker], env_names: List[str]) -> None:
         # 初始化累积的数据集
         accumulated_dataset = None
@@ -293,9 +479,19 @@ class Run:
                     worker_env, num_steps=steps, worker_id=worker.worker_id, env_name = env_name
                 )
             else:
-                print(f"Collecting {steps} steps of distillation data from worker {worker_id} using teacher policy...")
-                distillation_dataset, updated_algorithm = self._collect_distillation_data(
-                    worker.algorithm, worker_env, num_steps=steps, worker_id=worker.worker_id
+                num_collect_devices = max(1, min(jax.local_device_count(), 4))
+                print(
+                    f"Collecting {steps} steps of distillation data from worker "
+                    f"{worker_id} using teacher policy on {num_collect_devices} device(s)..."
+                )
+                worker_env.close()
+                worker_env = None
+                distillation_dataset, updated_algorithm = self._collect_distillation_data_parallel(
+                    worker.algorithm,
+                    env_config,
+                    num_steps=steps,
+                    worker_id=worker.worker_id,
+                    num_devices=num_collect_devices,
                 )
                 worker.algorithm = updated_algorithm
             end = time.time()
@@ -379,7 +575,8 @@ class Run:
             # print(f"[Collect Workers] Add {len(best_traj)} trajs to replay buffer.")
 
             # Clean up
-            worker_env.close()
+            if worker_env is not None:
+                worker_env.close()
 
         return accumulated_dataset, replay_buffer
 
@@ -503,7 +700,7 @@ class Run:
         stats["current_test_envs"] = len(tasks)
         stats["eval_record_expert_assignments"] = self._wandb_enabled
         stats["eval_max_experts"] = self.max_experts
-        full_eval_tasks = list(TRAIN_ENV_LIST[:40])
+        full_eval_tasks = list(TRAIN_ENV_LIST_40)
         stats["eval_task_indices"] = [
             full_eval_tasks.index(task) for task in tasks if task in full_eval_tasks
         ]
@@ -687,7 +884,7 @@ class Run:
         # Get environment names
         # This experiment distils the first 40 tasks in the explicit
         # curriculum below and leaves the final five MT50 tasks held out.
-        sample_env_names = list(TRAIN_ENV_LIST[:40])
+        sample_env_names = list(TRAIN_ENV_LIST_40)
 
         # Initialize workers
         print(f"\033[1;32mInitializing workers...\033[0m")
@@ -805,6 +1002,12 @@ class Run:
             # Prepare for Distillation
             # NOTE: 使用动态专家拓展
             experts_added_this_stage = 0
+            if self.disable_param_freeze:
+                self.central_model = self.central_model.freeze_params(type='unfreeze')
+                print(
+                    "\033[1;33m[Param Freeze] Disabled; training all parameters "
+                    "without stage-start or plateau masks.\033[0m"
+                )
             if self.use_expand and stage_idx > 0:
                 current_experts = self.central_model.num_experts
                 remaining_capacity = max(0, self.max_experts - current_experts)
@@ -822,20 +1025,34 @@ class Run:
                     self.central_model = self.central_model.expand_experts(
                         experts_added_this_stage
                     )
-                    self.central_model = self.central_model.freeze_params(
-                        type='expand',
-                        old_num_experts=current_experts,
-                    )
-                    print(
-                        "\033[1;33m[Expert Freeze] Expansion mask: froze old gate "
-                        "columns, kept experts at base LR, scaled shared LR by 0.1.\033[0m"
-                    )
+                    if self.disable_param_freeze:
+                        self.central_model = self.central_model.freeze_params(type='unfreeze')
+                        print(
+                            "\033[1;33m[Expert Expand] Freeze disabled; "
+                            "expanded experts without applying expansion mask.\033[0m"
+                        )
+                    else:
+                        self.central_model = self.central_model.freeze_params(
+                            type='expand',
+                            old_num_experts=current_experts,
+                        )
+                        print(
+                            "\033[1;33m[Expert Freeze] Expansion mask: froze old gate "
+                            "columns, kept experts at base LR, scaled shared LR by 0.1.\033[0m"
+                        )
                 elif current_experts >= self.max_experts:
-                    self.central_model = self.central_model.freeze_params(type='gate_only')
-                    print(
-                        "\033[1;33m[Expert Freeze] Max experts reached; froze all "
-                        "gates and kept expert/shared LR unchanged.\033[0m"
-                    )
+                    if self.disable_param_freeze:
+                        self.central_model = self.central_model.freeze_params(type='unfreeze')
+                        print(
+                            "\033[1;33m[Expert Freeze] Max experts reached, "
+                            "but freeze is disabled.\033[0m"
+                        )
+                    else:
+                        self.central_model = self.central_model.freeze_params(type='gate_only')
+                        print(
+                            "\033[1;33m[Expert Freeze] Max experts reached; froze all "
+                            "gates and kept expert/shared LR unchanged.\033[0m"
+                        )
                 else:
                     self.central_model = self.central_model.freeze_params(type='unfreeze')
                     print(
@@ -911,7 +1128,11 @@ class Run:
                 batch_size=self.distill_batch_size,
                 log_frequency=self.log_frequency,
                 eval_frequency=self.eval_frequency,
-                plateau_threshold=self.plateau_threshold,
+                plateau_threshold=(
+                    0.0
+                    if self.disable_param_freeze
+                    else self.plateau_threshold
+                ),
                 plateau_patience=self.plateau_patience,
                 plateau_scale=(
                     1.0
@@ -933,7 +1154,8 @@ class Run:
             print(f"Update finished in {time.time() - start:.2f}s")
 
             # Unfreeze everything for next stage
-            self.central_model = self.central_model.freeze_params(type='unfreeze')
+            if not self.disable_param_freeze:
+                self.central_model = self.central_model.freeze_params(type='unfreeze')
 
             # Update accumulated replay buffer
             # NOTE: 使用累积重放缓冲区
@@ -998,7 +1220,7 @@ class Run:
         print(f"\033[1;36m=== Final Evaluation on the 40 Distilled Tasks ===\033[0m")
         
         # Restore full task embeddings
-        distilled_tasks = list(TRAIN_ENV_LIST[:40])
+        distilled_tasks = list(TRAIN_ENV_LIST_40)
         full_task_embed_list = [self.task_embed.get(name) for name in distilled_tasks]
         
         stats = dict(self.central_model.stats)
@@ -1055,9 +1277,11 @@ class Run:
 
 
 
-    def test(self, num_episodes: int = 100):
+    def test(self, num_episodes: int | None = None):
         if jax.device_count("gpu") < 1 and jax.device_count("tpu") < 1:
             raise RuntimeError("No accelerator found, aborting. Devices: %s" % jax.devices())
+        if num_episodes is None:
+            num_episodes = self.eval_num_episodes
 
         local_time = time.localtime()
         formatted_start_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
@@ -1090,13 +1314,29 @@ class Run:
                 ckpts[stage_id] = p
 
         ckpts = dict(sorted(ckpts.items()))
-        num_stages = len(ckpts)
-        print(f"Found {num_stages} checkpoints.")
+        stage_tasks = stage_dict['stage_tasks']
+        available_stages = [
+            stage_id
+            for stage_id in sorted(ckpts)
+            if f"stage{stage_id}" in stage_tasks
+        ][:40]
+        num_stages = len(available_stages)
+        stage_to_matrix_idx = {
+            stage_id: matrix_idx
+            for matrix_idx, stage_id in enumerate(available_stages)
+        }
+        stage_labels = [str(stage_id) for stage_id in available_stages]
+        print(
+            f"Found {len(ckpts)} checkpoints; testing {num_stages} stage(s) "
+            f"with matching stage metadata."
+        )
+        if num_stages == 0:
+            raise RuntimeError("No matching checkpoints/stage metadata found for testing.")
 
         # Task conditioning used by evaluation.
         self.task_embed = {}
         if getattr(self.central_algorithm_config, "use_task_one_hot", False):
-            task_names = list(TRAIN_ENV_LIST[:40])
+            task_names = list(TRAIN_ENV_LIST_40)
             identity = jnp.eye(len(task_names), dtype=jnp.float32)
             self.task_embed = {
                 task_name: identity[task_id]
@@ -1114,113 +1354,179 @@ class Run:
         # result matrix
         # ==========================================================
 
+        success_matrix_path = self._get_data_dir() / "success_matrix.npy"
+        ratio_matrix_path = self._get_data_dir() / "ratio_matrix.npy"
         heatmap_raw = np.full((num_stages, num_stages), np.nan)
         heatmap_ratio = np.full((num_stages, num_stages), np.nan)
+        if success_matrix_path.exists() and ratio_matrix_path.exists():
+            saved_success = np.load(success_matrix_path)
+            saved_ratio = np.load(ratio_matrix_path)
+            saved_eval_meta = stage_dict.get("test_eval", {})
+            saved_stages = saved_eval_meta.get("available_stages")
+            saved_num_episodes = saved_eval_meta.get("num_episodes")
+            resume_metadata_matches = (
+                saved_stages == [int(stage_id) for stage_id in available_stages]
+                and saved_num_episodes == int(num_episodes)
+            )
+            if (
+                saved_success.shape == heatmap_raw.shape
+                and saved_ratio.shape == heatmap_ratio.shape
+                and resume_metadata_matches
+            ):
+                heatmap_raw = saved_success
+                heatmap_ratio = saved_ratio
+                completed_rows = int(np.sum(np.all(np.isfinite(heatmap_raw), axis=1)))
+                print(
+                    f"Loaded existing test matrices; {completed_rows}/{num_stages} "
+                    "checkpoint rows are already complete."
+                )
+            else:
+                print(
+                    "Existing test matrices have incompatible shape or metadata; "
+                    "starting evaluation from scratch."
+                )
+
+        def save_test_progress() -> None:
+            np.save(success_matrix_path, heatmap_raw)
+            np.save(ratio_matrix_path, heatmap_ratio)
+            completed_ckpt_stages = [
+                int(stage_id)
+                for stage_id in available_stages
+                if np.all(np.isfinite(heatmap_raw[stage_to_matrix_idx[stage_id]]))
+            ]
+            stage_dict["test_eval"] = {
+                "available_stages": [int(stage_id) for stage_id in available_stages],
+                "completed_ckpt_stages": completed_ckpt_stages,
+                "num_episodes": int(num_episodes),
+                "success_matrix": success_matrix_path.name,
+                "ratio_matrix": ratio_matrix_path.name,
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+            }
+            with open(stage_json, "w") as f:
+                json.dump(stage_dict, f, indent=4)
+
+        def apply_row_results(row_results: list[tuple[int, int, float, float]]) -> None:
+            for ckpt_stage, eval_stage, avg_success, avg_ratio in row_results:
+                ckpt_idx = stage_to_matrix_idx[ckpt_stage]
+                eval_idx = stage_to_matrix_idx[eval_stage]
+                heatmap_raw[ckpt_idx, eval_idx] = avg_success
+                heatmap_ratio[ckpt_idx, eval_idx] = avg_ratio
+            save_test_progress()
 
         # ==========================================================
         # evaluation loop
         # ==========================================================
-        stage_tasks = stage_dict['stage_tasks']
-        for ckpt_stage in range(1, num_stages + 1):
-            print(f"\033[1;36m========== Loading Stage {ckpt_stage} ==========\033[0m")
-            ckpt_path = ckpts[ckpt_stage]
-            # WARNING: 涉及专家数扩展，需要重新初始化模型
-            if self.use_expand and ckpt_stage > 1:
-                num_expert_to_add = stage_dict['num_experts_to_add'][ckpt_stage - 2]
-                self.central_model = self.central_model.expand_experts(num_expert_to_add)  # 注意这里的数字需要和训练时保持一致
-            
-            loaded_params = PyTreeCheckpointer().restore(ckpt_path.absolute())
+        eval_jobs = []
+        for ckpt_stage in available_stages:
+            ckpt_idx = stage_to_matrix_idx[ckpt_stage]
+            if np.all(np.isfinite(heatmap_raw[ckpt_idx])):
+                print(f"[Eval] skip completed checkpoint row {ckpt_stage}.")
+                continue
+            eval_jobs.append({
+                "ckpt_stage": ckpt_stage,
+                "num_devices": max(1, min(jax.local_device_count(), 4)),
+                "ckpt_path": str(ckpts[ckpt_stage]),
+                "eval_stages": [
+                    {
+                        "eval_stage": eval_stage,
+                        "stage_tasks": stage_tasks[f"stage{eval_stage}"],
+                    }
+                    for eval_stage in available_stages
+                ],
+                "baseline_success": baseline_success,
+                "seed": self.seed,
+                "num_episodes": num_episodes,
+            })
 
-            self.central_model = self.central_model.replace(
-                policy=self.central_model.policy.replace(
-                    params=loaded_params
+        num_eval_devices = max(1, min(jax.local_device_count(), 4))
+        eval_workers_per_device = max(
+            1,
+            int(os.environ.get("SLCPD_EVAL_WORKERS_PER_DEVICE", "2")),
+        )
+        max_eval_workers = min(
+            len(eval_jobs),
+            num_eval_devices * eval_workers_per_device,
+        )
+        eval_context = _serialize_eval_value({
+            "use_expand": self.use_expand,
+            "use_te": self.use_te,
+            "central_algorithm_config": self.central_algorithm_config,
+            "env_config": self.env,
+            "task_embed": stage_dict.get("task_embed", {}),
+            "num_experts_to_add": stage_dict.get("num_experts_to_add", []),
+            "num_devices": num_eval_devices,
+        })
+        print(
+            f"Running {len(eval_jobs)} checkpoint-row evaluation jobs "
+            f"({num_stages * num_stages} cells) with {max_eval_workers} process(es) "
+            f"on {num_eval_devices} device(s), "
+            f"{eval_workers_per_device} worker(s)/device."
+        )
+        if len(eval_jobs) == 0:
+            print("All checkpoint rows already completed; using saved matrices.")
+        elif max_eval_workers == 1:
+            _init_eval_worker(eval_context)
+            for job in eval_jobs:
+                row_results = _evaluate_checkpoint_row(job)
+                apply_row_results(row_results)
+                ckpt_stage = row_results[0][0] if row_results else job["ckpt_stage"]
+                print(
+                    f"[Eval] saved checkpoint row {ckpt_stage} "
+                    f"({len(row_results)} stage evaluations)."
                 )
-            )
-
-            for eval_stage in range(1, ckpt_stage + 1):
-            
-                stage_key = f"stage{eval_stage}"
-
-                if stage_key not in stage_tasks:
-                    print(f"Skip {stage_key}")
-                    continue
-
-                tasks = stage_tasks[stage_key]
-
-                print(f"[Checkpoint Stage {ckpt_stage}] Evaluating Stage {eval_stage}")
-
-                env_config = MetaworldConfig(
-                    env_id="custom-mt-envs",
-                    terminate_on_success=False,
-                    use_one_hot=self.env.use_one_hot,
-                    envs_list=tasks,
-                )
-                env = env_config.spawn(seed=self.seed + ckpt_stage * 100 + eval_stage)
-
-                stats = dict(self.central_model.stats)
-                stats['current_test_envs'] = len(tasks)
-                task_embed_list = [self.task_embed.get(task) for task in tasks]
-                self.central_model = self.central_model.replace(task_embed=task_embed_list, stats=stats)
-
-                mean_success_rate, _, mean_per_task = env_config.evaluate(env, self.central_model, num_episodes=num_episodes,)
-
-                env.close()
-
-                task_successes = []
-                task_baselines = []
-
-                print("Per Task:")
-
-                for task in tasks:
-                    success = mean_per_task.get(task, 0.0)
-                    baseline = baseline_success.get(task, 0.0)
-                    task_successes.append(success)
-                    task_baselines.append(baseline)
-                    ratio = (success / baseline if baseline > 0 else 1.0)
-                    ratio = min(ratio, 1.0)
-                    print(f"{task:<25} success={success:.3f} baseline={baseline:.3f} ratio={ratio:.3f}")
-
-                avg_success = float(np.mean(task_successes))
-                avg_baseline = float(np.mean(task_baselines))
-                avg_ratio = (avg_success / avg_baseline if avg_baseline > 0 else 1.0)
-                avg_ratio = min(avg_ratio, 1.0)
-
-                heatmap_raw[ckpt_stage-1, eval_stage-1] = avg_success
-                heatmap_ratio[ckpt_stage-1, eval_stage-1] = avg_ratio
-
-                print(f"Stage Avg Success = {avg_success:.4f}")
-                print(f"Stage Avg Ratio   = {avg_ratio:.4f}")
+        else:
+            with ProcessPoolExecutor(
+                max_workers=max_eval_workers,
+                mp_context=mp.get_context("spawn"),
+                initializer=_init_eval_worker,
+                initargs=(eval_context,),
+            ) as executor:
+                futures = [executor.submit(_evaluate_checkpoint_row, job) for job in eval_jobs]
+                for future in as_completed(futures):
+                    row_results = future.result()
+                    apply_row_results(row_results)
+                    ckpt_stage = row_results[0][0] if row_results else -1
+                    print(
+                        f"[Eval] saved checkpoint row {ckpt_stage} "
+                        f"({len(row_results)} stage evaluations)."
+                    )
 
         # ==========================================================
         # save numpy
         # ==========================================================
 
-        np.save(self._get_data_dir() / f"success_matrix.npy", heatmap_raw,)
-        np.save(self._get_data_dir() / f"ratio_matrix.npy", heatmap_ratio,)
+        save_test_progress()
 
-        heatmap_raw = np.load(self._get_data_dir() / f"success_matrix.npy")
-        heatmap_ratio = np.load(self._get_data_dir() / f"ratio_matrix.npy")
+        heatmap_raw = np.load(success_matrix_path)
+        heatmap_ratio = np.load(ratio_matrix_path)
 
         # ==========================================================
         # plot success heatmap
         # ==========================================================
 
-        plt.figure(figsize=(12, 10))
+        heatmap_figsize = (18, 16) if num_stages > 20 else (12, 10)
+        heatmap_annot = num_stages <= 20
+        plt.figure(figsize=heatmap_figsize)
         mask = np.isnan(heatmap_raw)
         sns.heatmap(
             heatmap_raw,
             mask=mask,
-            annot=True,
+            annot=heatmap_annot,
             fmt=".2f",
             cmap="YlGnBu",
             vmin=0.0,
             vmax=1.0,
             square=True,
+            xticklabels=stage_labels,
+            yticklabels=stage_labels,
+            cbar_kws={"shrink": 0.8},
         )
 
         plt.xlabel("Task Stage")
         plt.ylabel("Checkpoint Stage")
         plt.title("Continual Learning Success Rate")
+        plt.xticks(rotation=90, fontsize=7 if num_stages > 20 else 10)
+        plt.yticks(rotation=0, fontsize=7 if num_stages > 20 else 10)
         plt.tight_layout()
         plt.savefig(self._get_data_dir() / f"success_heatmap.png", dpi=300,)
         plt.close()
@@ -1229,22 +1535,27 @@ class Run:
         # plot ratio heatmap
         # ==========================================================
 
-        plt.figure(figsize=(12, 10))
+        plt.figure(figsize=heatmap_figsize)
         mask = np.isnan(heatmap_ratio)
         sns.heatmap(
             heatmap_ratio,
             mask=mask,
-            annot=True,
+            annot=heatmap_annot,
             fmt=".2f",
             cmap="YlGnBu",
             vmin=0.0,
             vmax=1.0,
             square=True,
+            xticklabels=stage_labels,
+            yticklabels=stage_labels,
+            cbar_kws={"shrink": 0.8},
         )
 
         plt.xlabel("Task Stage")
         plt.ylabel("Checkpoint Stage")
         plt.title("Continual Learning Retention Ratio")
+        plt.xticks(rotation=90, fontsize=7 if num_stages > 20 else 10)
+        plt.yticks(rotation=0, fontsize=7 if num_stages > 20 else 10)
         plt.tight_layout()
         plt.savefig(self._get_data_dir() / f"ratio_heatmap.png", dpi=300,)
         plt.close()
@@ -1261,6 +1572,211 @@ class Run:
         local_time = time.localtime()
         formatted_end_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
         print(f"\033[0;32mProgram started at: {formatted_start_time}, ended at: {formatted_end_time}\033[0m")
+
+    def test_checkpoints_on_all_tasks(
+        self,
+        start_stage: int,
+        end_stage: int | None = None,
+        num_episodes: int | None = None,
+    ) -> None:
+        if jax.device_count("gpu") < 1 and jax.device_count("tpu") < 1:
+            raise RuntimeError("No accelerator found, aborting. Devices: %s" % jax.devices())
+        if end_stage is None:
+            end_stage = start_stage
+        if start_stage < 1 or end_stage < start_stage:
+            raise ValueError(
+                f"Invalid checkpoint stage range: {start_stage}..{end_stage}."
+            )
+        if num_episodes is None:
+            num_episodes = self.eval_num_episodes
+
+        local_time = time.localtime()
+        formatted_start_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+        random.seed(self.seed)
+        np.random.seed(self.seed)
+
+        stage_json = self._get_data_dir() / "stages_meta.json"
+        with open(stage_json, "r") as f:
+            stage_dict = json.load(f)
+
+        pattern = re.compile(rf"stage_(\d+)_best_ckpt")
+        ckpts = {}
+        for p in self._get_data_dir().iterdir():
+            if not p.is_dir():
+                continue
+            m = pattern.match(p.name)
+            if m:
+                ckpts[int(m.group(1))] = p
+        ckpts = dict(sorted(ckpts.items()))
+
+        available_stages = [
+            stage_id
+            for stage_id in sorted(ckpts)
+            if 1 <= stage_id <= len(TRAIN_ENV_LIST_40)
+        ]
+        requested_stages = list(range(start_stage, end_stage + 1))
+        missing_stages = [stage_id for stage_id in requested_stages if stage_id not in ckpts]
+        if missing_stages:
+            raise ValueError(f"Missing checkpoint(s) for stage(s): {missing_stages}")
+        if any(stage_id not in available_stages for stage_id in requested_stages):
+            raise ValueError(
+                "Requested checkpoint stages must be within the first "
+                f"{len(TRAIN_ENV_LIST_40)} train stages."
+            )
+
+        stage_to_matrix_idx = {
+            stage_id: matrix_idx
+            for matrix_idx, stage_id in enumerate(available_stages)
+        }
+        eval_tasks = list(TRAIN_ENV_LIST_40)
+        results_path = self._get_data_dir() / "single_ckpt_all_tasks_success.npy"
+        success_matrix = np.full((len(available_stages), len(eval_tasks)), np.nan)
+
+        saved_meta = stage_dict.get("single_ckpt_all_tasks_test", {})
+        resume_metadata_matches = (
+            saved_meta.get("available_stages") == [int(stage_id) for stage_id in available_stages]
+            and saved_meta.get("tasks") == eval_tasks
+            and saved_meta.get("num_episodes") == int(num_episodes)
+        )
+        if results_path.exists() and resume_metadata_matches:
+            saved_matrix = np.load(results_path)
+            if saved_matrix.shape == success_matrix.shape:
+                success_matrix = saved_matrix
+                completed_rows = int(np.sum(np.all(np.isfinite(success_matrix), axis=1)))
+                print(
+                    f"Loaded existing single-checkpoint test matrix; "
+                    f"{completed_rows}/{len(available_stages)} checkpoint rows complete."
+                )
+            else:
+                print(
+                    "Existing single-checkpoint matrix has incompatible shape; "
+                    "starting from scratch."
+                )
+        elif results_path.exists():
+            print(
+                "Existing single-checkpoint matrix metadata does not match; "
+                "starting from scratch."
+            )
+
+        def save_single_ckpt_progress() -> None:
+            np.save(results_path, success_matrix)
+            completed_ckpt_stages = [
+                int(stage_id)
+                for stage_id in available_stages
+                if np.all(np.isfinite(success_matrix[stage_to_matrix_idx[stage_id]]))
+            ]
+            stage_dict["single_ckpt_all_tasks_test"] = {
+                "available_stages": [int(stage_id) for stage_id in available_stages],
+                "completed_ckpt_stages": completed_ckpt_stages,
+                "tasks": eval_tasks,
+                "num_episodes": int(num_episodes),
+                "success_matrix": results_path.name,
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+            }
+            with open(stage_json, "w") as f:
+                json.dump(stage_dict, f, indent=4)
+
+        jobs = []
+        for ckpt_stage in requested_stages:
+            row_idx = stage_to_matrix_idx[ckpt_stage]
+            if np.all(np.isfinite(success_matrix[row_idx])):
+                print(f"[SingleCkptEval] skip completed checkpoint stage {ckpt_stage}.")
+                continue
+            jobs.append({
+                "ckpt_stage": ckpt_stage,
+                "num_devices": max(1, min(jax.local_device_count(), 4)),
+                "ckpt_path": str(ckpts[ckpt_stage]),
+                "tasks": eval_tasks,
+                "seed": self.seed,
+                "num_episodes": num_episodes,
+            })
+
+        num_eval_devices = max(1, min(jax.local_device_count(), 4))
+        eval_workers_per_device = max(
+            1,
+            int(os.environ.get("SLCPD_EVAL_WORKERS_PER_DEVICE", "2")),
+        )
+        max_eval_workers = min(
+            len(jobs),
+            num_eval_devices * eval_workers_per_device,
+        )
+        eval_context = _serialize_eval_value({
+            "use_expand": self.use_expand,
+            "use_te": self.use_te,
+            "central_algorithm_config": self.central_algorithm_config,
+            "env_config": self.env,
+            "task_embed": stage_dict.get("task_embed", {}),
+            "num_experts_to_add": stage_dict.get("num_experts_to_add", []),
+            "num_devices": num_eval_devices,
+        })
+        print(
+            f"Running single-checkpoint all-task eval for stages "
+            f"{start_stage}..{end_stage}: {len(jobs)} pending job(s), "
+            f"{len(eval_tasks)} task(s), {max_eval_workers} process(es)."
+        )
+
+        def apply_single_ckpt_result(result: tuple[int, list[float]]) -> None:
+            ckpt_stage, task_successes = result
+            row_idx = stage_to_matrix_idx[ckpt_stage]
+            success_matrix[row_idx] = np.asarray(task_successes, dtype=np.float32)
+            save_single_ckpt_progress()
+            print(f"[SingleCkptEval] saved checkpoint stage {ckpt_stage}.")
+
+        if len(jobs) == 0:
+            print("Requested checkpoint stage range is already complete.")
+        elif max_eval_workers == 1:
+            _init_eval_worker(eval_context)
+            for job in jobs:
+                apply_single_ckpt_result(_evaluate_single_checkpoint_all_tasks(job))
+        else:
+            with ProcessPoolExecutor(
+                max_workers=max_eval_workers,
+                mp_context=mp.get_context("spawn"),
+                initializer=_init_eval_worker,
+                initargs=(eval_context,),
+            ) as executor:
+                futures = [
+                    executor.submit(_evaluate_single_checkpoint_all_tasks, job)
+                    for job in jobs
+                ]
+                for future in as_completed(futures):
+                    apply_single_ckpt_result(future.result())
+
+        save_single_ckpt_progress()
+        requested_rows_complete = all(
+            np.all(np.isfinite(success_matrix[stage_to_matrix_idx[stage_id]]))
+            for stage_id in requested_stages
+        )
+        if requested_rows_complete:
+            plot_data = success_matrix[
+                [stage_to_matrix_idx[stage_id] for stage_id in requested_stages]
+            ]
+            plt.figure(figsize=(18, max(4, 0.45 * len(requested_stages) + 3)))
+            sns.heatmap(
+                plot_data,
+                annot=False,
+                cmap="YlGnBu",
+                vmin=0.0,
+                vmax=1.0,
+                xticklabels=False,
+                yticklabels=[str(stage_id) for stage_id in requested_stages],
+                cbar_kws={"shrink": 0.8},
+            )
+            plt.xlabel("Task")
+            plt.ylabel("Checkpoint Stage")
+            plt.title("Single Checkpoint Evaluation on TRAIN_ENV_LIST_40")
+            plt.tight_layout()
+            plot_path = self._get_data_dir() / "single_ckpt_all_tasks_success_heatmap.png"
+            plt.savefig(plot_path, dpi=300)
+            plt.close()
+            print(f"[SingleCkptEval] saved plot to {plot_path}.")
+
+        local_time = time.localtime()
+        formatted_end_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+        print(
+            f"\033[0;32mSingle checkpoint eval started at: {formatted_start_time}, "
+            f"ended at: {formatted_end_time}\033[0m"
+        )
 
     @staticmethod
     def split_into_trajectories(dataset):
@@ -1417,6 +1933,334 @@ class TrajectorySelector:
             selected.append(best_idx)
             remaining.remove(best_idx)
         return selected
+
+
+def _evaluate_stage_cell(args: dict) -> tuple[int, int, float, float]:
+    ckpt_stage = args["ckpt_stage"]
+    eval_stage = args["eval_stage"]
+    num_devices = max(1, args.get("num_devices", 1))
+    device_id = _EVAL_DEVICE_ID if _EVAL_DEVICE_ID is not None else 0
+    device = (
+        jax.local_devices()[device_id]
+        if num_devices > 1 and device_id < jax.local_device_count()
+        else None
+    )
+    ckpt_path = pathlib.Path(args["ckpt_path"])
+    stage_tasks = args["stage_tasks"]
+    baseline_success = args["baseline_success"]
+    seed = args["seed"]
+    num_episodes = args["num_episodes"]
+    use_expand = _EVAL_CONTEXT["use_expand"]
+    use_te = _EVAL_CONTEXT["use_te"]
+    central_algorithm_config = _EVAL_CONTEXT["central_algorithm_config"]
+    env_config_base = _EVAL_CONTEXT["env_config"]
+    task_embed_source = _EVAL_CONTEXT["task_embed"]
+    num_experts_to_add = _EVAL_CONTEXT.get("num_experts_to_add", [])
+
+    device_context = (
+        jax.default_device(device)
+        if device is not None
+        else contextlib.nullcontext()
+    )
+    with device_context:
+        local_time = time.localtime()
+        formatted_start_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+
+        algorithm_cls = get_algorithm_for_config(central_algorithm_config)
+        central_model = algorithm_cls.initialize(
+            central_algorithm_config,
+            env_config_base,
+            seed=seed,
+        )
+        if use_expand:
+            for expand_stage in range(2, ckpt_stage + 1):
+                add_idx = expand_stage - 2
+                if add_idx < len(num_experts_to_add):
+                    central_model = central_model.expand_experts(num_experts_to_add[add_idx])
+
+        loaded_params = PyTreeCheckpointer().restore(ckpt_path.absolute())
+        loaded_params = jax.device_put(loaded_params, device) if device is not None else loaded_params
+        central_model = central_model.replace(
+            policy=central_model.policy.replace(params=loaded_params)
+        )
+
+        task_embed = {}
+        if getattr(central_algorithm_config, "use_task_one_hot", False):
+            task_names = list(TRAIN_ENV_LIST_40)
+            identity = jnp.eye(len(task_names), dtype=jnp.float32)
+            task_embed = {
+                task_name: identity[task_id]
+                for task_id, task_name in enumerate(task_names)
+            }
+        elif use_te:
+            task_embed = {
+                task_name: jnp.asarray(value)
+                for task_name, value in task_embed_source.items()
+            }
+
+        eval_env_config = MetaworldConfig(
+            env_id="custom-mt-envs",
+            terminate_on_success=False,
+            use_one_hot=env_config_base.use_one_hot,
+            envs_list=stage_tasks,
+        )
+        env = eval_env_config.spawn(seed=seed + ckpt_stage * 100 + eval_stage)
+        stats = dict(central_model.stats)
+        stats["current_test_envs"] = len(stage_tasks)
+        task_embed_list = [task_embed.get(task) for task in stage_tasks]
+        central_model = central_model.replace(task_embed=task_embed_list, stats=stats)
+        mean_success_rate, _, mean_per_task = eval_env_config.evaluate(
+            env,
+            central_model,
+            num_episodes=num_episodes,
+        )
+        env.close()
+
+        local_time = time.localtime()
+        formatted_end_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+        print(
+            f"\033[1;32m[Eval] ckpt={ckpt_stage}, stage={eval_stage}, "
+            f"success={mean_success_rate:.4f}, "
+            f"start={formatted_start_time}, end={formatted_end_time}\033[0m"
+        )
+
+    task_successes = [
+        float(mean_per_task.get(task, 0.0))
+        for task in stage_tasks
+    ]
+    task_baselines = [
+        float(baseline_success.get(task, 0.0))
+        for task in stage_tasks
+    ]
+    avg_success = float(np.mean(task_successes)) if task_successes else float(mean_success_rate)
+    avg_baseline = float(np.mean(task_baselines)) if task_baselines else 0.0
+    avg_ratio = avg_success / avg_baseline if avg_baseline > 0 else 1.0
+    avg_ratio = min(avg_ratio, 1.0)
+    return ckpt_stage, eval_stage, avg_success, avg_ratio
+
+
+def _evaluate_checkpoint_row(args: dict) -> list[tuple[int, int, float, float]]:
+    ckpt_stage = args["ckpt_stage"]
+    eval_stages = args["eval_stages"]
+    num_devices = max(1, args.get("num_devices", 1))
+    device_id = _EVAL_DEVICE_ID if _EVAL_DEVICE_ID is not None else 0
+    device = (
+        jax.local_devices()[device_id]
+        if num_devices > 1 and device_id < jax.local_device_count()
+        else None
+    )
+    ckpt_path = pathlib.Path(args["ckpt_path"])
+    baseline_success = args["baseline_success"]
+    seed = args["seed"]
+    num_episodes = args["num_episodes"]
+    use_expand = _EVAL_CONTEXT["use_expand"]
+    use_te = _EVAL_CONTEXT["use_te"]
+    central_algorithm_config = _EVAL_CONTEXT["central_algorithm_config"]
+    env_config_base = _EVAL_CONTEXT["env_config"]
+    task_embed_source = _EVAL_CONTEXT["task_embed"]
+    num_experts_to_add = _EVAL_CONTEXT.get("num_experts_to_add", [])
+
+    device_context = (
+        jax.default_device(device)
+        if device is not None
+        else contextlib.nullcontext()
+    )
+    results = []
+    with device_context:
+        algorithm_cls = get_algorithm_for_config(central_algorithm_config)
+        central_model = algorithm_cls.initialize(
+            central_algorithm_config,
+            env_config_base,
+            seed=seed,
+        )
+        if use_expand:
+            for expand_stage in range(2, ckpt_stage + 1):
+                add_idx = expand_stage - 2
+                if add_idx < len(num_experts_to_add):
+                    central_model = central_model.expand_experts(num_experts_to_add[add_idx])
+
+        loaded_params = PyTreeCheckpointer().restore(ckpt_path.absolute())
+        loaded_params = jax.device_put(loaded_params, device) if device is not None else loaded_params
+        central_model = central_model.replace(
+            policy=central_model.policy.replace(params=loaded_params)
+        )
+
+        task_embed = {}
+        if getattr(central_algorithm_config, "use_task_one_hot", False):
+            task_names = list(TRAIN_ENV_LIST_40)
+            identity = jnp.eye(len(task_names), dtype=jnp.float32)
+            task_embed = {
+                task_name: identity[task_id]
+                for task_id, task_name in enumerate(task_names)
+            }
+        elif use_te:
+            task_embed = {
+                task_name: jnp.asarray(value)
+                for task_name, value in task_embed_source.items()
+            }
+
+        all_eval_tasks = []
+        seen_tasks = set()
+        for eval_spec in eval_stages:
+            for task in eval_spec["stage_tasks"]:
+                if task not in seen_tasks:
+                    all_eval_tasks.append(task)
+                    seen_tasks.add(task)
+
+        local_time = time.localtime()
+        formatted_start_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+        eval_env_config = MetaworldConfig(
+            env_id="custom-mt-envs",
+            terminate_on_success=False,
+            use_one_hot=env_config_base.use_one_hot,
+            envs_list=all_eval_tasks,
+        )
+        env = eval_env_config.spawn(seed=seed + ckpt_stage * 100)
+        stats = dict(central_model.stats)
+        stats["current_test_envs"] = len(all_eval_tasks)
+        task_embed_list = [task_embed.get(task) for task in all_eval_tasks]
+        eval_model = central_model.replace(task_embed=task_embed_list, stats=stats)
+        mean_success_rate, _, mean_per_task = eval_env_config.evaluate(
+            env,
+            eval_model,
+            num_episodes=num_episodes,
+        )
+        env.close()
+
+        local_time = time.localtime()
+        formatted_end_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+        print(
+            f"\033[1;32m[Eval] ckpt={ckpt_stage}, "
+            f"{len(all_eval_tasks)} tasks success={mean_success_rate:.4f}, "
+            f"start={formatted_start_time}, end={formatted_end_time}\033[0m"
+        )
+
+        for eval_spec in eval_stages:
+            eval_stage = eval_spec["eval_stage"]
+            stage_tasks = eval_spec["stage_tasks"]
+            task_successes = [
+                float(mean_per_task.get(task, 0.0))
+                for task in stage_tasks
+            ]
+            task_baselines = [
+                float(baseline_success.get(task, 0.0))
+                for task in stage_tasks
+            ]
+            avg_success = (
+                float(np.mean(task_successes))
+                if task_successes
+                else float(mean_success_rate)
+            )
+            avg_baseline = float(np.mean(task_baselines)) if task_baselines else 0.0
+            avg_ratio = avg_success / avg_baseline if avg_baseline > 0 else 1.0
+            avg_ratio = min(avg_ratio, 1.0)
+            results.append((ckpt_stage, eval_stage, avg_success, avg_ratio))
+
+    return results
+
+
+def _evaluate_single_checkpoint_all_tasks(args: dict) -> tuple[int, list[float]]:
+    ckpt_stage = args["ckpt_stage"]
+    tasks = args["tasks"]
+    num_devices = max(1, args.get("num_devices", 1))
+    device_id = _EVAL_DEVICE_ID if _EVAL_DEVICE_ID is not None else 0
+    device = (
+        jax.local_devices()[device_id]
+        if num_devices > 1 and device_id < jax.local_device_count()
+        else None
+    )
+    ckpt_path = pathlib.Path(args["ckpt_path"])
+    seed = args["seed"]
+    num_episodes = args["num_episodes"]
+    use_expand = _EVAL_CONTEXT["use_expand"]
+    use_te = _EVAL_CONTEXT["use_te"]
+    central_algorithm_config = _EVAL_CONTEXT["central_algorithm_config"]
+    env_config_base = _EVAL_CONTEXT["env_config"]
+    task_embed_source = _EVAL_CONTEXT["task_embed"]
+    num_experts_to_add = _EVAL_CONTEXT.get("num_experts_to_add", [])
+
+    device_context = (
+        jax.default_device(device)
+        if device is not None
+        else contextlib.nullcontext()
+    )
+    with device_context:
+        algorithm_cls = get_algorithm_for_config(central_algorithm_config)
+        central_model = algorithm_cls.initialize(
+            central_algorithm_config,
+            env_config_base,
+            seed=seed,
+        )
+        if use_expand:
+            for expand_stage in range(2, ckpt_stage + 1):
+                add_idx = expand_stage - 2
+                if add_idx < len(num_experts_to_add):
+                    central_model = central_model.expand_experts(num_experts_to_add[add_idx])
+
+        loaded_params = PyTreeCheckpointer().restore(ckpt_path.absolute())
+        loaded_params = jax.device_put(loaded_params, device) if device is not None else loaded_params
+        central_model = central_model.replace(
+            policy=central_model.policy.replace(params=loaded_params)
+        )
+
+        task_embed = {}
+        if getattr(central_algorithm_config, "use_task_one_hot", False):
+            task_names = list(TRAIN_ENV_LIST_40)
+            identity = jnp.eye(len(task_names), dtype=jnp.float32)
+            task_embed = {
+                task_name: identity[task_id]
+                for task_id, task_name in enumerate(task_names)
+            }
+        elif use_te:
+            task_embed = {
+                task_name: jnp.asarray(value)
+                for task_name, value in task_embed_source.items()
+            }
+
+        local_time = time.localtime()
+        formatted_start_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+        eval_env_config = MetaworldConfig(
+            env_id="custom-mt-envs",
+            terminate_on_success=False,
+            use_one_hot=env_config_base.use_one_hot,
+            envs_list=tasks,
+        )
+        env = eval_env_config.spawn(seed=seed + ckpt_stage * 100)
+        stats = dict(central_model.stats)
+        stats["current_test_envs"] = len(tasks)
+        task_embed_list = [task_embed.get(task) for task in tasks]
+        eval_model = central_model.replace(task_embed=task_embed_list, stats=stats)
+        mean_success_rate, _, mean_per_task = eval_env_config.evaluate(
+            env,
+            eval_model,
+            num_episodes=num_episodes,
+        )
+        env.close()
+
+        local_time = time.localtime()
+        formatted_end_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+        print(
+            f"\033[1;32m[SingleCkptEval] ckpt={ckpt_stage}, "
+            f"{len(tasks)} tasks success={mean_success_rate:.4f}, "
+            f"start={formatted_start_time}, end={formatted_end_time}\033[0m"
+        )
+
+    task_successes = [
+        float(mean_per_task.get(task, 0.0))
+        for task in tasks
+    ]
+    return ckpt_stage, task_successes
+
+TRAIN_ENV_LIST_40 = [
+    "reach-v3", "reach-wall-v3", "push-v3", "push-wall-v3", "hammer-v3",
+    "button-press-v3", "button-press-topdown-v3", "button-press-wall-v3", "button-press-topdown-wall-v3", "push-back-v3",
+    "drawer-open-v3", "drawer-close-v3", "window-open-v3", "window-close-v3", "door-open-v3",
+    "door-close-v3", "door-lock-v3", "door-unlock-v3", "faucet-open-v3", "faucet-close-v3",
+    "handle-press-v3", "handle-press-side-v3", "handle-pull-v3", "handle-pull-side-v3", "dial-turn-v3",
+    "plate-slide-v3", "plate-slide-side-v3", "plate-slide-back-v3", "plate-slide-back-side-v3", "soccer-v3",
+    "pick-out-of-hole-v3", "peg-insert-side-v3", "peg-unplug-side-v3", "bin-picking-v3", "shelf-place-v3",
+    "stick-push-v3", "stick-pull-v3", "lever-pull-v3", "sweep-v3", "sweep-into-v3",
+]
 
 
 TRAIN_ENV_LIST = [

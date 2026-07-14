@@ -73,7 +73,7 @@ def main() -> None:
                 network_config=SwitchTransformerBlockConfig(
                     dim=256,           # 需要与central_algorithm的hidden_size保持一致
                     use_aux_loss=True, 
-                    num_experts=8,causal= True, 
+                    num_experts=16,causal= True,
                     mult=4, layer_norm_exp=False
                 ),
                 block_depth=3,
@@ -123,22 +123,24 @@ def main() -> None:
         teacher_configs=worker_configs,
         load_pretrained=False,
         load_cm_path="first_stage_cm",
-        distill_batch_size=128,
+        distill_batch_size=256,
         distill_total_steps=6000,
         log_frequency=100,
         eval_frequency=500,
         eval_num_episodes=20,
-        plateau_threshold=1e-5,
-        plateau_patience=3,
         num_steps=60000,
         # replay params
         use_replay=True,
         replay_ratio=0.05,
         replay_merge_ratio=1.0,
         # expand params
-        use_expand=True,
+        use_expand=False,
         num_experts_to_add=2,
         max_experts=16,
+        # freeze params
+        disable_param_freeze=True,
+        plateau_threshold=1e-5,
+        plateau_patience=3,
     )
 
 
