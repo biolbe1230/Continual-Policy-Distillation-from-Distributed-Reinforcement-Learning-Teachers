@@ -4,7 +4,6 @@ Distillation Transformer with Kickstarting Workers(CPD) Algorithm
 from collections import defaultdict
 from dataclasses import dataclass,field
 from typing import Literal, Self, override, List
-from jax.debug import print as jprint
 import jax
 import jax.numpy as jnp
 import jax.flatten_util
@@ -16,12 +15,9 @@ import dataclasses
 from flax.core.frozen_dict import freeze, unfreeze
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jaxtyping import Array, Float
-from collections import deque
-from functools import partial
 import re
-import matplotlib.pyplot as plt
+import time
 import numpy as np
-import numpy.typing as npt
 from flax import struct
 from flax.core import FrozenDict
 from collections.abc import Callable
@@ -29,26 +25,17 @@ from collections.abc import Callable
 
 from flax.training.train_state import TrainState
 from jaxtyping import Array, Float, PRNGKeyArray, PyTree
-import time
 import wandb
 from metaworld_algorithms.config.envs import EnvConfig
 from metaworld_algorithms.config.networks import (
     DistillTransformerPolicyConfig,
     SeqTransformerPolicyConfig,
     ContinuousActionPolicyConfig,
-    ContextTransformerConfig,
-    DecisionTransformerConfig,
-    SeqMOOREPolicyConfig,
 )
 from metaworld_algorithms.config.rl import AlgorithmConfig, OffPolicyTrainingConfig
-from metaworld_algorithms.rl.networks import (
-    DistillTransformerPolicy, 
-    SeqTransformerPolicy,
-    ContinuousActionPolicy,
-    ContextTransformer,
-    DecisionTransformer,
-    SeqMOOREPolicy,
-)
+from metaworld_algorithms.rl.networks import SeqTransformerPolicy, ContinuousActionPolicy
+
+CPD_SEQ_LEN = 1
 from metaworld_algorithms.types import (
     Action,
     AuxPolicyOutputs,
@@ -56,10 +43,8 @@ from metaworld_algorithms.types import (
     LogDict,
     LogProb,
     Observation,
-    Rollout,
     Value,
 )
-from metaworld_algorithms.nn.distributions import TanhMultivariateNormalDiag
 from .base import OffPolicyAlgorithm
 
 
@@ -83,25 +68,6 @@ def _eval_action(
     return jnp.clip(action, -1.0, 1.0)
     # return action
 
-# @jax.jit
-def _eval_action_tanh(
-    policy: TrainState, observation: Observation
-) -> Float[Array, "... action_dim"]:
-    dist: distrax.Distribution
-    dist, _ = policy.apply_fn(policy.params, observation)
-    assert isinstance(dist, TanhMultivariateNormalDiag), "Distribution is not TanhMultivariateNormalDiag"
-    action = dist.mode()
-    # base_dist = dist.distribution
-    
-    # # b. 获取 Tanh 之前的均值 (mean)
-    # pre_tanh_mean = base_dist.mode()
-    
-    # # c. 手动应用 Tanh，这就是你的确定性动作
-    # action = jnp.tanh(pre_tanh_mean)
-    # print(action)
-    return action
-
-
 @jax.jit
 def _eval_ct_action(
     policy: TrainState, observation: Observation, task_ids: jnp.ndarray
@@ -115,21 +81,6 @@ def _eval_ct_action(
     )    
     return action_preds.mode()
     
-@jax.jit
-def _eval_dt_action(
-    policy: TrainState,
-    states: Array,
-    actions: Array,
-) -> Float[Array, "... action_dim"]:
-    
-    rng = jax.random.PRNGKey(0)
-    action_preds, _ = policy.apply_fn(
-        {"params": policy.params},
-        states=states,
-        actions=actions,
-    )
-    return action_preds
-
 @jax.jit
 def _sample_action_dist(
     policy: TrainState,
@@ -227,11 +178,8 @@ class CPDConfig(AlgorithmConfig):
     distill_loss: Literal["MSE", "pureMSE", "KL"] = "MSE" # MSE or KL
     distill_num_epochs: int = 64
     hidden_size: int = 128
-    seq_len: int = 0
     test_envs: int = 0
     use_one_hot: bool = False
-    use_demo: bool = False
-    use_action: bool = False
     use_te: bool = False
     use_task_one_hot: bool = False
     task_one_hot_dim: int = 0
@@ -256,18 +204,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
     target_kl: float | None = struct.field(pytree_node=False)
     distill_loss: Literal["MSE", "pureMSE", "KL"] = struct.field(pytree_node=False) # MSE or KL
     distill_epoch: int = struct.field(pytree_node=False)
-    seq_len: int = struct.field(pytree_node=False)
     policy_kind: str = struct.field(pytree_node=False)
-    histories: List[deque] = struct.field(pytree_node=False)
-    action_histories: List[deque] = struct.field(pytree_node=False)
-    state_histories: List[deque] = struct.field(pytree_node=False)
-    reward_histories: List[deque] = struct.field(pytree_node=False)
-    demo_data: List[dict] = struct.field(pytree_node=False)
     task_embed: List[dict] = struct.field(pytree_node=False)
     test_envs: int = struct.field(pytree_node=False)
     use_one_hot: bool = struct.field(pytree_node=False)
-    use_action: bool =struct.field(pytree_node=False)
-    use_demo : bool = struct.field(pytree_node=False)
     use_te : bool = struct.field(pytree_node=False)
     use_task_one_hot: bool = struct.field(pytree_node=False)
     use_tanh : bool = struct.field(pytree_node=False)
@@ -290,18 +230,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             "Non-box spaces currently not supported."
         )
 
-        # if config.use_demo:
-        #     print("\033[33m[CPD init] Using demo.\033[0m")
-        # else:
-        #     print("\033[33m[CPD init] Not using demo.\033[0m")
-
         master_key = jax.random.PRNGKey(seed)
         algorithm_key, policy_init_key = jax.random.split(master_key, 2)
         dummy_obs = jnp.array(
             [env_config.observation_space.sample() for _ in range(config.num_tasks)]
-        )
-        dummy_action = jnp.array(
-            [env_config.action_space.sample() for _ in range(config.num_tasks)]
         )
         if isinstance(config.policy_config, ContinuousActionPolicyConfig):
             policy_net = ContinuousActionPolicy(
@@ -313,13 +245,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 action_dim=env_config.action_space.shape[0],
                 config = config.policy_config,
                 hidden_dim=config.hidden_size,
-                seq_len = config.seq_len,
+                seq_len=CPD_SEQ_LEN,
             )
             # if config.use_one_hot == False:
             #     dummy_obs = dummy_obs[:, :-config.test_envs]
-            if config.use_action == True:
-                print("use action input")
-                dummy_obs = jnp.concatenate([dummy_obs, dummy_action], axis=-1)
             if config.use_te == True:
                 print("use task embed")
                 dummy_obs = jnp.concatenate([dummy_obs, jnp.zeros((config.num_tasks,config.te_len))], axis=-1)
@@ -343,10 +272,6 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             tx=optimizer,
         )
 
-        histories = [deque(maxlen=config.seq_len) for _ in range(config.test_envs)]
-        action_histories = [deque(maxlen=config.seq_len) for _ in range(config.test_envs)]
-        state_histories = [deque(maxlen=config.seq_len) for _ in range(config.test_envs)]
-        reward_histories = [deque(maxlen=config.seq_len) for _ in range(config.test_envs)]
         return CPD(
             policy=policy,
             key=algorithm_key,
@@ -358,20 +283,12 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             gamma = config.gamma,
             distill_loss = config.distill_loss,
             distill_epoch = config.distill_num_epochs,
-            seq_len = config.seq_len,
-            histories = histories,
-            action_histories = action_histories,
-            state_histories = state_histories,
-            reward_histories = reward_histories,
             test_envs = config.test_envs,
             use_one_hot = config.use_one_hot,
-            use_action = config.use_action,
-            use_demo = config.use_demo,
             use_te = config.use_te,
             use_task_one_hot=config.use_task_one_hot,
             policy_kind = type(policy_net).__name__,
             task_embed = None,
-            demo_data = None,
             moe_vis = config.moe_vis,
             use_tanh = config.use_tanh,
             num_experts = config.policy_config.network_config.num_experts,
@@ -421,9 +338,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         warmup_step: int = 0,
         post_warmup_freeze: Literal["gating", "unfreeze"] = "gating",
         old_num_experts: int | None = None,
-        wandb_enabled: bool = False,
     ) -> Self:
-        del envs, env_config, run_timestamp, seed, track
+        del envs, env_config, run_timestamp
         del checkpoint_manager, checkpoint_metadata, buffer_checkpoint
         if distillation_dataset is None:
             raise ValueError("CPD.train requires a pre-collected distillation_dataset.")
@@ -435,7 +351,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             distillation_dataset,
             learning_rate=lr,
             batch_size=bsz,
-            wandb_enabled=wandb_enabled,
+            wandb_enabled=track,
             max_update_steps=config.total_steps,
             log_frequency=log_frequency,
             eval_frequency=eval_frequency,
@@ -450,13 +366,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         )[0]
 
     def reset(self, dones: np.ndarray):
-        for i, done in enumerate(dones):
-            if done:
-                # print("[Reset] env",i,"done, clear history")
-                self.histories[i].clear()
-                self.reward_histories[i].clear()
-                self.action_histories[i].clear()
-                self.state_histories[i].clear()
+        return None
 
     def _record_eval_expert_assignments(
         self,
@@ -509,63 +419,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
     
     @override
     def eval_action(self, observations: Observation) -> Action:
-
-        if self.policy_kind == "DecisionTransformer":
-            num_envs = self.stats['current_test_envs']
-            seq_len = self.seq_len
-            act_dim = 4
-            target_return = 180
-            # print("obs",observations.shape)
-            # print("state_dim",observations.shape[-1] - self.stats['current_test_envs'])
-            if self.use_one_hot:
-                state_dim = observations.shape[-1] - self.stats['current_test_envs']
-                observations = observations[:,:-self.stats['current_test_envs']]
-            else:
-                state_dim = observations.shape[-1]
-            self.stats['count'] += 1
-
-            # 默认初始 action 为 0
-            if 'last_action' not in self.stats or self.stats['last_action'].shape[0] != num_envs:
-                self.stats['last_action'] = np.zeros((num_envs, act_dim))
-
-            # print(self.stats['last_action'].shape,num_envs)
-            
-            # 1️⃣ 先把当前 observation 存进去
-            for i in range(num_envs):
-                # print(self.stats['last_action'].shape)
-                # print(len(self.action_histories))
-                self.state_histories[i].append(observations[i])
-                self.action_histories[i].append(self.stats['last_action'][i])
-
-            # 2️⃣ 构造输入 batch
-            states = np.zeros((num_envs, seq_len, state_dim))
-            actions = np.zeros((num_envs, seq_len, act_dim))
-
-            for i in range(num_envs):
-                s_hist = list(self.state_histories[i])
-                a_hist = list(self.action_histories[i])
-
-                pad_s = seq_len - len(s_hist)
-                pad_a = seq_len - len(a_hist)
-
-                states[i] = np.concatenate([np.zeros((pad_s, state_dim)), np.array(s_hist)], axis=0)
-                actions[i] = np.concatenate([np.zeros((pad_a, act_dim)), np.array(a_hist)], axis=0)
-
-            # 3️⃣ 调用模型预测
-            pred_action = np.asarray(
-                _eval_dt_action(
-                    self.policy,
-                    states=jnp.asarray(states),
-                    actions=jnp.asarray(actions),
-                )
-            )
-
-            # 4️⃣ 更新 last_action
-            self.stats['last_action'] = pred_action
-            return pred_action
-        
-        
-        elif self.policy_kind != "SeqTransformerPolicy" and self.policy_kind != "SeqMOOREPolicy" and self.policy_kind != "ContextTransformer":
+        if self.policy_kind != "SeqTransformerPolicy" and self.policy_kind != "SeqMOOREPolicy" and self.policy_kind != "ContextTransformer":
             # print("isn't a sequential model, use normal eval")
             return jax.device_get(_eval_action(self.policy, observations))
         
@@ -576,21 +430,6 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             zero = np.zeros((observations.shape[0], int(self.test_envs) - int(self.stats['current_test_envs'])), dtype=observations.dtype)
             observations = jnp.concatenate([observations, zero], axis=-1)
 
-        if self.use_action:
-            if 'last_action' not in self.stats:
-                action_dim = 4 
-                dummy_action = np.zeros((self.stats['current_test_envs'], action_dim))
-                self.stats['last_action'] = dummy_action
-                print("Initialized dummy actions for first eval step")
-            
-            # 在observations后面拼接last_action
-            observations_with_action = np.concatenate([
-                observations, 
-                self.stats['last_action']
-            ], axis=-1)
-            
-            # 使用拼接后的observations
-            observations = observations_with_action
         if self.use_te or self.use_task_one_hot:
             processed_observations = []
             for i in range(self.stats['current_test_envs']):
@@ -627,45 +466,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
 
             observations = np.array(processed_observations) 
 
-
-        # print("Current eval observations shape:", observations.shape)
-
-        
-        # observations 的形状是 (num_envs, obs_dim)
-        # 1. 更新所有环境的历史记录
-        for i in range(self.stats['current_test_envs']): 
-            
-            if len(self.histories[i]) == 0 and self.use_demo:
-                demo_obs = np.array(self.demo_data[i]['observations'])
-                # print(demo_obs.shape)
-                demo_obs = np.squeeze(demo_obs, axis=1) if demo_obs.ndim == 3 else np.squeeze(demo_obs)
-                # if self.use_one_hot == False:
-                #     demo_obs = demo_obs[:,:-self.test_envs]
-                self.histories[i].extend(demo_obs.tolist())
-            self.histories[i].append(observations[i])
-
-        # 2. 为所有环境准备模型输入 (包括 padding)
-        batch_input = []
-
-        # 3. 循环遍历所有环境
-        for i in range(self.stats['current_test_envs']):
-            if self.use_demo:
-                batch_input.append(np.array(self.histories[i]))
-            else:
-                history_i = list(self.histories[i])
-                current_len = len(history_i)
-                
-                
-                pad_width = self.seq_len - current_len
-                obs_dim = observations.shape[-1]
-                padding = np.zeros((pad_width, obs_dim))
-                
-                sequence = np.concatenate([padding, np.array(history_i)], axis=0)
-                
-                batch_input.append(sequence)
-        
-        model_input = jnp.stack(batch_input, axis=0)
-        # print(model_input.shape)
+        model_input = jnp.asarray(observations)
 
         if self.policy_kind == "ContextTransformer":
             # 为每个环境分配 task id，形状为 (batch,)
@@ -690,7 +491,6 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         # if self.stats['count'] %1000 == 0:
         #     print("Has eval for",self.stats['count'] ,"steps")
         actions_np = jax.device_get(actions)
-        self.stats['last_action'] = actions_np
 
         return actions_np
 
@@ -745,6 +545,16 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         teacher_means = distillation_dataset["action_means"] 
         teacher_stds = distillation_dataset["action_stds"]
 
+        def flatten_samples(array: Array) -> Array:
+            array = jnp.asarray(array)
+            if array.ndim <= 2:
+                return array
+            return jnp.reshape(array, (-1, array.shape[-1]))
+
+        observations = flatten_samples(observations)
+        teacher_means = flatten_samples(teacher_means)
+        teacher_stds = flatten_samples(teacher_stds)
+
         distill_optimizer = optax.adam(learning_rate)
         # if self.CPD_config_copy.use_trac:
         #     distill_optimizer = start_trac(distill_optimizer)
@@ -761,17 +571,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             obs_batch = batch["observations"]
             teacher_means_batch = batch["action_means"]
             teacher_stds_batch = batch["action_stds"]
-            # use squeeze when env_num is 1 (or seq_len is 1)
-            # Notice that some nn only accept 2D inputs(e.g. MOORE)
-            obs_batch = jnp.squeeze(obs_batch, axis=1)   # [batch_size, obs_dim]
-            teacher_means_batch = jnp.squeeze(teacher_means_batch, axis=1)
-            teacher_stds_batch = jnp.squeeze(teacher_stds_batch, axis=1)
 
             # Student's data
-            center_dist = distill_policy_state.apply_fn(center_params, obs_batch)
+            center_out = distill_policy_state.apply_fn(center_params, obs_batch)
+            center_dist = center_out[0] if isinstance(center_out, tuple) else center_out
 
-            print(f"[DEBUG-Distill Loss] Teacher means shape: {teacher_means_batch.shape}")
-            print(f"[DEBUG-Distill Loss] Center dist mean shape: {center_dist.mean().shape}")
             if self.distill_loss == "KL":
                 teacher_dist = distrax.MultivariateNormalDiag(
                     loc=teacher_means_batch, scale_diag=teacher_stds_batch
@@ -1050,39 +854,16 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         observations = distillation_dataset["observations"]
         teacher_means = distillation_dataset["action_means"] 
         teacher_stds = distillation_dataset["action_stds"]
-        dones = distillation_dataset["dones"] 
-        task_ids = distillation_dataset["task_id"]
 
-        # Backward compatibility for older runners. The main continual runner
-        # now performs replay preprocessing and merging before calling update.
-        if replay_dataset:
-            observations = jnp.concatenate(
-                [observations] + [d["observations"] for d in replay_dataset.values()],
-                axis=0,
-            )
-            teacher_means = jnp.concatenate(
-                [teacher_means] + [d["action_means"] for d in replay_dataset.values()],
-                axis=0,
-            )
-            teacher_stds = jnp.concatenate(
-                [teacher_stds] + [d["action_stds"] for d in replay_dataset.values()],
-                axis=0,
-            )
-            dones = jnp.concatenate(
-                [dones] + [d["dones"] for d in replay_dataset.values()],
-                axis=0,
-            )
-            task_ids = jnp.concatenate(
-                [task_ids] + [d["task_id"] for d in replay_dataset.values()],
-                axis=0,
-            )
+        def flatten_samples(array: Array) -> Array:
+            array = jnp.asarray(array)
+            if array.ndim <= 2:
+                return array
+            return jnp.reshape(array, (-1, array.shape[-1]))
 
-        if "difficulty" in self.stats and self.stats["difficulty"]:
-            difficulty_array = jnp.array(
-            [self.stats["difficulty"][k] for k in sorted(self.stats["difficulty"].keys())]
-            )
-        else:
-            difficulty_array = jnp.ones((self.num_tasks,), dtype=jnp.float32)
+        observations = flatten_samples(observations)
+        teacher_means = flatten_samples(teacher_means)
+        teacher_stds = flatten_samples(teacher_stds)
 
         if 'dropout_key' not in self.stats:
             self.stats['dropout_key'] = jax.random.PRNGKey(42)
@@ -1112,42 +893,22 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         @jax.jit
         def distill_loss_fn(center_params: FrozenDict, batch: dict) -> tuple[Float[Array, ""], dict]:
             obs_batch = batch["observations"]
-            id_batch = batch["ids"]
-            # print("id batch",id_batch.shape)
             teacher_means_batch = batch["action_means"]
             teacher_stds_batch = batch["action_stds"]
-
-            obs_batch = jnp.squeeze(obs_batch, axis=2)
-            teacher_means_batch = jnp.squeeze(teacher_means_batch, axis=2)
-            teacher_stds_batch = jnp.squeeze(teacher_stds_batch, axis=2)
-
-            teacher_means_last = teacher_means_batch[:, -1]
-            teacher_stds_last = teacher_stds_batch[:, -1]
-
-            if self.use_action:
-                print("use action")
-                teacher_means_batch = teacher_means_batch[:, :-1]
-                teacher_stds_batch = teacher_stds_batch[:, :-1]
-                obs_batch = jnp.concatenate([obs_batch, teacher_means_batch], axis=-1)
 
             # print("Shape of obs_batch entering the model: ", obs_batch.shape)
             rngs = {'dropout': self.stats['dropout_key']}
 
-            print(f"[CPD] obs_batch shape: {obs_batch.shape}") # FIXME
             center_dist, aux_info = distill_policy_state.apply_fn(center_params, obs_batch, deterministic = False,rngs=rngs)
             aux_loss = aux_info.get("aux_loss", 0.0)
             expert_assign = aux_info.get("expert_assignments", None)
             expert_weight = aux_info.get("expert_weights", None)
             aux_loss_coefficient = jnp.maximum(0.002, self.stats['aux_loss_coef'] - (jnp.array(self.stats.get('round_step', 0)) * 0.05 / 1000))
-            # aux_loss_coefficient = 0.01
-            # NOTE: ban ewc
-            # if self.use_tanh:
-            #     center_dist = center_dist.distribution
 
             if self.distill_loss == "KL":
-                # print(f"[Sequpdate] teacher dist: {teacher_means_last.shape}, student dist: {center_dist.mean().shape}")
+                # print(f"[Sequpdate] teacher dist: {teacher_means_batch.shape}, student dist: {center_dist.mean().shape}")
                 teacher_dist = distrax.MultivariateNormalDiag(
-                    loc= teacher_means_last, scale_diag= teacher_stds_last
+                    loc=teacher_means_batch, scale_diag=teacher_stds_batch
                 )
                 
                 kl_loss = jnp.mean(distrax.Distribution.kl_divergence(center_dist, teacher_dist))
@@ -1160,7 +921,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 }
             elif self.distill_loss == "pureMSE":
                 student_means = center_dist.mode()
-                loss = jnp.mean((student_means - teacher_means_last) ** 2) + aux_loss_coefficient * aux_loss
+                loss = jnp.mean((student_means - teacher_means_batch) ** 2) + aux_loss_coefficient * aux_loss
                 return loss, {
                     "losses/distill_mse_loss": loss, 
                     "losses/aux_loss": aux_loss * aux_loss_coefficient, 
@@ -1168,7 +929,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 }
             elif self.distill_loss == "MSE":
                 student_means = center_dist.mode()
-                loss = jnp.mean((student_means - teacher_means_last) ** 2)
+                loss = jnp.mean((student_means - teacher_means_batch) ** 2)
                 tmp_loss = loss
                 loss = loss + aux_loss_coefficient * aux_loss
                 # if ewc_params is not None:
@@ -1212,359 +973,212 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             state = state.apply_gradients(grads=grads)
             return state, loss, aux_info, aux_info["expert_assign"]
 
-        @partial(jax.pmap, axis_name="devices")
-        def distill_update_step_masked_pmap(
-            state: TrainState, batch: dict, mask: dict
-        ) -> tuple[TrainState, Float[Array, ""], dict]:
-            loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
-            (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
-            grads = jax.tree_util.tree_map(lambda g, m: g * m, grads, mask)
-            grads = jax.lax.pmean(grads, axis_name="devices")
-            loss = jax.lax.pmean(loss, axis_name="devices")
-            state = state.apply_gradients(grads=grads)
-            return state, loss, aux_info, aux_info["expert_assign"]
-
-        @partial(jax.pmap, axis_name="devices")
-        def distill_update_step_unmasked_pmap(
-            state: TrainState, batch: dict
-        ) -> tuple[TrainState, Float[Array, ""], dict]:
-            loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
-            (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
-            grads = jax.lax.pmean(grads, axis_name="devices")
-            loss = jax.lax.pmean(loss, axis_name="devices")
-            state = state.apply_gradients(grads=grads)
-            return state, loss, aux_info, aux_info["expert_assign"]
-
-        num_update_devices = min(jax.local_device_count(), 4)
-        use_parallel_update = num_update_devices > 1 and batch_size % num_update_devices == 0
-        parallel_policy_state = None
-        parallel_param_mask = None
-        if use_parallel_update:
-            devices = jax.local_devices()[:num_update_devices]
-            parallel_policy_state = jax.device_put_replicated(
-                distill_policy_state,
-                devices,
-            )
-            if param_mask_for_update is not None:
-                parallel_param_mask = jax.device_put_replicated(
-                    param_mask_for_update,
-                    devices,
-                )
-            print(
-                f"[CPD] Using data-parallel pmap update on {num_update_devices} devices "
-                f"(per-device batch={batch_size // num_update_devices})."
-            )
-        elif num_update_devices > 1:
-            print(
-                f"[CPD] Multiple devices visible ({num_update_devices}), but batch_size="
-                f"{batch_size} is not divisible by device count; falling back to single-device jit update."
-            )
-
-        def shard_batch(batch: dict) -> dict:
-            per_device_batch = batch_size // num_update_devices
-            sharded = {}
-            for key, value in batch.items():
-                if value is None:
-                    sharded[key] = None
-                else:
-                    sharded[key] = value.reshape(
-                        (num_update_devices, per_device_batch, *value.shape[1:])
-                    )
-            return sharded
-
-        def first_device_value(value):
-            try:
-                return value[0]
-            except (TypeError, IndexError):
-                return value
-
-        def unreplicate_tree(tree):
-            return jax.tree_util.tree_map(first_device_value, tree)
-
         def state_for_eval() -> TrainState:
-            if parallel_policy_state is None:
-                return distill_policy_state
-            return distill_policy_state.replace(
-                params=unreplicate_tree(parallel_policy_state.params),
-                opt_state=unreplicate_tree(parallel_policy_state.opt_state),
-            )
+            return distill_policy_state
 
         total_size = observations.shape[0]
-
-        valid_starts = []
-        # Input and target are aligned: the action target belongs to the final
-        # observation in the context, not to the following observation.
-        for i in range(total_size - self.seq_len + 1):
-            if self.seq_len == 1 or not dones[i:i+self.seq_len-1].any():
-                valid_starts.append(i)
-        valid_starts = np.array(valid_starts)
-        step_per_epoch = max(1, len(valid_starts) // batch_size)
-
+        sample_envs = int(distillation_dataset["observations"].shape[1]) if distillation_dataset["observations"].ndim >= 3 else 1
+        total_update_steps = (
+            max_update_steps // max(1, sample_envs)
+            if max_update_steps is not None
+            else self.distill_epoch
+        )
         key = self.key
         logs = defaultdict(list)
+        rng = np.random.default_rng(int(jax.device_get(key[0])))
 
 
         update_steps_done = 0
         best_eval_score = -float("inf")
         warmup_switched = warmup_step <= 0
-        total_epochs = self.distill_epoch if max_update_steps is None else 10**12
         last_logged_mse_loss: float | None = None
         plateau_count = 0
         plateau_applied = False
+        train_start_time = time.time()
+        recent_losses = []
+        last_eval_update_step = -1
 
         def run_eval_and_checkpoint(
             state: TrainState,
             current_key: PRNGKeyArray,
             current_mask: FrozenDict | None,
         ) -> None:
-            nonlocal best_eval_score
-            if eval_fn is None:
+            nonlocal best_eval_score, last_eval_update_step
+            if eval_fn is None or last_eval_update_step == update_steps_done:
                 return
+            eval_start_time = time.time()
             current_model = self.replace(
                 policy=self.policy.replace(params=state.params),
                 key=current_key,
                 _param_mask=current_mask,
             )
             eval_score, eval_logs = eval_fn(current_model)
+            eval_elapsed = time.time() - eval_start_time
+            eval_logs["time/eval_seconds"] = eval_elapsed
+            print(
+                f"[CPD eval] update_step={update_steps_done}/{total_update_steps}, "
+                f"score={eval_score:.4f}, time={eval_elapsed:.2f}s"
+            )
             if wandb_enabled:
                 wandb.log(eval_logs, step=self.stats['step'])
             if eval_score > best_eval_score:
                 best_eval_score = eval_score
                 if checkpoint_fn is not None:
                     checkpoint_fn(current_model, eval_score)
+            last_eval_update_step = update_steps_done
 
-        for epoch in range(total_epochs):
-            key, shuffle_key = jax.random.split(key)
-            perm = jax.random.permutation(shuffle_key, len(valid_starts))
-            shuffled_starts = valid_starts[perm]
-            # print(f"[Epoch {epoch+1}] Valid starts size: {len(shuffled_starts)}")
+        print(
+            f"[CPD train] buffer_size={total_size}, sample_envs={sample_envs}, "
+            f"batch_size={batch_size}, update_steps={total_update_steps}"
+        )
 
-            epoch_loss = 0.0
-            epoch_raw = 0.0; epoch_aux = 0.0; epoch_ewc = 0.0 ;epoch_reg = 0.0
-            epoch_steps = 0
+        for update_step in range(total_update_steps):
+            replace = total_size < batch_size
+            batch_indices = rng.choice(total_size, size=batch_size, replace=replace)
+            batch_obs = observations[batch_indices]
+            batch_means = teacher_means[batch_indices]
+            batch_stds = teacher_stds[batch_indices]
+            dropout_key, new_dropout_key = jax.random.split(self.stats['dropout_key'])
 
-            for i in range(step_per_epoch):
-                step = i * batch_size
-                batch_indices = shuffled_starts[step:step+batch_size]
-                batch_obs = np.stack([observations[i:i+self.seq_len] for i in batch_indices])
-                batch_means = np.stack([teacher_means[i:i+self.seq_len] for i in batch_indices])
-                batch_stds  = np.stack([teacher_stds[i:i+self.seq_len] for i in batch_indices])
-                batch_id = np.stack([task_ids[i:i+self.seq_len] for i in batch_indices])
-                
-                # print(batch_id.shape)
-                dropout_key, new_dropout_key = jax.random.split(self.stats['dropout_key'])
+            batch = {
+                "observations": batch_obs,
+                "action_means": batch_means,
+                "action_stds": batch_stds,
+                "gating_targets": None,
+            }
 
-                # 学习目标是最后一个时间步
-                model_input_obs = batch_obs
-                
-                batch = {
-                    "observations": model_input_obs,
-                    "action_means": batch_means,
-                    "action_stds": batch_stds,
-                    "ids": batch_id,
-                    "gating_targets": None
-                }
-                
-                # 如果有 gating_buffer，从中采样并添加到 batch
-                if gating_buffer is not None and self.distill_loss == "gatingRegMSE":
-                    gating_obs = gating_buffer["observations"]
-                    gating_scores = gating_buffer["gate_scores"]  # (N, num_layers, seq_len, num_experts)
-                    
-                    # 随机采样 batch_size 个 gating 样本
-                    gating_indices = np.random.choice(len(gating_obs), size=min(batch_size, len(gating_obs)), replace=False)
-                    batch["gating_obs"] = gating_obs[gating_indices]
-                    batch["gating_targets"] = gating_scores[gating_indices]
+            if gating_buffer is not None and self.distill_loss == "gatingRegMSE":
+                gating_obs = gating_buffer["observations"]
+                gating_scores = gating_buffer["gate_scores"]
+                gating_indices = rng.choice(
+                    len(gating_obs),
+                    size=min(batch_size, len(gating_obs)),
+                    replace=len(gating_obs) < batch_size,
+                )
+                batch["gating_obs"] = gating_obs[gating_indices]
+                batch["gating_targets"] = gating_scores[gating_indices]
 
+            if 'step' not in self.stats:
+                self.stats['step'] = 0
+            if 'round_step' not in self.stats:
+                self.stats['round_step'] = 0
 
-                if 'step' not in self.stats:
-                    self.stats['step'] = 0
-                if 'round_step' not in self.stats:
-                    self.stats['round_step'] = 0
-
-                if (
-                    max_update_steps is not None
-                    and update_steps_done >= max_update_steps
-                ):
-                    break
-
-                if (
-                    not warmup_switched
-                    and update_steps_done >= warmup_step
-                    and old_num_experts is not None
-                ):
-                    current_model = self.replace(
-                        policy=self.policy.replace(params=distill_policy_state.params),
-                        key=key,
+            if (
+                not warmup_switched
+                and update_steps_done >= warmup_step
+                and old_num_experts is not None
+            ):
+                current_model = self.replace(
+                    policy=self.policy.replace(params=distill_policy_state.params),
+                    key=key,
+                )
+                if post_warmup_freeze == "gating":
+                    current_model = current_model.freeze_params(
+                        type="gating",
+                        old_num_experts=old_num_experts,
                     )
-                    if post_warmup_freeze == "gating":
-                        current_model = current_model.freeze_params(
-                            type="gating",
-                            old_num_experts=old_num_experts,
-                        )
-                        print(
-                            "\033[1;33m[CPD train] Warmup finished; freezing router only.\033[0m"
-                        )
-                    else:
-                        current_model = current_model.freeze_params(type="unfreeze")
-                        print(
-                            "\033[1;33m[CPD train] Warmup finished; unfreezing all parameters.\033[0m"
-                    )
-                    param_mask = getattr(current_model, "_param_mask", None)
-                    param_mask_for_update = _match_mask_to_params(
-                        param_mask,
-                        distill_policy_state.params,
-                    )
-                    if use_parallel_update:
-                        parallel_param_mask = (
-                            jax.device_put_replicated(
-                                param_mask_for_update,
-                                jax.local_devices()[:num_update_devices],
-                            )
-                            if param_mask_for_update is not None
-                            else None
-                        )
-                    warmup_switched = True
-
-                # start_tmp = time.time()
-                if use_parallel_update:
-                    sharded_batch = shard_batch(batch)
-                    if parallel_param_mask is not None:
-                        parallel_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked_pmap(
-                            parallel_policy_state,
-                            sharded_batch,
-                            parallel_param_mask,
-                        )
-                    else:
-                        parallel_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_unmasked_pmap(
-                            parallel_policy_state,
-                            sharded_batch,
-                        )
-                    loss = jax.device_get(loss[0])
-                    aux_info = jax.tree_util.tree_map(first_device_value, aux_info)
-                    expert_assign = jax.device_get(expert_assign[0])
-                    expert_weight = jax.device_get(expert_weight[0])
-                elif param_mask_for_update is not None:
-                    distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked(
-                        distill_policy_state,
-                        batch,
-                        param_mask_for_update,
+                    print(
+                        "\033[1;33m[CPD train] Warmup finished; freezing router only.\033[0m"
                     )
                 else:
-                    distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_unmasked(
-                        distill_policy_state,
-                        batch,
+                    current_model = current_model.freeze_params(type="unfreeze")
+                    print(
+                        "\033[1;33m[CPD train] Warmup finished; unfreezing all parameters.\033[0m"
                     )
-                # if epoch == 0:
-                #     print(f"[Sequpdate] Step {i+1}/{step_per_epoch} took {time.time() - start_tmp:.4f} seconds.")
+                param_mask = getattr(current_model, "_param_mask", None)
+                param_mask_for_update = _match_mask_to_params(
+                    param_mask,
+                    distill_policy_state.params,
+                )
+                warmup_switched = True
 
-                if self.moe_vis:
-                    self.log_expert_usage(
-                        expert_assign,
-                        expert_weight,
-                        self.stats['step'],
-                        wandb_enabled,
-                    )
+            if param_mask_for_update is not None:
+                distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked(
+                    distill_policy_state,
+                    batch,
+                    param_mask_for_update,
+                )
+            else:
+                distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_unmasked(
+                    distill_policy_state,
+                    batch,
+                )
 
-                self.stats['step'] += 1
-                self.stats['round_step'] += 1
-                self.stats['dropout_key'] = new_dropout_key
-                update_steps_done += 1
-                epoch_steps += 1
-                
-                batch_raw = 0.0
-                batch_gating_reg = 0.0
-                if self.distill_loss == "KL":
-                    batch_raw = aux_info.get("losses/distill_kl_loss", 0)  # 从 distill_loss_fn aux
-                elif self.distill_loss == "RegKL":
-                    batch_raw = aux_info.get("losses/distill_kl_loss", 0)
-                    batch_reg = aux_info.get("losses/reg_kl_loss", 0)
-                    epoch_reg += batch_reg
-                elif self.distill_loss == "MSE" or self.distill_loss == "pureMSE" or self.distill_loss == "weightedMSE":
-                    batch_raw = aux_info.get("losses/distill_mse_loss", 0)
-                elif self.distill_loss == "gatingRegMSE":
-                    batch_raw = aux_info.get("losses/distill_mse_loss", 0)
-                    batch_gating_reg = aux_info.get("losses/gating_reg_loss", 0)
-                    epoch_reg += batch_gating_reg
-                # batch_aux = aux_info.get("losses/aux_loss", 0)
-                # batch_ewc = aux_info.get("losses/ewc_penalty", 0)
-                # epoch_raw += batch_raw; epoch_aux += batch_aux; epoch_ewc += batch_ewc
+            if self.moe_vis:
+                self.log_expert_usage(
+                    expert_assign,
+                    expert_weight,
+                    self.stats['step'],
+                    wandb_enabled,
+                )
 
-                if self.stats['step'] % max(1, log_frequency) == 0:
-                    loss_logs = {
-                        k: v for k, v in aux_info.items() if k.startswith("losses/")
-                    }
-                    if wandb_enabled:
-                        wandb.log(loss_logs, step=self.stats['step'])
-                    mse_loss = aux_info.get("losses/distill_mse_loss")
-                    if (
-                        mse_loss is not None
-                        and plateau_threshold > 0
-                        and not plateau_applied
-                    ):
-                        mse_loss_float = float(jax.device_get(mse_loss))
-                        if last_logged_mse_loss is not None:
-                            mse_delta = abs(last_logged_mse_loss - mse_loss_float)
-                            if mse_delta < plateau_threshold:
-                                plateau_count += 1
-                            else:
-                                plateau_count = 0
-                            if plateau_count >= max(1, plateau_patience):
-                                print(
-                                    "\033[1;33m[CPD train] Loss plateau reached; "
-                                    "freezing gates and reducing expert/shared LR scale.\033[0m"
-                                )
-                                param_mask = self.build_mask_for_plateau(
-                                    state_for_eval().params,
-                                    scale=plateau_scale,
-                                )
-                                param_mask_for_update = _match_mask_to_params(
-                                    param_mask,
-                                    state_for_eval().params,
-                                )
-                                if use_parallel_update:
-                                    parallel_param_mask = jax.device_put_replicated(
-                                        param_mask_for_update,
-                                        jax.local_devices()[:num_update_devices],
-                                    )
-                                plateau_applied = True
-                        last_logged_mse_loss = mse_loss_float
+            self.stats['step'] += 1
+            self.stats['round_step'] += 1
+            self.stats['dropout_key'] = new_dropout_key
+            update_steps_done += 1
+            recent_losses.append(loss)
 
+            if self.stats['step'] % max(1, log_frequency) == 0:
+                elapsed = time.time() - train_start_time
+                sps = update_steps_done / max(elapsed, 1e-6)
+                mean_recent_loss = float(jax.device_get(jnp.mean(jnp.asarray(recent_losses))))
+                recent_losses = []
+                loss_logs = {
+                    k: v for k, v in aux_info.items() if k.startswith("losses/")
+                }
+                loss_logs["distill/loss"] = mean_recent_loss
+                loss_logs["charts/SPS"] = sps
+                logs["distill/loss"].append(mean_recent_loss)
+                print(
+                    f"[CPD train] update_step={update_steps_done}/{total_update_steps}, "
+                    f"global_step={self.stats['step']}, loss={mean_recent_loss:.6f}, "
+                    f"updates/s={sps:.2f}"
+                )
+                if wandb_enabled:
+                    wandb.log(loss_logs, step=self.stats['step'])
+                mse_loss = aux_info.get("losses/distill_mse_loss")
                 if (
-                    eval_fn is not None
-                    and eval_frequency > 0
-                    and update_steps_done % eval_frequency == 0
+                    mse_loss is not None
+                    and plateau_threshold > 0
+                    and not plateau_applied
                 ):
-                    run_eval_and_checkpoint(state_for_eval(), key, param_mask)
+                    mse_loss_float = float(jax.device_get(mse_loss))
+                    if last_logged_mse_loss is not None:
+                        mse_delta = abs(last_logged_mse_loss - mse_loss_float)
+                        if mse_delta < plateau_threshold:
+                            plateau_count += 1
+                        else:
+                            plateau_count = 0
+                        if plateau_count >= max(1, plateau_patience):
+                            print(
+                                "\033[1;33m[CPD train] Loss plateau reached; "
+                                "freezing gates and reducing expert/shared LR scale.\033[0m"
+                            )
+                            param_mask = self.build_mask_for_plateau(
+                                state_for_eval().params,
+                                scale=plateau_scale,
+                            )
+                            param_mask_for_update = _match_mask_to_params(
+                                param_mask,
+                                state_for_eval().params,
+                            )
+                            plateau_applied = True
+                    last_logged_mse_loss = mse_loss_float
 
-                epoch_loss += loss.item()
-                for k, v in aux_info.items():
-                    logs[k].append(v)
+            if (
+                eval_fn is not None
+                and eval_frequency > 0
+                and update_steps_done % eval_frequency == 0
+            ):
+                run_eval_and_checkpoint(state_for_eval(), key, param_mask)
 
-            if epoch_steps > 0:
-                avg_loss = epoch_loss / epoch_steps
-                logs["distill/loss"].append(avg_loss)
+            for k, v in aux_info.items():
+                logs[k].append(v)
 
-            if max_update_steps is not None and update_steps_done >= max_update_steps:
-                break
-
-
-            # epoch_avg_loss = epoch_raw / max(1, len(shuffled_starts) // batch_size)
-            # epoch_avg_aux = epoch_aux / max(1, len(shuffled_starts) // batch_size)
-            # epoch_avg_ewc = epoch_ewc / max(1, len(shuffled_starts) // batch_size)
-            
-            # log_str = f"[Epoch {epoch + 1}] {self.distill_loss}: {epoch_avg_loss:.6f}, Aux: {epoch_avg_aux:.6f}, EWC: {epoch_avg_ewc:.6f}"
-            
-            # if self.distill_loss == "RegKL":
-            #     epoch_avg_reg = epoch_reg / max(1, len(shuffled_starts) // batch_size)
-            #     log_str += f", KL_Reg_loss: {epoch_avg_reg:.6f}"
-            # elif self.distill_loss == "gatingRegMSE":
-            #     epoch_avg_reg = epoch_reg / max(1, len(shuffled_starts) // batch_size)
-            #     log_str += f", GatingReg: {epoch_avg_reg:.6f}"
-            
-            # print(log_str)
-
-            # if (epoch + 1) % max(1, self.distill_epoch // 10) == 0:
-                # print(f"Distillation Epoch {epoch + 1}/{self.distill_epoch}, Loss: {avg_loss:.6f}")
+        if recent_losses:
+            logs["distill/loss"].append(
+                float(jax.device_get(jnp.mean(jnp.asarray(recent_losses))))
+            )
 
 
         final_policy_state = state_for_eval()
@@ -1576,9 +1190,9 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         run_eval_and_checkpoint(final_policy_state, key, param_mask)
 
         # 8. 准备最终的日志
-        final_logs = { "distill/loss": logs["distill/loss"][-1] }
+        final_logs = {"distill/loss": logs["distill/loss"][-1] if logs["distill/loss"] else 0.0}
         # print(final_logs)
-        print("[Total",self.distill_epoch,"epoches]", final_logs)
+        print(f"[CPD train] Finished {update_steps_done} update steps.", final_logs)
         return updated_self, final_logs
 
 
@@ -1614,98 +1228,6 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             log_data[f"experts/layer_{layer_idx}/dead_count"] = int(np.sum(counts == 0))
         wandb.log(log_data, step=step)
 
-    # def log_expert_usage(self, expert_ids, expert_weights, task_ids, step):
-    #     """
-    #     方法主要绘制两种图像：
-    #     一种散点图对每步存入数据，每 upload_frequency 步上传一次并清空历史数据；
-    #     一种热力图仅记录每 n 步的数据，并在每 n * m 步上传一次。
-    #     """
-    #     # print(f"\033[1;40;33m[CPD] Log expert usage at step {step}\033[0m")
-    #     n = 1000 # 多少step记录一次
-    #     m = 8 # 多少次记录，上传一次
-    #     upload_frequency = n * m * 2
-    #     is_record_step = (step % n == 0)
-
-    #     # expert_ids shape: (num_layers, batch, seq_len, topk)
-    #     num_layers = len(expert_ids)
-    #     num_experts = self.num_experts
-    #     topk = expert_ids.shape[-1]
-    #     task_ids_np = np.asarray(task_ids)  # 提前转numpy，一次性
-    #     unique_tasks = np.unique(task_ids_np)  # 提前计算 unique，一次性（即使非record，也用于history）
-    #     # print(unique_tasks)
-
-    #     for layer in range(num_layers):
-    #         layer_ids = np.asarray(expert_ids[layer])  # (batch, seq_len, topk) 只转一次 per layer
-    #         layer_weights = np.asarray(expert_weights[layer])  # 同上
-    #         seq_len_expert = layer_ids.shape[1]
-    #         seq_len_task = task_ids_np.shape[1]
-    #         if seq_len_expert == 2 * seq_len_task:
-    #             # "如果是二倍，就去0，2，4，6，8这些"
-    #             # (batch, 40, topk) -> (batch, 20, topk)
-    #             layer_ids = layer_ids[:, ::2] 
-    #             layer_weights = layer_weights[:, ::2]
-
-    #         # 只在需要时初始化 heatmap_data
-    #         heatmap_data = None
-    #         heatmap_task_labels = None
-    #         if is_record_step:
-    #             heatmap_data = [] # 收集专家使用率
-    #             heatmap_task_labels = [] # 收集任务ID
-
-    #         for task in unique_tasks:
-    #             task_mask = (task_ids_np == task)
-    #             task_expert_ids = layer_ids[task_mask]  # (num_pos, topk)
-    #             task_expert_weights = layer_weights[task_mask]  # (num_pos, topk)
-
-    #             num_pos = task_expert_ids.shape[0]
-    #             if num_pos == 0:
-    #                 continue
-
-    #             # 向量化：展平 ids 和 weights，然后 bincount with weights
-    #             ids_flat = task_expert_ids.flatten().astype(int)  # (num_pos * topk,)
-    #             weights_flat = task_expert_weights.flatten()  # (num_pos * topk,)
-    #             expert_usage = np.bincount(ids_flat, weights=weights_flat, minlength=num_experts)
-    #             # print(expert_usage.shape)
-    #             total_counts = num_pos  # sum of all weights should equal num_pos (since per pos sum topk=1)
-    #             if total_counts > 0:
-    #                 expert_usage /= total_counts
-                
-    #             if is_record_step:
-    #                 heatmap_data.append(expert_usage)
-    #                 heatmap_task_labels.append(task)
-
-    #         if step % (n*m)==0 and heatmap_data is not None:
-    #             # 转换数据: (num_experts, num_tasks)
-    #             task_expert_matrix = np.stack(heatmap_data, axis=1) 
-    #             print(task_expert_matrix.shape)
-    #             print(task_expert_matrix)
-    #             num_experts_hm, num_tasks_hm = task_expert_matrix.shape
-
-    #             # 绘制
-    #             fig, ax = plt.subplots(figsize=(max(8, num_tasks_hm * 0.8), 6))
-    #             cax = ax.imshow(task_expert_matrix, aspect='auto', cmap='viridis', vmin=0, vmax=1)
-                
-    #             # 设置标签
-    #             ax.set_xlabel("Task ID")
-    #             ax.set_ylabel("Expert ID")
-    #             ax.set_title(f"Layer {layer} - Expert/Task Usage (Step {step})")
-                
-    #             # 设置刻度
-    #             ax.set_xticks(np.arange(num_tasks_hm))
-    #             ax.set_xticklabels(heatmap_task_labels)
-    #             ax.set_yticks(np.arange(num_experts_hm))
-    #             ax.set_yticklabels(np.arange(num_experts_hm))
-                
-    #             # 添加颜色条
-    #             fig.colorbar(cax, ax=ax, label="Usage Probability")
-                
-    #             # 上传热力图
-    #             wandb.log({
-    #                 f"layer{layer}/task_expert_heatmap": wandb.Image(fig)
-    #             }, step=step)
-                
-    #             plt.close(fig)
-
     def expand_experts(self, num_experts_to_add: int) -> "CPD":
         """
         动态扩展 SeqTransformerPolicy 的专家数量，并迁移旧参数。
@@ -1729,11 +1251,6 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         dummy_obs = jnp.array(
             [env_config.observation_space.sample() for _ in range(self.num_tasks)]
         )
-        dummy_action = jnp.array(
-            [env_config.action_space.sample() for _ in range(self.num_tasks)]
-        )
-        if self.use_action:
-            dummy_obs = jnp.concatenate([dummy_obs, dummy_action], axis=-1)
         if self.use_te:
             dummy_obs = jnp.concatenate([dummy_obs, jnp.zeros((self.num_tasks, config.te_len))], axis=-1)
         if self.use_task_one_hot:
@@ -1765,7 +1282,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             action_dim=env_config.action_space.shape[0],
             config=new_config.policy_config,
             hidden_dim=new_config.hidden_size,
-            seq_len=new_config.seq_len,
+            seq_len=CPD_SEQ_LEN,
         )
         # 获取新参数形状 (包含新专家的随机初始化)
         new_params = new_policy_net.init(init_key, dummy_obs)
@@ -2195,13 +1712,15 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         """
         import math
         # 抽取必要信息
-        observations = dataset['observations']  # shape (N, seq_len, feat?) or (N, 1, seq_len, feat) 根据你的数据格式而定
-        # 在你的代码中Sequpdate一开始做了 obs_batch = jnp.squeeze(obs_batch, axis=2)
-        # 这里假设 observations 的形状是 (N, seq_len, feat) 或 (N, seq_len, feat)
-        task_ids = np.array(dataset.get('task_id'))  # int array len N, 索引到任务列表
+        raw_observations = np.asarray(dataset['observations'])
+        observations = raw_observations.reshape((-1, raw_observations.shape[-1]))
+        task_ids = np.asarray(dataset.get('task_id')).reshape(-1)
+        if task_ids.size != observations.shape[0] and task_ids.size > 0:
+            repeat = max(1, observations.shape[0] // task_ids.size)
+            task_ids = np.repeat(task_ids, repeat)[:observations.shape[0]]
         N = observations.shape[0]
         # 先用一个小 batch 获取 num_layers/num_experts
-        sample_obs = jnp.asarray(np.squeeze(observations[:min(batch_size, N)], axis=1)) if observations.ndim==4 else jnp.asarray(observations[:min(batch_size, N)])
+        sample_obs = jnp.asarray(observations[:min(batch_size, N)])
         # 调用 apply_fn 获取 aux_info
         _, aux = self.policy.apply_fn(self.policy.params, sample_obs, deterministic=True)
         if aux is None or 'expert_assignments' not in aux or 'expert_weights' not in aux:
@@ -2227,11 +1746,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         for start in range(0, N, batch_size):
             end = min(N, start + batch_size)
             batch_obs = observations[start:end]
-            # squeeze if needed to match model input shape used in Sequpdate
-            if batch_obs.ndim == 4 and batch_obs.shape[1] == 1:
-                batch_obs_in = jnp.asarray(np.squeeze(batch_obs, axis=1))
-            else:
-                batch_obs_in = jnp.asarray(batch_obs)
+            batch_obs_in = jnp.asarray(batch_obs)
 
             _, aux = self.policy.apply_fn(self.policy.params, batch_obs_in, deterministic=True)
             expert_assign_b = np.array(aux['expert_assignments'])  # (L, B, S, K)

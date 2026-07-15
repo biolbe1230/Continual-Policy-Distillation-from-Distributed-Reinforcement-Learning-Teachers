@@ -8,11 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 import tyro
 
-from metaworld_algorithms.config.networks import ContinuousActionPolicyConfig,TaskEmbedderConfig
-from metaworld_algorithms.config.nn import VanillaNetworkConfig, SwitchTransformerBlockConfig, DT_BlockConfig
-from metaworld_algorithms.config.networks import DistillTransformerPolicyConfig, ContinuousActionPolicyConfig, SeqTransformerPolicyConfig, ContextTransformerConfig, DecisionTransformerConfig
+from metaworld_algorithms.config.networks import (
+    ContinuousActionPolicyConfig,
+    SeqTransformerPolicyConfig,
+    TaskEmbedderConfig,
+)
+from metaworld_algorithms.config.nn import VanillaNetworkConfig, SwitchTransformerBlockConfig
 from metaworld_algorithms.config.optim import OptimizerConfig
-from metaworld_algorithms.config.rl import OnPolicyTrainingConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import WorkerPPOConfig
 from metaworld_algorithms.train_student import Run
@@ -81,11 +83,7 @@ def main() -> None:
             ),
             hidden_size=256,
             distill_num_epochs=3,
-            # Context-1 baseline: the policy receives only the current state.
-            seq_len=1,
             test_envs=40,
-            use_action =False,
-            use_demo = False,
             use_te = False,
             te_len=128,
             use_task_one_hot=False,
@@ -123,16 +121,16 @@ def main() -> None:
         teacher_configs=worker_configs,
         load_pretrained=False,
         load_cm_path="first_stage_cm",
-        distill_batch_size=256,
-        distill_total_steps=6000,
+        distill_batch_size=1024,
+        distill_total_steps=12000,
         log_frequency=100,
-        eval_frequency=500,
-        eval_num_episodes=20,
+        eval_frequency=2000,
+        eval_num_episodes=10,
         num_steps=60000,
         # replay params
         use_replay=True,
         replay_ratio=0.05,
-        replay_merge_ratio=1.0,
+        replay_merge_ratio=0.25,
         # expand params
         use_expand=False,
         num_experts_to_add=2,

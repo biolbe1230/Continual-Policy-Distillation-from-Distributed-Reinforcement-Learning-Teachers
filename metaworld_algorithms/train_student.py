@@ -637,6 +637,42 @@ class Run:
             f"merged={len(merged['observations'])}"
         )
         return merged
+
+    def _get_replay_buffer_dir(self) -> pathlib.Path:
+        return self._get_data_dir() / "replay_buffer"
+
+    def _save_replay_buffer(
+        self,
+        replay_buffer: dict[str, dict[str, Array]],
+    ) -> None:
+        replay_dir = self._get_replay_buffer_dir()
+        replay_dir.mkdir(parents=True, exist_ok=True)
+        for task_name, task_dataset in replay_buffer.items():
+            save_path = replay_dir / f"{task_name}.npz"
+            np.savez_compressed(
+                save_path,
+                **{
+                    key: np.asarray(value)
+                    for key, value in task_dataset.items()
+                },
+            )
+        print(f"[Replay] Saved {len(replay_buffer)} task replay file(s) to {replay_dir}")
+
+    def _load_replay_buffer(self) -> dict[str, dict[str, Array]]:
+        replay_dir = self._get_replay_buffer_dir()
+        if not replay_dir.exists():
+            return {}
+
+        replay_buffer: dict[str, dict[str, Array]] = {}
+        for replay_file in sorted(replay_dir.glob("*.npz")):
+            with np.load(replay_file) as data:
+                replay_buffer[replay_file.stem] = {
+                    key: jnp.asarray(data[key])
+                    for key in data.files
+                }
+        if replay_buffer:
+            print(f"[Replay] Loaded {len(replay_buffer)} task replay file(s) from {replay_dir}")
+        return replay_buffer
     
     def get_num_to_expand(self) -> int:
         return self.num_experts_to_add
@@ -712,7 +748,7 @@ class Run:
         mean_success_rate, _, mean_success_per_task = env_config.evaluate(
             env,
             eval_model,
-            num_episodes=self.eval_num_episodes if num_episodes is None else num_episodes,
+            num_episodes=num_episodes,
         )
         env.close()
         if self._wandb_enabled:
@@ -767,20 +803,31 @@ class Run:
         baseline_success: dict[str, float],
         stage_idx: int,
     ) -> tuple[float, dict[str, float]]:
-        current_mean, current_per_task = self._evaluate_model_on_tasks(
+        _, per_task = self._evaluate_model_on_tasks(
             model,
-            current_tasks,
-            seed=self.seed + 1000 + stage_idx,
+            trained_tasks,
+            seed=self.seed + stage_idx,
+            num_episodes=self.eval_num_episodes
         )
         previous_tasks = trained_tasks[:-len(current_tasks)] if current_tasks else trained_tasks
-        prev_mean = 0.0
-        prev_per_task = {}
-        if previous_tasks:
-            prev_mean, prev_per_task = self._evaluate_model_on_tasks(
-                model,
-                previous_tasks,
-                seed=self.seed + 2000 + stage_idx,
-            )
+        current_per_task = {
+            task: float(per_task.get(task, 0.0))
+            for task in current_tasks
+        }
+        prev_per_task = {
+            task: float(per_task.get(task, 0.0))
+            for task in previous_tasks
+        }
+        current_mean = (
+            float(np.mean(list(current_per_task.values())))
+            if current_per_task
+            else 0.0
+        )
+        prev_mean = (
+            float(np.mean(list(prev_per_task.values())))
+            if prev_per_task
+            else 0.0
+        )
 
         current_baseline = [
             float(baseline_success.get(task, 0.0)) for task in current_tasks
@@ -815,7 +862,8 @@ class Run:
         _, per_task = self._evaluate_model_on_tasks(
             self.central_model,
             all_tasks,
-            seed=self.seed + 3000 + stage_idx,
+            seed=self.seed + stage_idx,
+            num_episodes=self.eval_num_episodes
         )
         untrained_tasks = [task for task in all_tasks if task not in trained_tasks]
         current_task_set = set(current_tasks)
@@ -959,7 +1007,11 @@ class Run:
             sample_env_names[i:i + group_size]
             for i in range(0, len(sample_env_names), group_size)
         ]
-        accumulated_replay_buffer = {}
+        accumulated_replay_buffer = (
+            self._load_replay_buffer()
+            if self.use_replay
+            else {}
+        )
         add_experts_meta = []
 
 
@@ -1123,6 +1175,8 @@ class Run:
                 train_config,
                 envs=None,
                 env_config=self.env,
+                seed=self.seed,
+                track=self._wandb_enabled,
                 distillation_dataset=merged_training_dataset,
                 learning_rate=self.central_algorithm_config.learning_rate,
                 batch_size=self.distill_batch_size,
@@ -1144,7 +1198,6 @@ class Run:
                 warmup_step=0,
                 post_warmup_freeze="gating",
                 old_num_experts=None,
-                wandb_enabled=self._wandb_enabled,
             )
             if best_stage_score < 0:
                 score, eval_logs = eval_stage(self.central_model)
@@ -1161,6 +1214,7 @@ class Run:
             # NOTE: 使用累积重放缓冲区
             if self.use_replay:
                 accumulated_replay_buffer.update(replay_buffer_current_stage)
+                self._save_replay_buffer(accumulated_replay_buffer)
                 print(f"Accumulated replay buffer size: {len(accumulated_replay_buffer)}")
 
             # NOTE：加载当前阶段最佳模型以用于下一阶段
@@ -1170,7 +1224,8 @@ class Run:
             _, current_best_success = self._evaluate_model_on_tasks(
                 self.central_model,
                 sorted_env_names,
-                seed=self.seed + 2500 + stage_idx,
+                seed=self.seed + stage_idx,
+                num_episodes=self.eval_num_episodes
             )
             stage_best_task_success.update(current_best_success)
             stages_meta["stage_best_task_success"] = stage_best_task_success

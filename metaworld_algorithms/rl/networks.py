@@ -677,8 +677,11 @@ class SeqTransformerPolicy(nn.Module):
     def __call__(self, x: jax.Array, deterministic: bool = True) -> Tuple[distrax.Distribution, jax.Array]:
 
         """
-        x: shape (batch, seq_len, obs_dim)
+        x: shape (batch, obs_dim) or (batch, seq_len, obs_dim)
         """
+        if x.ndim == 2:
+            x = x[:, None, :]
+
         # (B, L, obs_dim) -> (B, L, hidden_dim)
         # print(f"[SeqTrans] input x shape: {x.shape}")
         x = self.embed(x)
