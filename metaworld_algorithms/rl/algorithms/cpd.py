@@ -15,6 +15,7 @@ import dataclasses
 from flax.core.frozen_dict import freeze, unfreeze
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jaxtyping import Array, Float
+from functools import partial
 import re
 import time
 import numpy as np
@@ -973,8 +974,82 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             state = state.apply_gradients(grads=grads)
             return state, loss, aux_info, aux_info["expert_assign"]
 
+        @partial(jax.pmap, axis_name="devices")
+        def distill_update_step_masked_pmap(
+            state: TrainState, batch: dict, mask: dict
+        ) -> tuple[TrainState, Float[Array, ""], dict]:
+            loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
+            (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
+            grads = jax.tree_util.tree_map(lambda g, m: g * m, grads, mask)
+            grads = jax.lax.pmean(grads, axis_name="devices")
+            loss = jax.lax.pmean(loss, axis_name="devices")
+            state = state.apply_gradients(grads=grads)
+            return state, loss, aux_info, aux_info["expert_assign"]
+
+        @partial(jax.pmap, axis_name="devices")
+        def distill_update_step_unmasked_pmap(
+            state: TrainState, batch: dict
+        ) -> tuple[TrainState, Float[Array, ""], dict]:
+            loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
+            (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
+            grads = jax.lax.pmean(grads, axis_name="devices")
+            loss = jax.lax.pmean(loss, axis_name="devices")
+            state = state.apply_gradients(grads=grads)
+            return state, loss, aux_info, aux_info["expert_assign"]
+
+        num_update_devices = min(jax.local_device_count(), 4)
+        use_parallel_update = num_update_devices > 1
+        update_devices = jax.local_devices()[:num_update_devices]
+        per_device_batch_size = batch_size
+        global_batch_size = batch_size * num_update_devices if use_parallel_update else batch_size
+        parallel_policy_state = None
+        parallel_param_mask = None
+        if use_parallel_update:
+            parallel_policy_state = jax.device_put_replicated(
+                distill_policy_state,
+                update_devices,
+            )
+            if param_mask_for_update is not None:
+                parallel_param_mask = jax.device_put_replicated(
+                    param_mask_for_update,
+                    update_devices,
+                )
+            print(
+                f"[CPD train] Using pmap on {num_update_devices} GPU(s): "
+                f"per_device_batch={per_device_batch_size}, global_batch={global_batch_size}"
+            )
+        else:
+            print(
+                f"[CPD train] Using single GPU/CPU jit update: batch_size={global_batch_size}"
+            )
+
+        def shard_batch(batch: dict) -> dict:
+            sharded = {}
+            for key, value in batch.items():
+                if value is None:
+                    sharded[key] = None
+                    continue
+                sharded[key] = value.reshape(
+                    (num_update_devices, per_device_batch_size, *value.shape[1:])
+                )
+            return sharded
+
+        def first_device_value(value):
+            try:
+                return value[0]
+            except (TypeError, IndexError):
+                return value
+
+        def unreplicate_tree(tree):
+            return jax.tree_util.tree_map(first_device_value, tree)
+
         def state_for_eval() -> TrainState:
-            return distill_policy_state
+            if parallel_policy_state is None:
+                return distill_policy_state
+            return distill_policy_state.replace(
+                params=unreplicate_tree(parallel_policy_state.params),
+                opt_state=unreplicate_tree(parallel_policy_state.opt_state),
+            )
 
         total_size = observations.shape[0]
         sample_envs = int(distillation_dataset["observations"].shape[1]) if distillation_dataset["observations"].ndim >= 3 else 1
@@ -997,6 +1072,9 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         train_start_time = time.time()
         recent_losses = []
         last_eval_update_step = -1
+        sample_time_accum = 0.0
+        update_time_accum = 0.0
+        log_window_updates = 0
 
         def run_eval_and_checkpoint(
             state: TrainState,
@@ -1029,12 +1107,14 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
 
         print(
             f"[CPD train] buffer_size={total_size}, sample_envs={sample_envs}, "
-            f"batch_size={batch_size}, update_steps={total_update_steps}"
+            f"per_device_batch={per_device_batch_size}, global_batch={global_batch_size}, "
+            f"update_steps={total_update_steps}"
         )
 
         for update_step in range(total_update_steps):
-            replace = total_size < batch_size
-            batch_indices = rng.choice(total_size, size=batch_size, replace=replace)
+            sample_start_time = time.time()
+            replace = total_size < global_batch_size
+            batch_indices = rng.choice(total_size, size=global_batch_size, replace=replace)
             batch_obs = observations[batch_indices]
             batch_means = teacher_means[batch_indices]
             batch_stds = teacher_stds[batch_indices]
@@ -1052,11 +1132,14 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 gating_scores = gating_buffer["gate_scores"]
                 gating_indices = rng.choice(
                     len(gating_obs),
-                    size=min(batch_size, len(gating_obs)),
-                    replace=len(gating_obs) < batch_size,
+                    size=min(global_batch_size, len(gating_obs)),
+                    replace=len(gating_obs) < global_batch_size,
                 )
                 batch["gating_obs"] = gating_obs[gating_indices]
                 batch["gating_targets"] = gating_scores[gating_indices]
+            if use_parallel_update:
+                batch = shard_batch(batch)
+            sample_time_accum += time.time() - sample_start_time
 
             if 'step' not in self.stats:
                 self.stats['step'] = 0
@@ -1068,8 +1151,9 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 and update_steps_done >= warmup_step
                 and old_num_experts is not None
             ):
+                current_state = state_for_eval()
                 current_model = self.replace(
-                    policy=self.policy.replace(params=distill_policy_state.params),
+                    policy=self.policy.replace(params=current_state.params),
                     key=key,
                 )
                 if post_warmup_freeze == "gating":
@@ -1088,21 +1172,50 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 param_mask = getattr(current_model, "_param_mask", None)
                 param_mask_for_update = _match_mask_to_params(
                     param_mask,
-                    distill_policy_state.params,
+                    current_state.params,
                 )
+                if use_parallel_update:
+                    parallel_param_mask = (
+                        jax.device_put_replicated(
+                            param_mask_for_update,
+                            update_devices,
+                        )
+                        if param_mask_for_update is not None
+                        else None
+                    )
                 warmup_switched = True
 
-            if param_mask_for_update is not None:
+            update_start_time = time.time()
+            if use_parallel_update:
+                if parallel_param_mask is not None:
+                    parallel_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked_pmap(
+                        parallel_policy_state,
+                        batch,
+                        parallel_param_mask,
+                    )
+                else:
+                    parallel_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_unmasked_pmap(
+                        parallel_policy_state,
+                        batch,
+                    )
+                loss = first_device_value(jax.block_until_ready(loss))
+                aux_info = jax.tree_util.tree_map(first_device_value, aux_info)
+                expert_assign = first_device_value(expert_assign)
+                expert_weight = first_device_value(expert_weight)
+            elif param_mask_for_update is not None:
                 distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked(
                     distill_policy_state,
                     batch,
                     param_mask_for_update,
                 )
+                loss = jax.block_until_ready(loss)
             else:
                 distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_unmasked(
                     distill_policy_state,
                     batch,
                 )
+                loss = jax.block_until_ready(loss)
+            update_time_accum += time.time() - update_start_time
 
             if self.moe_vis:
                 self.log_expert_usage(
@@ -1116,23 +1229,44 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             self.stats['round_step'] += 1
             self.stats['dropout_key'] = new_dropout_key
             update_steps_done += 1
+            log_window_updates += 1
             recent_losses.append(loss)
 
             if self.stats['step'] % max(1, log_frequency) == 0:
                 elapsed = time.time() - train_start_time
                 sps = update_steps_done / max(elapsed, 1e-6)
+                interval_sample_time = sample_time_accum
+                interval_update_time = update_time_accum
+                interval_updates = max(1, log_window_updates)
+                sample_ms = 1000.0 * interval_sample_time / interval_updates
+                update_ms = 1000.0 * interval_update_time / interval_updates
+                samples_per_second = (
+                    global_batch_size * interval_updates
+                    / max(interval_sample_time + interval_update_time, 1e-6)
+                )
                 mean_recent_loss = float(jax.device_get(jnp.mean(jnp.asarray(recent_losses))))
                 recent_losses = []
+                sample_time_accum = 0.0
+                update_time_accum = 0.0
+                log_window_updates = 0
                 loss_logs = {
                     k: v for k, v in aux_info.items() if k.startswith("losses/")
                 }
-                loss_logs["distill/loss"] = mean_recent_loss
+                loss_logs["losses/mean_recent_loss"] = mean_recent_loss
                 loss_logs["charts/SPS"] = sps
+                loss_logs["time/sample_seconds"] = interval_sample_time
+                loss_logs["time/update_seconds"] = interval_update_time
+                loss_logs["time/sample_ms_per_update"] = sample_ms
+                loss_logs["time/update_ms_per_update"] = update_ms
+                loss_logs["charts/samples_per_second"] = samples_per_second
+                loss_logs["charts/global_batch_size"] = global_batch_size
+                loss_logs["charts/num_update_devices"] = num_update_devices
                 logs["distill/loss"].append(mean_recent_loss)
                 print(
                     f"[CPD train] update_step={update_steps_done}/{total_update_steps}, "
                     f"global_step={self.stats['step']}, loss={mean_recent_loss:.6f}, "
-                    f"updates/s={sps:.2f}"
+                    f"updates/s={sps:.2f}, sample_ms={sample_ms:.2f}, "
+                    f"update_ms={update_ms:.2f}, samples/s={samples_per_second:.1f}"
                 )
                 if wandb_enabled:
                     wandb.log(loss_logs, step=self.stats['step'])
@@ -1162,6 +1296,15 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                                 param_mask,
                                 state_for_eval().params,
                             )
+                            if use_parallel_update:
+                                parallel_param_mask = (
+                                    jax.device_put_replicated(
+                                        param_mask_for_update,
+                                        update_devices,
+                                    )
+                                    if param_mask_for_update is not None
+                                    else None
+                                )
                             plateau_applied = True
                     last_logged_mse_loss = mse_loss_float
 

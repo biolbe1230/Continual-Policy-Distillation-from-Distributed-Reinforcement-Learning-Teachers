@@ -16,12 +16,12 @@ exec 2>&1
 #     --teacher_dir /data/models/hqj/metaworld/teachers \
 #     --track
 
-CUDA_VISIBLE_DEVICES=3 PYTHONWARNINGS="ignore::UserWarning" \
+CUDA_VISIBLE_DEVICES=1,2 PYTHONWARNINGS="ignore::UserWarning" \
 python examples/long_cpd/train_central_model.py \
     --wandb_project cpd_metaworld \
     --wandb_entity CPD-VLA\
     --seed 42 \
-    --run_name mt40_3 \
+    --run_name mt40_1 \
     --data_dir ${root_dir} \
     --teacher_dir /data/models/hqj/metaworld/teachers \
     --te_dir ${root_dir}/mt50_te_by_teacher \

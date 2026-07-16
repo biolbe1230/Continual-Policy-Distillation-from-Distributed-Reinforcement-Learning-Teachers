@@ -1220,6 +1220,7 @@ class Run:
             # NOTE：加载当前阶段最佳模型以用于下一阶段
             # Load Best Model for Next Stage (Disabled for independent stages)
             print(f"\n=== Loading Best Model from Stage {stage_idx+1} ===")
+            eval_start = time.time()
             self._load_params(f"stage_{stage_idx+1}_best_ckpt")
             _, current_best_success = self._evaluate_model_on_tasks(
                 self.central_model,
@@ -1227,6 +1228,8 @@ class Run:
                 seed=self.seed + stage_idx,
                 num_episodes=self.eval_num_episodes
             )
+            print(f"Stage {stage_idx+1} load best ckpt and evaluation use {time.time() - eval_start:.2f}s")
+
             stage_best_task_success.update(current_best_success)
             stages_meta["stage_best_task_success"] = stage_best_task_success
             stages_meta["num_experts"][f"stage{stage_idx+1}"] = self.central_model.num_experts
