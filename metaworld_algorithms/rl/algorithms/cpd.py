@@ -547,10 +547,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         teacher_stds = distillation_dataset["action_stds"]
 
         def flatten_samples(array: Array) -> Array:
-            array = jnp.asarray(array)
+            array = np.asarray(jax.device_get(array))
             if array.ndim <= 2:
                 return array
-            return jnp.reshape(array, (-1, array.shape[-1]))
+            return np.reshape(array, (-1, array.shape[-1]))
 
         observations = flatten_samples(observations)
         teacher_means = flatten_samples(teacher_means)
@@ -1034,6 +1034,34 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 )
             return sharded
 
+        def block_until_ready_tree(tree):
+            def block(value):
+                if value is None:
+                    return None
+                if hasattr(value, "block_until_ready"):
+                    return value.block_until_ready()
+                return value
+
+            return jax.tree_util.tree_map(block, tree)
+
+        def put_batch_on_devices(batch: dict) -> dict:
+            if use_parallel_update:
+                return {
+                    key: (
+                        None
+                        if value is None
+                        else jax.device_put_sharded(
+                            [value[i] for i in range(num_update_devices)],
+                            update_devices,
+                        )
+                    )
+                    for key, value in batch.items()
+                }
+            return {
+                key: None if value is None else jax.device_put(value, update_devices[0])
+                for key, value in batch.items()
+            }
+
         def first_device_value(value):
             try:
                 return value[0]
@@ -1073,6 +1101,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         recent_losses = []
         last_eval_update_step = -1
         sample_time_accum = 0.0
+        transfer_time_accum = 0.0
         update_time_accum = 0.0
         log_window_updates = 0
 
@@ -1140,6 +1169,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             if use_parallel_update:
                 batch = shard_batch(batch)
             sample_time_accum += time.time() - sample_start_time
+
+            transfer_start_time = time.time()
+            batch = put_batch_on_devices(batch)
+            block_until_ready_tree(batch)
+            transfer_time_accum += time.time() - transfer_start_time
 
             if 'step' not in self.stats:
                 self.stats['step'] = 0
@@ -1236,17 +1270,12 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 elapsed = time.time() - train_start_time
                 sps = update_steps_done / max(elapsed, 1e-6)
                 interval_sample_time = sample_time_accum
+                interval_transfer_time = transfer_time_accum
                 interval_update_time = update_time_accum
-                interval_updates = max(1, log_window_updates)
-                sample_ms = 1000.0 * interval_sample_time / interval_updates
-                update_ms = 1000.0 * interval_update_time / interval_updates
-                samples_per_second = (
-                    global_batch_size * interval_updates
-                    / max(interval_sample_time + interval_update_time, 1e-6)
-                )
                 mean_recent_loss = float(jax.device_get(jnp.mean(jnp.asarray(recent_losses))))
                 recent_losses = []
                 sample_time_accum = 0.0
+                transfer_time_accum = 0.0
                 update_time_accum = 0.0
                 log_window_updates = 0
                 loss_logs = {
@@ -1255,18 +1284,16 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 loss_logs["losses/mean_recent_loss"] = mean_recent_loss
                 loss_logs["charts/SPS"] = sps
                 loss_logs["time/sample_seconds"] = interval_sample_time
+                loss_logs["time/transfer_seconds"] = interval_transfer_time
                 loss_logs["time/update_seconds"] = interval_update_time
-                loss_logs["time/sample_ms_per_update"] = sample_ms
-                loss_logs["time/update_ms_per_update"] = update_ms
-                loss_logs["charts/samples_per_second"] = samples_per_second
                 loss_logs["charts/global_batch_size"] = global_batch_size
                 loss_logs["charts/num_update_devices"] = num_update_devices
                 logs["distill/loss"].append(mean_recent_loss)
                 print(
                     f"[CPD train] update_step={update_steps_done}/{total_update_steps}, "
                     f"global_step={self.stats['step']}, loss={mean_recent_loss:.6f}, "
-                    f"updates/s={sps:.2f}, sample_ms={sample_ms:.2f}, "
-                    f"update_ms={update_ms:.2f}, samples/s={samples_per_second:.1f}"
+                    f"updates/s={sps:.2f}, sample={interval_sample_time:.3f}s, "
+                    f"transfer={interval_transfer_time:.3f}s, update={interval_update_time:.3f}s"
                 )
                 if wandb_enabled:
                     wandb.log(loss_logs, step=self.stats['step'])
