@@ -1414,12 +1414,17 @@ class Run:
 
         success_matrix_path = self._get_data_dir() / "success_matrix.npy"
         ratio_matrix_path = self._get_data_dir() / "ratio_matrix.npy"
+        test_meta_path = self._get_data_dir() / "test_eval_meta.json"
+        test_meta = {}
+        if test_meta_path.exists():
+            with open(test_meta_path, "r") as f:
+                test_meta = json.load(f)
         heatmap_raw = np.full((num_stages, num_stages), np.nan)
         heatmap_ratio = np.full((num_stages, num_stages), np.nan)
         if success_matrix_path.exists() and ratio_matrix_path.exists():
             saved_success = np.load(success_matrix_path)
             saved_ratio = np.load(ratio_matrix_path)
-            saved_eval_meta = stage_dict.get("test_eval", {})
+            saved_eval_meta = test_meta or stage_dict.get("test_eval", {})
             saved_stages = saved_eval_meta.get("available_stages")
             saved_num_episodes = saved_eval_meta.get("num_episodes")
             resume_metadata_matches = (
@@ -1452,7 +1457,7 @@ class Run:
                 for stage_id in available_stages
                 if np.all(np.isfinite(heatmap_raw[stage_to_matrix_idx[stage_id]]))
             ]
-            stage_dict["test_eval"] = {
+            test_meta = {
                 "available_stages": [int(stage_id) for stage_id in available_stages],
                 "completed_ckpt_stages": completed_ckpt_stages,
                 "num_episodes": int(num_episodes),
@@ -1460,8 +1465,8 @@ class Run:
                 "ratio_matrix": ratio_matrix_path.name,
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
             }
-            with open(stage_json, "w") as f:
-                json.dump(stage_dict, f, indent=4)
+            with open(test_meta_path, "w") as f:
+                json.dump(test_meta, f, indent=4)
 
         def apply_row_results(row_results: list[tuple[int, int, float, float]]) -> None:
             for ckpt_stage, eval_stage, avg_success, avg_ratio in row_results:
@@ -1667,63 +1672,87 @@ class Run:
                 ckpts[int(m.group(1))] = p
         ckpts = dict(sorted(ckpts.items()))
 
+        max_stage_count = len(TRAIN_ENV_LIST_40)
         available_stages = [
             stage_id
             for stage_id in sorted(ckpts)
-            if 1 <= stage_id <= len(TRAIN_ENV_LIST_40)
+            if 1 <= stage_id <= max_stage_count
         ]
         requested_stages = list(range(start_stage, end_stage + 1))
         missing_stages = [stage_id for stage_id in requested_stages if stage_id not in ckpts]
         if missing_stages:
             raise ValueError(f"Missing checkpoint(s) for stage(s): {missing_stages}")
-        if any(stage_id not in available_stages for stage_id in requested_stages):
+        if any(stage_id < 1 or stage_id > max_stage_count for stage_id in requested_stages):
             raise ValueError(
                 "Requested checkpoint stages must be within the first "
-                f"{len(TRAIN_ENV_LIST_40)} train stages."
+                f"{max_stage_count} train stages."
             )
 
         stage_to_matrix_idx = {
-            stage_id: matrix_idx
-            for matrix_idx, stage_id in enumerate(available_stages)
+            stage_id: stage_id - 1
+            for stage_id in range(1, max_stage_count + 1)
         }
         eval_tasks = list(TRAIN_ENV_LIST_40)
         results_path = self._get_data_dir() / "single_ckpt_all_tasks_success.npy"
-        success_matrix = np.full((len(available_stages), len(eval_tasks)), np.nan)
+        single_test_meta_path = self._get_data_dir() / "single_ckpt_all_tasks_test_meta.json"
+        success_matrix = np.full((max_stage_count, len(eval_tasks)), np.nan)
 
-        saved_meta = stage_dict.get("single_ckpt_all_tasks_test", {})
-        resume_metadata_matches = (
-            saved_meta.get("available_stages") == [int(stage_id) for stage_id in available_stages]
-            and saved_meta.get("tasks") == eval_tasks
-            and saved_meta.get("num_episodes") == int(num_episodes)
-        )
-        if results_path.exists() and resume_metadata_matches:
+        if single_test_meta_path.exists():
+            with open(single_test_meta_path, "r") as f:
+                saved_meta = json.load(f)
+        else:
+            saved_meta = stage_dict.get("single_ckpt_all_tasks_test", {})
+        saved_tasks = saved_meta.get("tasks")
+        if results_path.exists() and (saved_tasks is None or saved_tasks == eval_tasks):
             saved_matrix = np.load(results_path)
-            if saved_matrix.shape == success_matrix.shape:
-                success_matrix = saved_matrix
-                completed_rows = int(np.sum(np.all(np.isfinite(success_matrix), axis=1)))
+            if saved_matrix.ndim != 2:
+                raise ValueError(
+                    "Existing single-checkpoint matrix must be 2D, "
+                    f"got shape {saved_matrix.shape}."
+                )
+            rows_to_copy = min(saved_matrix.shape[0], success_matrix.shape[0])
+            cols_to_copy = min(saved_matrix.shape[1], success_matrix.shape[1])
+            success_matrix[:rows_to_copy, :cols_to_copy] = saved_matrix[
+                :rows_to_copy,
+                :cols_to_copy,
+            ]
+            completed_rows = [
+                stage_id
+                for stage_id in range(1, max_stage_count + 1)
+                if np.all(np.isfinite(success_matrix[stage_to_matrix_idx[stage_id]]))
+            ]
+            print(
+                f"Loaded existing single-checkpoint test matrix from {results_path.name}; "
+                f"shape {saved_matrix.shape} -> {success_matrix.shape}, "
+                f"completed stages={completed_rows}."
+            )
+            if saved_meta.get("num_episodes") not in (None, int(num_episodes)):
                 print(
-                    f"Loaded existing single-checkpoint test matrix; "
-                    f"{completed_rows}/{len(available_stages)} checkpoint rows complete."
+                    "[SingleCkptEval] Existing matrix was generated with "
+                    f"num_episodes={saved_meta.get('num_episodes')}, current "
+                    f"num_episodes={int(num_episodes)}; preserving existing rows."
+                )
+        elif results_path.exists():
+            if saved_tasks is not None:
+                print(
+                    "Existing single-checkpoint matrix task metadata does not match; "
+                    "starting from an empty cumulative matrix."
                 )
             else:
                 print(
-                    "Existing single-checkpoint matrix has incompatible shape; "
-                    "starting from scratch."
+                    "Existing single-checkpoint matrix metadata is missing tasks; "
+                    "starting from an empty cumulative matrix."
                 )
-        elif results_path.exists():
-            print(
-                "Existing single-checkpoint matrix metadata does not match; "
-                "starting from scratch."
-            )
 
         def save_single_ckpt_progress() -> None:
             np.save(results_path, success_matrix)
             completed_ckpt_stages = [
                 int(stage_id)
-                for stage_id in available_stages
+                for stage_id in range(1, max_stage_count + 1)
                 if np.all(np.isfinite(success_matrix[stage_to_matrix_idx[stage_id]]))
             ]
-            stage_dict["single_ckpt_all_tasks_test"] = {
+            single_test_meta = {
+                "matrix_stages": [int(stage_id) for stage_id in range(1, max_stage_count + 1)],
                 "available_stages": [int(stage_id) for stage_id in available_stages],
                 "completed_ckpt_stages": completed_ckpt_stages,
                 "tasks": eval_tasks,
@@ -1731,8 +1760,8 @@ class Run:
                 "success_matrix": results_path.name,
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
             }
-            with open(stage_json, "w") as f:
-                json.dump(stage_dict, f, indent=4)
+            with open(single_test_meta_path, "w") as f:
+                json.dump(single_test_meta, f, indent=4)
 
         jobs = []
         for ckpt_stage in requested_stages:
@@ -1801,15 +1830,18 @@ class Run:
                     apply_single_ckpt_result(future.result())
 
         save_single_ckpt_progress()
-        requested_rows_complete = all(
-            np.all(np.isfinite(success_matrix[stage_to_matrix_idx[stage_id]]))
-            for stage_id in requested_stages
-        )
-        if requested_rows_complete:
+        completed_plot_stages = [
+            stage_id
+            for stage_id in range(1, max_stage_count + 1)
+            if np.all(np.isfinite(success_matrix[stage_to_matrix_idx[stage_id]]))
+        ]
+        if completed_plot_stages:
+            plot_end_stage = max(completed_plot_stages)
+            plot_stages = list(range(1, plot_end_stage + 1))
             plot_data = success_matrix[
-                [stage_to_matrix_idx[stage_id] for stage_id in requested_stages]
+                [stage_to_matrix_idx[stage_id] for stage_id in plot_stages]
             ]
-            plt.figure(figsize=(18, max(4, 0.45 * len(requested_stages) + 3)))
+            plt.figure(figsize=(18, max(4, 0.45 * len(plot_stages) + 3)))
             sns.heatmap(
                 plot_data,
                 annot=False,
@@ -1817,12 +1849,15 @@ class Run:
                 vmin=0.0,
                 vmax=1.0,
                 xticklabels=False,
-                yticklabels=[str(stage_id) for stage_id in requested_stages],
+                yticklabels=[str(stage_id) for stage_id in plot_stages],
                 cbar_kws={"shrink": 0.8},
             )
             plt.xlabel("Task")
             plt.ylabel("Checkpoint Stage")
-            plt.title("Single Checkpoint Evaluation on TRAIN_ENV_LIST_40")
+            plt.title(
+                "Single Checkpoint Evaluation on TRAIN_ENV_LIST_40 "
+                f"(Stages 1-{plot_end_stage})"
+            )
             plt.tight_layout()
             plot_path = self._get_data_dir() / "single_ckpt_all_tasks_success_heatmap.png"
             plt.savefig(plot_path, dpi=300)
