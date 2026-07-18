@@ -61,7 +61,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--title",
         type=str,
-        default="CPD Evaluation Confusion Matrix",
+        default="offline-CPD: 40*1 tasks; replay: 0.05",
         help="Figure title.",
     )
     parser.add_argument(

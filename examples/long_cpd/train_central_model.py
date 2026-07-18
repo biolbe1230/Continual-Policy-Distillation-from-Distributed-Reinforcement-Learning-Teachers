@@ -122,9 +122,9 @@ def main() -> None:
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         distill_batch_size=1024,
-        distill_total_steps=12000,
+        distill_total_steps=6000,
         log_frequency=100,
-        eval_frequency=2000,
+        eval_frequency=1000,
         eval_num_episodes=10,
         num_steps=60000,
         # replay params
