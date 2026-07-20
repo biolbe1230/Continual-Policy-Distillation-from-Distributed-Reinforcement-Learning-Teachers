@@ -136,7 +136,7 @@ def main() -> None:
         log_frequency=200,
         eval_frequency=1000,
         eval_num_episodes=10,
-        num_steps=60000,
+        num_steps=40000,
         max_collect_devices=args.max_collect_devices,
         collect_workers_per_device=args.collect_workers_per_device,
         # replay(ER) config
