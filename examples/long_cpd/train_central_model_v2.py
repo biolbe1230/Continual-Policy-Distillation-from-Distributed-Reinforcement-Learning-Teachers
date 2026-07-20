@@ -131,12 +131,12 @@ def main() -> None:
         load_pretrained=False,
         load_cm_path="first_stage_cm",
         # training config
-        distill_batch_size=128,
-        distill_total_steps=100,
-        log_frequency=100,
+        distill_batch_size=1024,
+        distill_total_steps=6000,
+        log_frequency=200,
         eval_frequency=1000,
         eval_num_episodes=10,
-        num_steps=1000,
+        num_steps=60000,
         max_collect_devices=args.max_collect_devices,
         collect_workers_per_device=args.collect_workers_per_device,
         # replay(ER) config
