@@ -84,7 +84,7 @@ class SwitchGate(nn.Module):
         gate_scores = nn.softmax(x, axis=-1)
 
         # find top-1
-        top_k_value, top_k_indices = jax.lax.top_k(gate_scores, k=1)
+        top_k_value, top_k_indices = jax.lax.top_k(gate_scores, k=2)
 
         # Mask to enforce sparsity
         mask = jax.nn.one_hot(top_k_indices, self.num_experts, dtype=gate_scores.dtype)

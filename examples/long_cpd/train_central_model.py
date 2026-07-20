@@ -36,6 +36,11 @@ class Args:
     data_dir: Path = Path("./run_results")
     teacher_dir: Path = Path("/data/models/hqj/metaworld/teachers")
     te_dir: Path = Path("./run_results/mt50_te")
+    resume: bool = False
+    resume_stage: int | None = None
+    resume_load_cka_state: bool = True
+    max_collect_devices: int = 4
+    collect_workers_per_device: int = 2
 
 def main() -> None:
     args = tyro.cli(Args)
@@ -127,6 +132,8 @@ def main() -> None:
         eval_frequency=1000,
         eval_num_episodes=10,
         num_steps=60000,
+        max_collect_devices=args.max_collect_devices,
+        collect_workers_per_device=args.collect_workers_per_device,
         # replay params
         use_replay=True,
         replay_ratio=0.05,
@@ -139,6 +146,9 @@ def main() -> None:
         disable_param_freeze=True,
         plateau_threshold=1e-5,
         plateau_patience=3,
+        resume=args.resume,
+        resume_stage=args.resume_stage,
+        resume_load_cka_state=args.resume_load_cka_state,
     )
 
 

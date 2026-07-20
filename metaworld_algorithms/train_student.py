@@ -167,6 +167,13 @@ class Run:
     plateau_threshold: float = 1e-5
     plateau_patience: int = 3
     disable_param_freeze: bool = False
+    max_collect_devices: int = 1
+    collect_workers_per_device: int = 1
+
+    # Resume params
+    resume: bool = False
+    resume_stage: Optional[int] = None
+    resume_load_cka_state: bool = True
 
     # Replay params
     use_replay: bool = True
@@ -213,6 +220,12 @@ class Run:
 
     def _get_data_dir(self) -> pathlib.Path:
         return self.data_dir.absolute() / self.run_name
+
+    def _get_stage_meta_path(self) -> pathlib.Path:
+        return self._get_data_dir() / "stages_meta.json"
+
+    def _get_cka_state_dir(self) -> pathlib.Path:
+        return self._get_data_dir() / "cka_state"
     
     def _get_teacher_dir(self) -> pathlib.Path:
         return self.teacher_dir.absolute()
@@ -302,6 +315,7 @@ class Run:
         worker_id: int,
         onehot_vec: np.ndarray | None = None,
         device_id: int | None = None,
+        target_num_samples: int | None = None,
     ) -> tuple[dict, Algorithm]:
         """
         Collect teacher rollouts directly from the teacher policy distribution.
@@ -311,11 +325,20 @@ class Run:
         """
         data = defaultdict(list)
         obs, _ = envs.reset()
+        obs = np.asarray(obs)
+        num_envs = int(obs.shape[0]) if obs.ndim > 1 else 1
         if onehot_vec is not None and onehot_vec.ndim == 1:
             onehot_vec = onehot_vec.reshape(1, -1)
+        if onehot_vec is not None and onehot_vec.shape[0] == 1 and num_envs > 1:
+            onehot_vec = np.repeat(onehot_vec, num_envs, axis=0)
 
         current_agent = teacher_algorithm
-        timestep = 0
+        timestep = np.zeros((num_envs,), dtype=np.int32)
+        sample_limit = (
+            int(target_num_samples)
+            if target_num_samples is not None
+            else int(num_steps * num_envs)
+        )
         device = (
             jax.local_devices()[device_id]
             if device_id is not None and device_id < jax.local_device_count()
@@ -334,9 +357,9 @@ class Run:
                     obs,
                 )
                 action_jax = action_dist.sample(seed=action_key)
-                action_cpu = jax.device_get(action_jax)
-                action_mean = jax.device_get(action_dist.mode())
-                action_std = jax.device_get(action_dist.stddev())
+                action_cpu, action_mean, action_std = jax.device_get(
+                    (action_jax, action_dist.mode(), action_dist.stddev())
+                )
             else:
                 with jax.default_device(device):
                     obs_device = jax.device_put(obs, device)
@@ -345,12 +368,13 @@ class Run:
                         obs_device,
                     )
                     action_jax = action_dist.sample(seed=action_key)
-                    action_cpu = jax.device_get(action_jax)
-                    action_mean = jax.device_get(action_dist.mode())
-                    action_std = jax.device_get(action_dist.stddev())
+                    action_cpu, action_mean, action_std = jax.device_get(
+                        (action_jax, action_dist.mode(), action_dist.stddev())
+                    )
             current_agent = current_agent.replace(key=key)
 
             next_obs, reward, terminated, truncated, _ = envs.step(action_cpu)
+            next_obs = np.asarray(next_obs)
             done = np.logical_or(terminated, truncated)
 
             final_obs = obs
@@ -362,23 +386,29 @@ class Run:
             data["action_stds"].append(action_std)
             data["rewards"].append(reward)
             data["dones"].append(done)
-            data["timesteps"].append(timestep)
-            data["task_id"].append(worker_id)
+            data["timesteps"].append(timestep.copy())
+            data["task_id"].append(np.full((num_envs,), worker_id, dtype=np.int32))
 
             obs = next_obs
-            if done:
-                timestep = 0
-            else:
-                timestep += 1
+            timestep = np.where(done, 0, timestep + 1)
 
         final_data = {
-            "observations": jnp.stack(data["observations"]),
-            "action_means": jnp.stack(data["action_means"]),
-            "action_stds": jnp.stack(data["action_stds"]),
-            "rewards": jnp.stack(data["rewards"]),
-            "dones": jnp.stack(data["dones"]),
-            "timesteps": jnp.stack(data["timesteps"]),
-            "task_id": jnp.stack(data["task_id"]),
+            "observations": jnp.reshape(
+                jnp.stack(data["observations"]),
+                (-1, data["observations"][0].shape[-1]),
+            )[:sample_limit],
+            "action_means": jnp.reshape(
+                jnp.stack(data["action_means"]),
+                (-1, data["action_means"][0].shape[-1]),
+            )[:sample_limit],
+            "action_stds": jnp.reshape(
+                jnp.stack(data["action_stds"]),
+                (-1, data["action_stds"][0].shape[-1]),
+            )[:sample_limit],
+            "rewards": jnp.reshape(jnp.stack(data["rewards"]), (-1,))[:sample_limit],
+            "dones": jnp.reshape(jnp.stack(data["dones"]), (-1,))[:sample_limit],
+            "timesteps": jnp.reshape(jnp.stack(data["timesteps"]), (-1,))[:sample_limit],
+            "task_id": jnp.reshape(jnp.stack(data["task_id"]), (-1,))[:sample_limit],
         }
         return final_data, current_agent
 
@@ -389,60 +419,29 @@ class Run:
         num_steps: int,
         worker_id: int,
         num_devices: int,
+        workers_per_device: int = 1,
     ) -> tuple[dict, Algorithm]:
         num_devices = max(1, min(num_devices, jax.local_device_count()))
-        if num_devices <= 1:
-            env = env_config.spawn(seed=self.seed + worker_id)
-            if env.autoreset_mode != AutoresetMode.SAME_STEP:
-                env.autoreset_mode = AutoresetMode.SAME_STEP
-            try:
-                return self._collect_distillation_data(
-                    teacher_algorithm,
-                    env,
-                    num_steps=num_steps,
-                    worker_id=worker_id,
-                    device_id=0 if jax.local_device_count() else None,
-                )
-            finally:
-                env.close()
-
-        base_steps = num_steps // num_devices
-        shard_steps = [base_steps] * num_devices
-        for shard_idx in range(num_steps % num_devices):
-            shard_steps[shard_idx] += 1
-
-        def collect_shard(device_id: int, steps: int) -> dict:
-            shard_env = env_config.spawn(seed=self.seed + worker_id * 100 + device_id)
-            if shard_env.autoreset_mode != AutoresetMode.SAME_STEP:
-                shard_env.autoreset_mode = AutoresetMode.SAME_STEP
-            shard_key = jax.random.fold_in(teacher_algorithm.key, device_id)
-            shard_algorithm = teacher_algorithm.replace(key=shard_key)
-            try:
-                dataset, _ = self._collect_distillation_data(
-                    shard_algorithm,
-                    shard_env,
-                    num_steps=steps,
-                    worker_id=worker_id,
-                    device_id=device_id,
-                )
-                return dataset
-            finally:
-                shard_env.close()
-
-        shard_datasets = []
-        with ThreadPoolExecutor(max_workers=num_devices) as executor:
-            futures = [
-                executor.submit(collect_shard, device_id, steps)
-                for device_id, steps in enumerate(shard_steps)
-                if steps > 0
-            ]
-            for future in as_completed(futures):
-                shard_datasets.append(future.result())
-
-        merged = {
-            key: jnp.concatenate([dataset[key] for dataset in shard_datasets], axis=0)
-            for key in shard_datasets[0]
-        }
+        workers_per_device = max(1, int(workers_per_device))
+        num_envs = max(1, num_devices * workers_per_device)
+        vector_steps = int(np.ceil(num_steps / num_envs))
+        env = env_config.spawn(
+            seed=self.seed + worker_id,
+            num_envs=num_envs,
+        )
+        if env.autoreset_mode != AutoresetMode.SAME_STEP:
+            env.autoreset_mode = AutoresetMode.SAME_STEP
+        try:
+            merged, _ = self._collect_distillation_data(
+                teacher_algorithm,
+                env,
+                num_steps=vector_steps,
+                worker_id=worker_id,
+                device_id=0 if jax.local_device_count() else None,
+                target_num_samples=num_steps,
+            )
+        finally:
+            env.close()
         new_key = jax.random.fold_in(teacher_algorithm.key, num_steps)
         return merged, teacher_algorithm.replace(key=new_key)
 
@@ -479,10 +478,18 @@ class Run:
                     worker_env, num_steps=steps, worker_id=worker.worker_id, env_name = env_name
                 )
             else:
-                num_collect_devices = max(1, min(jax.local_device_count(), 4))
+                num_collect_devices = max(
+                    1,
+                    min(jax.local_device_count(), int(self.max_collect_devices)),
+                )
+                num_collect_shards = num_collect_devices * max(
+                    1,
+                    int(self.collect_workers_per_device),
+                )
                 print(
                     f"Collecting {steps} steps of distillation data from worker "
-                    f"{worker_id} using teacher policy on {num_collect_devices} device(s)..."
+                    f"{worker_id} using teacher policy on {num_collect_devices} "
+                    f"device(s), {num_collect_shards} env shard(s)..."
                 )
                 worker_env.close()
                 worker_env = None
@@ -492,6 +499,7 @@ class Run:
                     num_steps=steps,
                     worker_id=worker.worker_id,
                     num_devices=num_collect_devices,
+                    workers_per_device=self.collect_workers_per_device,
                 )
                 worker.algorithm = updated_algorithm
             end = time.time()
@@ -501,16 +509,23 @@ class Run:
 
             if getattr(self.central_algorithm_config, "use_task_one_hot", False):
                 task_vector = self.task_embed[env_name]
-                task_array = jnp.broadcast_to(
-                    task_vector[None, None, :],
-                    (
-                        distillation_dataset["observations"].shape[0],
-                        distillation_dataset["observations"].shape[1],
-                        task_vector.shape[0],
-                    ),
-                )
+                observations = distillation_dataset["observations"]
+                if observations.ndim == 2:
+                    task_array = jnp.broadcast_to(
+                        task_vector[None, :],
+                        (observations.shape[0], task_vector.shape[0]),
+                    )
+                else:
+                    task_array = jnp.broadcast_to(
+                        task_vector[None, None, :],
+                        (
+                            observations.shape[0],
+                            observations.shape[1],
+                            task_vector.shape[0],
+                        ),
+                    )
                 distillation_dataset["observations"] = jnp.concatenate(
-                    [distillation_dataset["observations"], task_array],
+                    [observations, task_array],
                     axis=-1,
                 )
 
@@ -604,25 +619,68 @@ class Run:
     def _merge_replay_before_update(
         self,
         current_dataset: dict[str, Array],
-        replay_buffer: dict[str, dict[str, Array]],
+        previous_tasks: list[str],
+        previous_task_success: dict[str, float] | None = None,
     ) -> dict[str, Array]:
-        """Merge current data with a sampled fraction of each task replay set."""
-        if not replay_buffer:
+        """Merge current data with replay under a current-data-sized budget.
+
+        ``replay_merge_ratio`` is interpreted as:
+
+            max_replay_samples = current_samples * replay_merge_ratio
+
+        Replay files are loaded lazily by task. If the available replay samples
+        exceed the budget, tasks with lower previous-stage success are sampled
+        first to prioritize recovery from forgetting.
+        """
+        if not previous_tasks:
             return current_dataset
         if not 0.0 < self.replay_merge_ratio <= 1.0:
             raise ValueError("replay_merge_ratio must be in (0, 1]")
 
+        current_size = int(current_dataset["observations"].shape[0])
+        replay_budget = int(current_size * self.replay_merge_ratio)
+        if replay_budget <= 0:
+            return current_dataset
+
+        previous_task_success = previous_task_success or {}
+        replay_dir = self._get_replay_buffer_dir()
+        if not replay_dir.exists():
+            return current_dataset
+
+        task_priority = sorted(
+            previous_tasks,
+            key=lambda task: (
+                float(previous_task_success.get(task, 0.0)),
+                previous_tasks.index(task),
+            ),
+        )
         replay_datasets = []
         rng = np.random.default_rng(self.seed + int(self.central_model.stats.get("step", 0)))
-        for task_dataset in replay_buffer.values():
+        loaded_tasks = []
+        remaining_budget = replay_budget
+        for task_name in task_priority:
+            if remaining_budget <= 0:
+                break
+            task_dataset = self._load_replay_dataset(task_name)
+            if task_dataset is None:
+                continue
             total_size = int(task_dataset["observations"].shape[0])
-            sample_size = max(1, int(total_size * self.replay_merge_ratio))
-            indices = rng.choice(total_size, size=sample_size, replace=False)
-            indices = np.sort(indices)
-            replay_datasets.append({
-                key: value[indices]
-                for key, value in task_dataset.items()
-            })
+            if total_size <= 0:
+                continue
+            sample_size = min(total_size, remaining_budget)
+            if sample_size < total_size:
+                indices = rng.choice(total_size, size=sample_size, replace=False)
+                indices = np.sort(indices)
+                task_dataset = {
+                    key: value[indices]
+                    for key, value in task_dataset.items()
+                }
+            replay_datasets.append(task_dataset)
+            loaded_tasks.append((task_name, sample_size))
+            remaining_budget -= sample_size
+
+        if not replay_datasets:
+            return current_dataset
 
         merged = {
             key: jnp.concatenate(
@@ -634,7 +692,8 @@ class Run:
         print(
             f"[Replay] current={len(current_dataset['observations'])}, "
             f"replay={len(merged['observations']) - len(current_dataset['observations'])}, "
-            f"merged={len(merged['observations'])}"
+            f"budget={replay_budget}, merged={len(merged['observations'])}, "
+            f"tasks={loaded_tasks}"
         )
         return merged
 
@@ -657,6 +716,16 @@ class Run:
                 },
             )
         print(f"[Replay] Saved {len(replay_buffer)} task replay file(s) to {replay_dir}")
+
+    def _load_replay_dataset(self, task_name: str) -> dict[str, Array] | None:
+        replay_file = self._get_replay_buffer_dir() / f"{task_name}.npz"
+        if not replay_file.exists():
+            return None
+        with np.load(replay_file) as data:
+            return {
+                key: jnp.asarray(data[key])
+                for key in data.files
+            }
 
     def _load_replay_buffer(self) -> dict[str, dict[str, Array]]:
         replay_dir = self._get_replay_buffer_dir()
@@ -713,6 +782,90 @@ class Run:
             policy=self.central_model.policy.replace(params=loaded_params)
         )
         print(f"\033[1;34m[Checkpoint] Loaded model from {save_name}\033[0m")
+
+    @staticmethod
+    def _get_policy_fc_params(params):
+        if "params" in params and "fc" in params["params"]:
+            return params["params"]["fc"]
+        raise KeyError("Expected policy params to contain 'params/fc'.")
+
+    def _save_cka_state(self, stage_number: int) -> None:
+        if not getattr(self.central_algorithm_config, "use_cka", False):
+            return
+        stats = getattr(self.central_model, "stats", {})
+        if "cka_base_params" not in stats:
+            return
+
+        state_dir = self._get_cka_state_dir() / f"stage_{stage_number}"
+        if state_dir.exists():
+            shutil.rmtree(state_dir)
+        state_dir.parent.mkdir(parents=True, exist_ok=True)
+
+        pool = {
+            str(idx): vector
+            for idx, vector in enumerate(stats.get("cka_pool", []))
+        }
+        state = {
+            "base_params": stats["cka_base_params"],
+            "pool": pool,
+            "cka_stage": np.asarray(int(stats.get("cka_stage", stage_number))),
+            "step": np.asarray(int(stats.get("step", 0))),
+        }
+        if "cka_cumulative_vector" in stats:
+            state["cumulative_vector"] = stats["cka_cumulative_vector"]
+        PyTreeCheckpointer().save(state_dir.absolute(), state)
+        print(
+            f"\033[1;34m[CKA] Saved knowledge-vector state for "
+            f"stage {stage_number} to {state_dir}\033[0m"
+        )
+
+    def _load_cka_state(self, stage_number: int) -> None:
+        if not getattr(self.central_algorithm_config, "use_cka", False):
+            return
+        state_dir = self._get_cka_state_dir() / f"stage_{stage_number}"
+        if not state_dir.exists():
+            message = f"[CKA] Knowledge-vector state {state_dir} not found."
+            if self.resume_load_cka_state:
+                raise FileNotFoundError(message)
+            print(f"\033[1;33m{message} Continue without CKA state.\033[0m")
+            return
+
+        state = PyTreeCheckpointer().restore(state_dir.absolute())
+        pool_dict = state.get("pool", {})
+        pool = [
+            pool_dict[key]
+            for key in sorted(pool_dict.keys(), key=lambda item: int(item))
+        ]
+        stats = dict(self.central_model.stats)
+        stats["cka_base_params"] = state["base_params"]
+        stats["cka_pool"] = pool
+        cumulative_vector = state.get("cumulative_vector", None)
+        if cumulative_vector is not None:
+            stats["cka_cumulative_vector"] = cumulative_vector
+        stats["cka_stage"] = int(np.asarray(state.get("cka_stage", stage_number)))
+        stats["step"] = int(np.asarray(state.get("step", stats.get("step", 0))))
+        self.central_model = self.central_model.replace(stats=stats)
+        print(
+            f"\033[1;34m[CKA] Loaded knowledge-vector state from "
+            f"stage {stage_number}; pool_size={len(pool)}\033[0m"
+        )
+
+    def _infer_resume_stage(self, num_stages: int) -> int:
+        if self.resume_stage is not None:
+            if self.resume_stage < 1 or self.resume_stage > num_stages + 1:
+                raise ValueError(
+                    f"resume_stage must be in [1, {num_stages + 1}], "
+                    f"got {self.resume_stage}."
+                )
+            return self.resume_stage
+
+        completed = 0
+        for stage_number in range(1, num_stages + 1):
+            if (self._get_data_dir() / f"stage_{stage_number}_best_ckpt").exists():
+                completed = stage_number
+            else:
+                break
+        return completed + 1
 
     def _evaluate_model_on_tasks(
         self,
@@ -917,11 +1070,20 @@ class Run:
 
         local_time = time.localtime()
         formatted_start_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
-        print(self.central_algorithm_config)
+        # print(self.central_algorithm_config)
         
         # create run dir
         if not self._get_data_dir().exists():
             self._get_data_dir().mkdir(parents=True, exist_ok=True)
+        stage_meta_path = self._get_stage_meta_path()
+        existing_stages_meta = {}
+        if self.resume and stage_meta_path.exists():
+            with open(stage_meta_path, "r") as f:
+                existing_stages_meta = json.load(f)
+            print(
+                f"\033[1;34m[Resume] Loaded existing stage metadata from "
+                f"{stage_meta_path}\033[0m"
+            )
         
         print(f"\033[1;32mInitializing central model with learning rate {self.central_algorithm_config.learning_rate}\033[0m")
         self.central_model = self._init_central_model()
@@ -941,8 +1103,14 @@ class Run:
         self.task_embed = {}
 
         # Evaluate Teachers (Baseline)
-        print(f"\033[1;36m=== Evaluating Teachers (Baseline) ===\033[0m")
-        baseline_success = {}
+        baseline_success = existing_stages_meta.get("success_rates", {})
+        if baseline_success:
+            print(
+                f"\033[1;36m=== Reusing Teacher Baselines from stages_meta.json "
+                f"({len(baseline_success)} task(s)) ===\033[0m"
+            )
+        else:
+            print(f"\033[1;36m=== Evaluating Teachers (Baseline) ===\033[0m")
         
         # 重排workers
         sorted_task_sequence = sample_env_names
@@ -978,23 +1146,24 @@ class Run:
         print(f"\033[32mSorted workers by predefined task sequence: {sample_env_names}\033[0m")
 
 
-        for worker in self.workers:
-            # print(f"=== MT1 Evaluation for Worker {worker.worker_id} ===")
-            env_config = MetaworldConfig(
-                env_id="MT1",
-                env_name=worker.task_id,
-                terminate_on_success=False,
-                use_one_hot=False,
-            )
-            worker_env = env_config.spawn(seed=self.seed)
-            
-            if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
-                worker_env.autoreset_mode = AutoresetMode.SAME_STEP
+        if not baseline_success:
+            for worker in self.workers:
+                # print(f"=== MT1 Evaluation for Worker {worker.worker_id} ===")
+                env_config = MetaworldConfig(
+                    env_id="MT1",
+                    env_name=worker.task_id,
+                    terminate_on_success=False,
+                    use_one_hot=False,
+                )
+                worker_env = env_config.spawn(seed=self.seed)
                 
-            mean_success_rate, _, _ = (env_config.evaluate(worker_env, worker.algorithm, 50))
-            baseline_success[worker.task_id] = mean_success_rate  # 使用实际评估的成功率
-            print(f"Worker {worker.worker_id} ({worker.task_id}) - Success Rate: {baseline_success[worker.task_id]:.4f}")
-            worker_env.close()
+                if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
+                    worker_env.autoreset_mode = AutoresetMode.SAME_STEP
+
+                mean_success_rate, _, _ = (env_config.evaluate(worker_env, worker.algorithm, 50))
+                baseline_success[worker.task_id] = mean_success_rate  # 使用实际评估的成功率
+                print(f"Worker {worker.worker_id} ({worker.task_id}) - Success Rate: {baseline_success[worker.task_id]:.4f}")
+                worker_env.close()
 
         if self._wandb_enabled:
             wandb.config.update({
@@ -1007,26 +1176,88 @@ class Run:
             sample_env_names[i:i + group_size]
             for i in range(0, len(sample_env_names), group_size)
         ]
-        accumulated_replay_buffer = (
-            self._load_replay_buffer()
-            if self.use_replay
-            else {}
-        )
-        add_experts_meta = []
+        add_experts_meta = list(existing_stages_meta.get("num_experts_to_add", []))
 
 
         # pre-save stage meta
-        stages_meta = {}
-        stages_meta['stage_tasks'] = {f"stage{idx+1}": list(stage) for idx, stage in enumerate(stages)}
-        stages_meta['success_rates'] = baseline_success
-        stages_meta['stage_best_task_success'] = {}
-        stages_meta['num_experts'] = {}
-        with open(self._get_data_dir() / "stages_meta.json", "w") as f:
+        stage_tasks = {
+            f"stage{idx + 1}": list(stage)
+            for idx, stage in enumerate(stages)
+        }
+        if self.resume and existing_stages_meta:
+            stages_meta = dict(existing_stages_meta)
+            if stages_meta.get("stage_tasks") != stage_tasks:
+                raise ValueError(
+                    "Existing stages_meta.json uses a different stage/task "
+                    "curriculum. Refusing to resume into mismatched metadata."
+                )
+            stages_meta.setdefault("success_rates", baseline_success)
+            stages_meta.setdefault("stage_best_task_success", {})
+            stages_meta.setdefault("num_experts", {})
+        else:
+            stages_meta = {
+                "stage_tasks": stage_tasks,
+                "success_rates": baseline_success,
+                "stage_best_task_success": {},
+                "num_experts": {},
+            }
+        with open(stage_meta_path, "w") as f:
             json.dump(stages_meta, f, indent=4)
-        stage_best_task_success: dict[str, float] = {}
+        stage_best_task_success: dict[str, float] = dict(
+            stages_meta.get("stage_best_task_success", {})
+        )
+
+        start_stage_number = 1
+        if self.resume:
+            start_stage_number = self._infer_resume_stage(len(stages))
+            if start_stage_number > len(stages):
+                print(
+                    f"\033[1;32m[Resume] All {len(stages)} stages already "
+                    "have best checkpoints. Nothing to train.\033[0m"
+                )
+                return
+            if start_stage_number > 1:
+                previous_stage = start_stage_number - 1
+                previous_ckpt = self._get_data_dir() / f"stage_{previous_stage}_best_ckpt"
+                if not previous_ckpt.exists():
+                    raise FileNotFoundError(
+                        f"Cannot resume stage {start_stage_number}: "
+                        f"missing {previous_ckpt}."
+                    )
+                print(
+                    f"\033[1;34m[Resume] Continuing from stage "
+                    f"{start_stage_number}; loading stage {previous_stage} "
+                    "best checkpoint.\033[0m"
+                )
+                for add_idx, add_count in enumerate(
+                    add_experts_meta[: max(0, previous_stage - 1)]
+                ):
+                    if int(add_count) <= 0:
+                        continue
+                    self.central_model = self.central_model.expand_experts(
+                        int(add_count)
+                    )
+                    print(
+                        f"\033[1;34m[Resume] Replayed expert expansion "
+                        f"{add_idx + 1}: +{int(add_count)}, "
+                        f"num_experts={self.central_model.num_experts}\033[0m"
+                    )
+                self._load_params(f"stage_{previous_stage}_best_ckpt")
+                stats = dict(self.central_model.stats)
+                stats["step"] = max(
+                    int(stats.get("step", 0)),
+                    previous_stage * int(self.distill_total_steps),
+                )
+                stats["round_step"] = 0
+                self.central_model = self.central_model.replace(stats=stats)
+                if self.resume_load_cka_state:
+                    self._load_cka_state(previous_stage)
         
         # ====== Start Continual Policy Distillation ======
-        for stage_idx, current_tasks in enumerate(stages):
+        for stage_idx, current_tasks in enumerate(
+            stages[start_stage_number - 1:],
+            start=start_stage_number - 1,
+        ):
             # NOTE: 继承上一阶段模型参数 (不重新初始化)
             # print(f"\033[1;32mRe-Initializing central model for Stage {stage_idx + 1}...\033[0m")
             # self.central_model = self._init_central_model()
@@ -1119,12 +1350,28 @@ class Run:
                     "data/num_experts": self.central_model.num_experts,
                 }, step=self.central_model.stats['step'])
             
-            print(f"\n--- CPD offline train ---")
-            start = time.time()
+            print(f"\n--- CPD replay merge ---")
+            replay_merge_start = time.time()
+            previous_trained_tasks = [
+                task
+                for stage in stages[:stage_idx]
+                for task in stage
+            ]
             merged_training_dataset = self._merge_replay_before_update(
                 dataset_current_stage,
-                accumulated_replay_buffer if self.use_replay else {},
+                previous_trained_tasks if self.use_replay else [],
+                stage_best_task_success,
             )
+            replay_merge_seconds = time.time() - replay_merge_start
+            print(f"Replay merge finished in {replay_merge_seconds:.2f}s")
+            if self._wandb_enabled:
+                wandb.log(
+                    {"time/replay_merge_seconds": replay_merge_seconds},
+                    step=self.central_model.stats["step"],
+                )
+
+            print(f"\n--- CPD offline train ---")
+            start = time.time()
             trained_tasks = [
                 task
                 for stage in stages[:stage_idx + 1]
@@ -1213,15 +1460,27 @@ class Run:
             # Update accumulated replay buffer
             # NOTE: 使用累积重放缓冲区
             if self.use_replay:
-                accumulated_replay_buffer.update(replay_buffer_current_stage)
-                self._save_replay_buffer(accumulated_replay_buffer)
-                print(f"Accumulated replay buffer size: {len(accumulated_replay_buffer)}")
+                self._save_replay_buffer(replay_buffer_current_stage)
 
             # NOTE：加载当前阶段最佳模型以用于下一阶段
             # Load Best Model for Next Stage (Disabled for independent stages)
             print(f"\n=== Loading Best Model from Stage {stage_idx+1} ===")
             eval_start = time.time()
             self._load_params(f"stage_{stage_idx+1}_best_ckpt")
+            if (
+                getattr(self.central_algorithm_config, "use_cka", False)
+                and stage_idx == 0
+                and "cka_base_params" in self.central_model.stats
+                and not self.central_model.stats.get("cka_pool", [])
+            ):
+                stats = dict(self.central_model.stats)
+                stats["cka_base_params"] = self.central_model.policy.params
+                stats["cka_cumulative_vector"] = jax.tree_util.tree_map(
+                    jnp.zeros_like,
+                    self._get_policy_fc_params(self.central_model.policy.params),
+                )
+                self.central_model = self.central_model.replace(stats=stats)
+                print("[CKA] Synced stage 1 best checkpoint as CKA base params.")
             _, current_best_success = self._evaluate_model_on_tasks(
                 self.central_model,
                 sorted_env_names,
@@ -1233,8 +1492,11 @@ class Run:
             stage_best_task_success.update(current_best_success)
             stages_meta["stage_best_task_success"] = stage_best_task_success
             stages_meta["num_experts"][f"stage{stage_idx+1}"] = self.central_model.num_experts
-            with open(self._get_data_dir() / "stages_meta.json", "w") as f:
+            if add_experts_meta:
+                stages_meta["num_experts_to_add"] = add_experts_meta
+            with open(stage_meta_path, "w") as f:
                 json.dump(stages_meta, f, indent=4)
+            self._save_cka_state(stage_idx + 1)
 
             trained_tasks = [
                 task

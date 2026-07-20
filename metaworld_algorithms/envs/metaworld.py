@@ -111,7 +111,14 @@ class MetaworldConfig(EnvConfig):
         return evaluation(agent, envs, num_episodes=num_episodes)[:3]
 
     @override
-    def spawn(self, seed: int = 1, render_mode: str | None = None, vector_strategy: str = "async", camera_name: str | None = None) -> GymVectorEnv:
+    def spawn(
+        self,
+        seed: int = 1,
+        render_mode: str | None = None,
+        vector_strategy: str = "async",
+        camera_name: str | None = None,
+        num_envs: int | None = None,
+    ) -> GymVectorEnv:
 
         kwargs = dict(
             seed=seed,
@@ -133,7 +140,7 @@ class MetaworldConfig(EnvConfig):
 
         if self.env_name:
             kwargs["env_name"] = self.env_name
-            kwargs["num_envs"] = 1
+            kwargs["num_envs"] = 1 if num_envs is None else int(num_envs)
             kwargs["use_one_hot"] = False
             return gym.make_vec(
                 "Meta-World/MT1",
