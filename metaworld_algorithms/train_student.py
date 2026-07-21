@@ -164,6 +164,10 @@ class Run:
     log_frequency: int = 100
     eval_frequency: int = 500
     eval_num_episodes: int = 10
+    train_eval_num_episodes: Optional[int] = None
+    stage_transfer_eval_num_episodes: Optional[int] = None
+    stage_transfer_record_expert_assignments: bool = False
+    eval_terminate_on_success: bool = False
     plateau_threshold: float = 1e-5
     plateau_patience: int = 3
     disable_param_freeze: bool = False
@@ -880,50 +884,27 @@ class Run:
         tasks: list[str],
         seed: int,
         num_episodes: int | None = None,
-        use_cka_stage_policy: bool = True,
+        record_expert_assignments: bool | None = None,
     ) -> tuple[float, dict[str, float]]:
         if not tasks:
             return 0.0, {}
 
-        if use_cka_stage_policy and getattr(self.central_algorithm_config, "use_cka", False) and hasattr(
-            model,
-            "compose_stage_policy",
-        ):
-            per_task_success: dict[str, float] = {}
-            full_eval_tasks = list(TRAIN_ENV_LIST_40)
-            for task_idx, task in enumerate(tasks):
-                stage_number = (
-                    full_eval_tasks.index(task) + 1
-                    if task in full_eval_tasks
-                    else task_idx + 1
-                )
-                task_model = model.compose_stage_policy(stage_number)
-                task_score, task_per_task = self._evaluate_model_on_tasks(
-                    task_model,
-                    [task],
-                    seed=seed + stage_number,
-                    num_episodes=num_episodes,
-                    use_cka_stage_policy=False,
-                )
-                per_task_success[task] = float(task_per_task.get(task, task_score))
-            mean_success = (
-                float(np.mean(list(per_task_success.values())))
-                if per_task_success
-                else 0.0
-            )
-            return mean_success, per_task_success
+        if record_expert_assignments is None:
+            record_expert_assignments = self._wandb_enabled
 
         env_config = MetaworldConfig(
             env_id="custom-mt-envs",
-            terminate_on_success=False,
+            terminate_on_success=self.eval_terminate_on_success,
             use_one_hot=self.env.use_one_hot,
             envs_list=tasks,
         )
+        spawn_start = time.time()
         env = env_config.spawn(seed=seed)
+        spawn_seconds = time.time() - spawn_start
 
         stats = dict(model.stats)
         stats["current_test_envs"] = len(tasks)
-        stats["eval_record_expert_assignments"] = self._wandb_enabled
+        stats["eval_record_expert_assignments"] = bool(record_expert_assignments)
         stats["eval_max_experts"] = self.max_experts
         full_eval_tasks = list(TRAIN_ENV_LIST_40)
         stats["eval_task_indices"] = [
@@ -934,17 +915,36 @@ class Run:
         task_embed_list = [self.task_embed.get(task) for task in tasks]
         eval_model = model.replace(task_embed=task_embed_list, stats=stats)
 
+        eval_start = time.time()
         mean_success_rate, _, mean_success_per_task = env_config.evaluate(
             env,
             eval_model,
             num_episodes=num_episodes,
         )
+        eval_seconds = time.time() - eval_start
         env.close()
-        if self._wandb_enabled:
+        heatmap_start = time.time()
+        if self._wandb_enabled and record_expert_assignments:
             self._log_eval_expert_assignment_heatmaps(
                 stats,
                 step=int(model.stats.get("step", 0)),
             )
+        if self._wandb_enabled:
+            wandb.log(
+                {
+                    "time/eval_spawn_seconds": spawn_seconds,
+                    "time/eval_rollout_seconds": eval_seconds,
+                    "time/eval_heatmap_seconds": time.time() - heatmap_start,
+                    "data/eval_num_tasks": len(tasks),
+                    "data/eval_num_episodes": int(num_episodes or 0),
+                },
+                step=int(model.stats.get("step", 0)),
+            )
+        print(
+            f"[EvalTiming] tasks={len(tasks)}, episodes={num_episodes}, "
+            f"spawn={spawn_seconds:.2f}s, rollout={eval_seconds:.2f}s, "
+            f"heatmap={time.time() - heatmap_start:.2f}s"
+        )
         return float(mean_success_rate), {
             task: float(mean_success_per_task.get(task, 0.0))
             for task in tasks
@@ -996,7 +996,11 @@ class Run:
             model,
             trained_tasks,
             seed=self.seed + stage_idx,
-            num_episodes=self.eval_num_episodes
+            num_episodes=(
+                self.train_eval_num_episodes
+                if self.train_eval_num_episodes is not None
+                else self.eval_num_episodes
+            )
         )
         previous_tasks = trained_tasks[:-len(current_tasks)] if current_tasks else trained_tasks
         current_per_task = {
@@ -1047,13 +1051,22 @@ class Run:
         trained_tasks: list[str],
         current_tasks: list[str],
         stage_best_task_success: dict[str, float],
+        per_task_success: dict[str, float] | None = None,
+        num_episodes: int | None = None,
     ) -> dict[str, float]:
-        _, per_task = self._evaluate_model_on_tasks(
-            self.central_model,
-            all_tasks,
-            seed=self.seed + stage_idx,
-            num_episodes=self.eval_num_episodes
-        )
+        per_task = dict(per_task_success or {})
+        missing_tasks = [task for task in all_tasks if task not in per_task]
+        if missing_tasks:
+            _, fresh_per_task = self._evaluate_model_on_tasks(
+                self.central_model,
+                missing_tasks,
+                seed=self.seed + stage_idx,
+                num_episodes=(
+                    num_episodes if num_episodes is not None else self.eval_num_episodes
+                ),
+                record_expert_assignments=self.stage_transfer_record_expert_assignments,
+            )
+            per_task.update(fresh_per_task)
         untrained_tasks = [task for task in all_tasks if task not in trained_tasks]
         current_task_set = set(current_tasks)
         bwt_tasks = [
@@ -1520,12 +1533,32 @@ class Run:
                 stats["cka_stage_alphas"] = {"stage1": np.asarray([1.0], dtype=np.float32)}
                 self.central_model = self.central_model.replace(stats=stats)
                 print("[CKA] Synced stage 1 best checkpoint as CKA base params.")
-            _, current_best_success = self._evaluate_model_on_tasks(
-                self.central_model,
-                sorted_env_names,
-                seed=self.seed + stage_idx,
-                num_episodes=self.eval_num_episodes
+            transfer_eval_episodes = (
+                self.stage_transfer_eval_num_episodes
+                if self.stage_transfer_eval_num_episodes is not None
+                else (
+                    self.train_eval_num_episodes
+                    if self.train_eval_num_episodes is not None
+                    else self.eval_num_episodes
+                )
             )
+            print(
+                f"[TransferEval] Evaluating stage {stage_idx+1} best checkpoint on "
+                f"{len(sample_env_names)} tasks x {transfer_eval_episodes} episodes "
+                f"(record_expert_assignments="
+                f"{self.stage_transfer_record_expert_assignments})."
+            )
+            _, stage_eval_success = self._evaluate_model_on_tasks(
+                self.central_model,
+                sample_env_names,
+                seed=self.seed + stage_idx,
+                num_episodes=transfer_eval_episodes,
+                record_expert_assignments=self.stage_transfer_record_expert_assignments,
+            )
+            current_best_success = {
+                task: float(stage_eval_success.get(task, 0.0))
+                for task in sorted_env_names
+            }
             print(f"Stage {stage_idx+1} load best ckpt and evaluation use {time.time() - eval_start:.2f}s")
 
             stage_best_task_success.update(current_best_success)
@@ -1548,6 +1581,8 @@ class Run:
                 trained_tasks,
                 sorted_env_names,
                 stage_best_task_success,
+                stage_eval_success,
+                transfer_eval_episodes,
             )
             print(
                 "\033[1;33m[Transfer] "

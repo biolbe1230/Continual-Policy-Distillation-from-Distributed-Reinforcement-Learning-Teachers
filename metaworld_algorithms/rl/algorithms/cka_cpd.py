@@ -37,6 +37,8 @@ class CKACPDConfig(CPDConfig):
     use_cka: bool = True
     cka_learning_rate: float | None = None
     cka_alpha_learning_rate: float | None = None
+    cka_orthogonal_coef: float = 1e-3
+    cka_vector_norm_coef: float = 1e-5
     cka_max_pool_size: int = 40
     cka_merge_threshold: float = 0.98
 
@@ -143,6 +145,38 @@ def _vector_cosine(a: FrozenDict, b: FrozenDict) -> float:
     return float(np.dot(avec, bvec) / denom)
 
 
+def _tree_l2_norm_sq(tree) -> Array:
+    leaves = jax.tree_util.tree_leaves(tree)
+    if not leaves:
+        return jnp.asarray(0.0, dtype=jnp.float32)
+    return sum(jnp.sum(jnp.square(jnp.asarray(leaf))) for leaf in leaves)
+
+
+def _tree_dot(a, b) -> Array:
+    return sum(
+        jnp.sum(jnp.asarray(a_leaf) * jnp.asarray(b_leaf))
+        for a_leaf, b_leaf in zip(
+            jax.tree_util.tree_leaves(a),
+            jax.tree_util.tree_leaves(b),
+        )
+    )
+
+
+def _orthogonal_loss(current_vector: FrozenDict, pool_vectors: tuple[FrozenDict, ...]) -> Array:
+    if not pool_vectors:
+        return jnp.asarray(0.0, dtype=jnp.float32)
+    current = _to_plain_dict(current_vector)
+    current_norm = _tree_l2_norm_sq(current)
+    losses = []
+    for vector in pool_vectors:
+        vector = _to_plain_dict(_as_fc_vector(vector))
+        vector_norm = _tree_l2_norm_sq(vector)
+        denom = jnp.maximum(current_norm * vector_norm, 1e-12)
+        cos_sq = jnp.square(_tree_dot(current, vector)) / denom
+        losses.append(jnp.where(vector_norm > 1e-12, cos_sq, 0.0))
+    return jnp.mean(jnp.stack(losses))
+
+
 class CKACPD(CPD):
     @override
     @staticmethod
@@ -174,6 +208,8 @@ class CKACPD(CPD):
 
     def compose_stage_policy(self, stage_number: int) -> "CKACPD":
         """Reconstruct the task/stage policy from CKA base, alpha, and vector."""
+        if "cka_base_params" not in self.stats:
+            return self
         if stage_number <= 1:
             return self.replace(
                 policy=self.policy.replace(params=self.stats["cka_base_params"])
@@ -379,6 +415,8 @@ class CKACPD(CPD):
             self.stats["dropout_key"] = jax.random.PRNGKey(42)
         if "aux_loss_coef" not in self.stats:
             self.stats["aux_loss_coef"] = 0.1
+        orthogonal_coef = float(getattr(self.CPD_config_copy, "cka_orthogonal_coef", 1e-3))
+        vector_norm_coef = float(getattr(self.CPD_config_copy, "cka_vector_norm_coef", 1e-5))
 
         @jax.jit
         def loss_fn(cka_params: dict, batch: dict):
@@ -415,9 +453,14 @@ class CKACPD(CPD):
                 raw = mse
                 loss = mse + self.stats["aux_loss_coef"] * aux_loss
                 raw_key = "losses/distill_mse_loss"
+            orth_loss = _orthogonal_loss(cka_params["vector"], pool_vectors)
+            norm_loss = _tree_l2_norm_sq(_to_plain_dict(cka_params["vector"]))
+            loss = loss + orthogonal_coef * orth_loss + vector_norm_coef * norm_loss
             return loss, {
                 raw_key: raw,
                 "losses/aux_loss": self.stats["aux_loss_coef"] * aux_loss,
+                "losses/cka_orthogonal_loss": orthogonal_coef * orth_loss,
+                "losses/cka_vector_norm_loss": vector_norm_coef * norm_loss,
                 "expert_assign": (expert_assign, expert_weight),
             }
 
