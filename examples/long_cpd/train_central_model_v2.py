@@ -136,12 +136,12 @@ def main() -> None:
         log_frequency=200,
         eval_frequency=3000 // 6,
         eval_num_episodes=20,
-        num_steps=60000,
+        num_steps=40000,
         max_collect_devices=args.max_collect_devices,
         collect_workers_per_device=args.collect_workers_per_device,
         # replay(ER) config
         use_replay=True,
-        replay_ratio=0.05,
+        replay_ratio=0.075,
         replay_merge_ratio=1.0,
         # expand experts config. NOTE:(unabled in CKA)
         use_expand=False,
