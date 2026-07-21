@@ -25,8 +25,8 @@ python examples/long_cpd/train_central_model_v2.py \
     --data_dir ${root_dir} \
     --teacher_dir /data/models/hqj/metaworld/teachers \
     --te_dir ${root_dir}/mt50_te_by_teacher \
-    --resume --resume_stage 1 \
     --track
+    # --resume --resume_stage 1 \
 
 # CUDA_VISIBLE_DEVICES=6 PYTHONWARNINGS="ignore::UserWarning" \
 # python examples/long_cpd/train_on_policy.py \

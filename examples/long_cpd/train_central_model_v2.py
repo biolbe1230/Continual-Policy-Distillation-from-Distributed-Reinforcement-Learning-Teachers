@@ -83,7 +83,7 @@ def main() -> None:
                     num_experts=16,causal= True,
                     mult=4, layer_norm_exp=False
                 ),
-                block_depth=1,
+                block_depth=3,
                 use_tanh = False,
             ),
             hidden_size=256,
@@ -132,11 +132,11 @@ def main() -> None:
         load_cm_path="first_stage_cm",
         # training config
         distill_batch_size=1024,
-        distill_total_steps=6000,
+        distill_total_steps=3000,
         log_frequency=200,
-        eval_frequency=1000,
-        eval_num_episodes=10,
-        num_steps=40000,
+        eval_frequency=3000 // 6,
+        eval_num_episodes=20,
+        num_steps=60000,
         max_collect_devices=args.max_collect_devices,
         collect_workers_per_device=args.collect_workers_per_device,
         # replay(ER) config

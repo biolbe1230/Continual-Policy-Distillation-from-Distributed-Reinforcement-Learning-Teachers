@@ -805,14 +805,22 @@ class Run:
             str(idx): vector
             for idx, vector in enumerate(stats.get("cka_pool", []))
         }
+        stage_vectors = {
+            str(key): value
+            for key, value in stats.get("cka_stage_vectors", {}).items()
+        }
+        stage_alphas = {
+            str(key): np.asarray(value, dtype=np.float32)
+            for key, value in stats.get("cka_stage_alphas", {}).items()
+        }
         state = {
             "base_params": stats["cka_base_params"],
             "pool": pool,
+            "stage_vectors": stage_vectors,
+            "stage_alphas": stage_alphas,
             "cka_stage": np.asarray(int(stats.get("cka_stage", stage_number))),
             "step": np.asarray(int(stats.get("step", 0))),
         }
-        if "cka_cumulative_vector" in stats:
-            state["cumulative_vector"] = stats["cka_cumulative_vector"]
         PyTreeCheckpointer().save(state_dir.absolute(), state)
         print(
             f"\033[1;34m[CKA] Saved knowledge-vector state for "
@@ -839,9 +847,8 @@ class Run:
         stats = dict(self.central_model.stats)
         stats["cka_base_params"] = state["base_params"]
         stats["cka_pool"] = pool
-        cumulative_vector = state.get("cumulative_vector", None)
-        if cumulative_vector is not None:
-            stats["cka_cumulative_vector"] = cumulative_vector
+        stats["cka_stage_vectors"] = state.get("stage_vectors", {})
+        stats["cka_stage_alphas"] = state.get("stage_alphas", {})
         stats["cka_stage"] = int(np.asarray(state.get("cka_stage", stage_number)))
         stats["step"] = int(np.asarray(state.get("step", stats.get("step", 0))))
         self.central_model = self.central_model.replace(stats=stats)
@@ -873,9 +880,38 @@ class Run:
         tasks: list[str],
         seed: int,
         num_episodes: int | None = None,
+        use_cka_stage_policy: bool = True,
     ) -> tuple[float, dict[str, float]]:
         if not tasks:
             return 0.0, {}
+
+        if use_cka_stage_policy and getattr(self.central_algorithm_config, "use_cka", False) and hasattr(
+            model,
+            "compose_stage_policy",
+        ):
+            per_task_success: dict[str, float] = {}
+            full_eval_tasks = list(TRAIN_ENV_LIST_40)
+            for task_idx, task in enumerate(tasks):
+                stage_number = (
+                    full_eval_tasks.index(task) + 1
+                    if task in full_eval_tasks
+                    else task_idx + 1
+                )
+                task_model = model.compose_stage_policy(stage_number)
+                task_score, task_per_task = self._evaluate_model_on_tasks(
+                    task_model,
+                    [task],
+                    seed=seed + stage_number,
+                    num_episodes=num_episodes,
+                    use_cka_stage_policy=False,
+                )
+                per_task_success[task] = float(task_per_task.get(task, task_score))
+            mean_success = (
+                float(np.mean(list(per_task_success.values())))
+                if per_task_success
+                else 0.0
+            )
+            return mean_success, per_task_success
 
         env_config = MetaworldConfig(
             env_id="custom-mt-envs",
@@ -1475,10 +1511,13 @@ class Run:
             ):
                 stats = dict(self.central_model.stats)
                 stats["cka_base_params"] = self.central_model.policy.params
-                stats["cka_cumulative_vector"] = jax.tree_util.tree_map(
+                null_vector = jax.tree_util.tree_map(
                     jnp.zeros_like,
                     self._get_policy_fc_params(self.central_model.policy.params),
                 )
+                stats["cka_pool"] = [null_vector]
+                stats["cka_stage_vectors"] = {"stage1": null_vector}
+                stats["cka_stage_alphas"] = {"stage1": np.asarray([1.0], dtype=np.float32)}
                 self.central_model = self.central_model.replace(stats=stats)
                 print("[CKA] Synced stage 1 best checkpoint as CKA base params.")
             _, current_best_success = self._evaluate_model_on_tasks(
