@@ -11,14 +11,13 @@ import tyro
 from metaworld_algorithms.config.networks import (
     ContinuousActionPolicyConfig,
     SeqTransformerPolicyConfig,
-    TaskEmbedderConfig,
 )
 from metaworld_algorithms.config.nn import VanillaNetworkConfig, SwitchTransformerBlockConfig
 from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import WorkerPPOConfig
 from metaworld_algorithms.train_student import Run
-from metaworld_algorithms.rl.algorithms import CPDConfig, TEConfig
+from metaworld_algorithms.rl.algorithms import CPDConfig
 from metaworld_algorithms.config.rl import KickstartConfig
 
 try:
@@ -35,11 +34,9 @@ class Args:
     wandb_entity: str | None = None
     data_dir: Path = Path("./run_results")
     teacher_dir: Path = Path("/data/models/hqj/metaworld/teachers")
-    te_dir: Path = Path("./run_results/mt50_te")
-    start_stage: int = 1
-    end_stage: int | None = None
     num_episodes: int | None = None
-    matrix_test: bool = False
+    poll_interval: int = 30
+    wait_for_training: bool = True
 
 def main() -> None:
     args = tyro.cli(Args)
@@ -49,27 +46,10 @@ def main() -> None:
         seed=args.seed,
         data_dir=args.data_dir,
         teacher_dir=args.teacher_dir,
-        te_dir=args.te_dir,
         env=MetaworldConfig(
             env_id="MT50",
             terminate_on_success=True,
             use_one_hot=False,
-        ),
-        use_te=False,
-        load_task_embedder=True,
-        task_embedding_config = TEConfig(
-            learning_rate=5e-5,
-            obs_dim = 39,
-            seq_len = 256,
-            act_dim = 4,
-            temperature= 0.1,
-            batch_size= 16,
-            policy_config=TaskEmbedderConfig(
-                embedding_dim=128,      # TE输出层
-                hidden_dim=256,         # 特征嵌入层，需要与layers的dim保持一致
-                network_config=SwitchTransformerBlockConfig(dim=256, use_aux_loss=False, causal= False, layer_norm_exp=False),
-                block_depth=2,
-            ),
         ),
         central_algorithm_config = CPDConfig(
             num_tasks=1,
@@ -86,12 +66,6 @@ def main() -> None:
                 use_tanh = False,
             ),
             hidden_size=256,
-            distill_num_epochs=3,
-            test_envs=40,
-            use_te = False,
-            te_len=128,
-            use_task_one_hot=False,
-            task_one_hot_dim=40,
             use_tanh = False,
             moe_vis = True,
         ),
@@ -123,26 +97,27 @@ def main() -> None:
             use_expert_policy=False,  # 是否使用专家策略进行评估
         ),
         teacher_configs=worker_configs,
-        load_pretrained=False,
-        load_cm_path="first_stage_cm",
-        distill_batch_size=128,
-        distill_total_steps=6000,
-        log_frequency=100,
-        eval_frequency=500,
+        # training config
+        distill_batch_size=1024*16,
+        distill_total_steps=12000,
+        log_frequency=500,
+        save_frequency=12000 // 5,
         eval_num_episodes=20,
+        eval_terminate_on_success=False,
         num_steps=60000,
-        # replay params
+        # replay(ER) config
         use_replay=True,
         replay_ratio=0.05,
         replay_merge_ratio=1.0,
-        # expand params
+        # expand experts config. NOTE:(unabled in CKA)
         use_expand=False,
-        num_experts_to_add=2,
+        num_experts_to_add=0,
         max_experts=16,
-        # freeze params
-        plateau_threshold=1e-5,
-        plateau_patience=3,
+        # freeze config. NOTE:(unabled in CKA)
         disable_param_freeze=True,
+        plateau_threshold=0.0,
+        plateau_patience=3,
+        # NOTE: no need to include "resume" and "collect" config in testing
     )
 
 
@@ -155,14 +130,11 @@ def main() -> None:
             resume="allow",
         )
 
-    if args.matrix_test:
-        run.test(args.num_episodes)
-    else:
-        run.test_checkpoints_on_all_tasks(
-            start_stage=args.start_stage,
-            end_stage=args.end_stage,
-            num_episodes=args.num_episodes,
-        )
+    run.test(
+        num_episodes=args.num_episodes,
+        poll_interval=args.poll_interval,
+        wait_for_training=args.wait_for_training,
+    )
 
 if __name__ == "__main__":
     main()

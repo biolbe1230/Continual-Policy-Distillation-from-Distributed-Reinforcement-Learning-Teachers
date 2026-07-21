@@ -9,12 +9,11 @@ import tyro
 from metaworld_algorithms.config.networks import (
     ContinuousActionPolicyConfig,
     SeqTransformerPolicyConfig,
-    TaskEmbedderConfig,
 )
 from metaworld_algorithms.config.nn import VanillaNetworkConfig, SwitchTransformerBlockConfig
 from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.envs import MetaworldConfig
-from metaworld_algorithms.rl.algorithms import CKACPDConfig, TEConfig, WorkerPPOConfig
+from metaworld_algorithms.rl.algorithms import CKACPDConfig, WorkerPPOConfig
 from metaworld_algorithms.config.rl import KickstartConfig
 from metaworld_algorithms.train_student import Run
 
@@ -33,12 +32,11 @@ class Args:
     wandb_entity: str | None = None
     data_dir: Path = Path("./run_results")
     teacher_dir: Path = Path("/data/models/hqj/metaworld/teachers")
-    te_dir: Path = Path("./run_results/mt50_te")
     resume: bool = False
     resume_stage: int | None = None
     resume_load_cka_state: bool = True
     max_collect_devices: int = 2
-    collect_workers_per_device: int = 8
+    collect_workers_per_device: int = 16
 
 
 def main() -> None:
@@ -49,27 +47,10 @@ def main() -> None:
         seed=args.seed,
         data_dir=args.data_dir,
         teacher_dir=args.teacher_dir,
-        te_dir=args.te_dir,
         env=MetaworldConfig(
             env_id="MT50",
             terminate_on_success=True,
             use_one_hot=False,
-        ),
-        use_te=False,
-        load_task_embedder=True,
-        task_embedding_config = TEConfig(
-            learning_rate=5e-5,
-            obs_dim = 39,
-            seq_len = 256,
-            act_dim = 4,
-            temperature= 0.1,
-            batch_size= 16,
-            policy_config=TaskEmbedderConfig(
-                embedding_dim=128,      # TE输出层
-                hidden_dim=256,         # 特征嵌入层，需要与layers的dim保持一致
-                network_config=SwitchTransformerBlockConfig(dim=256, use_aux_loss=False, causal= False, layer_norm_exp=False),
-                block_depth=2,
-            ),
         ),
         central_algorithm_config=CKACPDConfig(
             num_tasks=1,
@@ -87,20 +68,10 @@ def main() -> None:
                 use_tanh = False,
             ),
             hidden_size=256,
-            distill_num_epochs=3,
-            test_envs=40,
-            use_te=False,
-            te_len=128,
-            use_task_one_hot=False,
-            task_one_hot_dim=40,
             use_tanh=False,
-            moe_vis=True,
+            moe_vis=False,
             # CKA config
-            use_cka=True,
-            cka_orthogonal_coef=1e-3,
-            cka_vector_norm_coef=1e-5,
-            cka_max_pool_size=40,
-            cka_merge_threshold=0.98,
+            cka_max_pool_size=25,
         ),
         test_worker_config=WorkerPPOConfig(
             num_tasks=1,
@@ -130,18 +101,13 @@ def main() -> None:
             use_expert_policy=False,
         ),
         teacher_configs=worker_configs,
-        load_pretrained=False,
-        load_cm_path="first_stage_cm",
         # training config
-        distill_batch_size=1024,
-        distill_total_steps=3000,
-        log_frequency=200,
-        eval_frequency=3000//4,
-        eval_num_episodes=10,
-        train_eval_num_episodes=5,
-        stage_transfer_eval_num_episodes=5,
-        stage_transfer_record_expert_assignments=False,
-        eval_terminate_on_success=True,
+        distill_batch_size=1024*16,
+        distill_total_steps=12000,
+        log_frequency=500,
+        save_frequency=12000 // 5,
+        eval_num_episodes=20,
+        eval_terminate_on_success=False,
         num_steps=60000,
         max_collect_devices=args.max_collect_devices,
         collect_workers_per_device=args.collect_workers_per_device,

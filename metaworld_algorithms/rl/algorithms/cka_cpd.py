@@ -34,13 +34,9 @@ from .cpd import CPD, CPDConfig
 class CKACPDConfig(CPDConfig):
     """CPD with CKA-style action-head knowledge-vector adaptation."""
 
-    use_cka: bool = True
     cka_learning_rate: float | None = None
     cka_alpha_learning_rate: float | None = None
-    cka_orthogonal_coef: float = 1e-3
-    cka_vector_norm_coef: float = 1e-5
     cka_max_pool_size: int = 40
-    cka_merge_threshold: float = 0.98
 
 
 def _tree_zeros_like(tree):
@@ -145,38 +141,6 @@ def _vector_cosine(a: FrozenDict, b: FrozenDict) -> float:
     return float(np.dot(avec, bvec) / denom)
 
 
-def _tree_l2_norm_sq(tree) -> Array:
-    leaves = jax.tree_util.tree_leaves(tree)
-    if not leaves:
-        return jnp.asarray(0.0, dtype=jnp.float32)
-    return sum(jnp.sum(jnp.square(jnp.asarray(leaf))) for leaf in leaves)
-
-
-def _tree_dot(a, b) -> Array:
-    return sum(
-        jnp.sum(jnp.asarray(a_leaf) * jnp.asarray(b_leaf))
-        for a_leaf, b_leaf in zip(
-            jax.tree_util.tree_leaves(a),
-            jax.tree_util.tree_leaves(b),
-        )
-    )
-
-
-def _orthogonal_loss(current_vector: FrozenDict, pool_vectors: tuple[FrozenDict, ...]) -> Array:
-    if not pool_vectors:
-        return jnp.asarray(0.0, dtype=jnp.float32)
-    current = _to_plain_dict(current_vector)
-    current_norm = _tree_l2_norm_sq(current)
-    losses = []
-    for vector in pool_vectors:
-        vector = _to_plain_dict(_as_fc_vector(vector))
-        vector_norm = _tree_l2_norm_sq(vector)
-        denom = jnp.maximum(current_norm * vector_norm, 1e-12)
-        cos_sq = jnp.square(_tree_dot(current, vector)) / denom
-        losses.append(jnp.where(vector_norm > 1e-12, cos_sq, 0.0))
-    return jnp.mean(jnp.stack(losses))
-
-
 class CKACPD(CPD):
     @override
     @staticmethod
@@ -251,8 +215,7 @@ class CKACPD(CPD):
         learning_rate: float | None = None,
         batch_size: int | None = None,
         log_frequency: int = 100,
-        eval_frequency: int = 0,
-        eval_fn=None,
+        save_frequency: int = 0,
         checkpoint_fn=None,
         **kwargs,
     ) -> Self:
@@ -273,19 +236,15 @@ class CKACPD(CPD):
                 wandb_enabled=track,
                 max_update_steps=config.total_steps,
                 log_frequency=log_frequency,
-                eval_frequency=eval_frequency,
+                save_frequency=save_frequency,
                 plateau_threshold=kwargs.get("plateau_threshold", 0.0),
                 plateau_patience=kwargs.get("plateau_patience", 3),
                 plateau_scale=kwargs.get("plateau_scale", 0.1),
-                eval_fn=eval_fn,
                 checkpoint_fn=checkpoint_fn,
                 warmup_step=kwargs.get("warmup_step", 0),
                 post_warmup_freeze=kwargs.get("post_warmup_freeze", "gating"),
                 old_num_experts=kwargs.get("old_num_experts", None),
             )[0]
-
-        if not getattr(self.CPD_config_copy, "use_cka", True):
-            return run_cpd_update()
 
         if distillation_dataset is None:
             raise ValueError("CKACPD.train requires a distillation_dataset.")
@@ -320,8 +279,7 @@ class CKACPD(CPD):
             wandb_enabled=track,
             max_update_steps=config.total_steps,
             log_frequency=log_frequency,
-            eval_frequency=eval_frequency,
-            eval_fn=eval_fn,
+            save_frequency=save_frequency,
             checkpoint_fn=checkpoint_fn,
         )[0]
 
@@ -375,8 +333,7 @@ class CKACPD(CPD):
         wandb_enabled: bool = False,
         max_update_steps: int | None = None,
         log_frequency: int = 100,
-        eval_frequency: int = 0,
-        eval_fn=None,
+        save_frequency: int = 0,
         checkpoint_fn=None,
     ) -> tuple[Self, LogDict]:
         observations = np.asarray(jax.device_get(distillation_dataset["observations"]))
@@ -415,9 +372,6 @@ class CKACPD(CPD):
             self.stats["dropout_key"] = jax.random.PRNGKey(42)
         if "aux_loss_coef" not in self.stats:
             self.stats["aux_loss_coef"] = 0.1
-        orthogonal_coef = float(getattr(self.CPD_config_copy, "cka_orthogonal_coef", 1e-3))
-        vector_norm_coef = float(getattr(self.CPD_config_copy, "cka_vector_norm_coef", 1e-5))
-
         @jax.jit
         def loss_fn(cka_params: dict, batch: dict):
             params = _compose_params(
@@ -453,14 +407,9 @@ class CKACPD(CPD):
                 raw = mse
                 loss = mse + self.stats["aux_loss_coef"] * aux_loss
                 raw_key = "losses/distill_mse_loss"
-            orth_loss = _orthogonal_loss(cka_params["vector"], pool_vectors)
-            norm_loss = _tree_l2_norm_sq(_to_plain_dict(cka_params["vector"]))
-            loss = loss + orthogonal_coef * orth_loss + vector_norm_coef * norm_loss
             return loss, {
                 raw_key: raw,
                 "losses/aux_loss": self.stats["aux_loss_coef"] * aux_loss,
-                "losses/cka_orthogonal_loss": orthogonal_coef * orth_loss,
-                "losses/cka_vector_norm_loss": vector_norm_coef * norm_loss,
                 "expert_assign": (expert_assign, expert_weight),
             }
 
@@ -476,7 +425,6 @@ class CKACPD(CPD):
         rng = np.random.default_rng(int(jax.device_get(key[0])))
         logs = defaultdict(list)
         recent_losses = []
-        best_eval_score = -float("inf")
         best_params = None
         best_vector = None
         best_beta = None
@@ -493,27 +441,19 @@ class CKACPD(CPD):
                 state.params["vector"],
             )
 
-        def run_eval_and_checkpoint() -> None:
-            nonlocal best_eval_score, best_params, best_vector, best_beta
-            if eval_fn is None:
+        def run_checkpoint() -> None:
+            nonlocal best_params, best_vector, best_beta
+            if checkpoint_fn is None:
                 return
             composed_params = composed_params_from_state(cka_state)
             current_model = self.replace(
                 policy=self.policy.replace(params=composed_params),
                 key=key,
             )
-            start = time.time()
-            eval_score, eval_logs = eval_fn(current_model)
-            eval_logs["time/eval_seconds"] = time.time() - start
-            if wandb_enabled:
-                wandb.log(eval_logs, step=self.stats["step"])
-            if eval_score > best_eval_score:
-                best_eval_score = eval_score
-                best_params = composed_params
-                best_vector = _to_frozen_dict(cka_state.params["vector"])
-                best_beta = jax.device_get(cka_state.params["beta"])
-                if checkpoint_fn is not None:
-                    checkpoint_fn(current_model, eval_score)
+            best_params = composed_params
+            best_vector = _to_frozen_dict(cka_state.params["vector"])
+            best_beta = jax.device_get(cka_state.params["beta"])
+            checkpoint_fn(current_model, float("nan"))
 
         print(
             f"[CKA-CPD] buffer_size={total_size}, batch_size={batch_size}, "
@@ -572,10 +512,10 @@ class CKACPD(CPD):
                 )
                 if wandb_enabled:
                     wandb.log(loss_logs, step=self.stats["step"])
-            if eval_frequency > 0 and update_steps_done % eval_frequency == 0:
-                run_eval_and_checkpoint()
+            if save_frequency > 0 and update_steps_done % save_frequency == 0:
+                run_checkpoint()
 
-        run_eval_and_checkpoint()
+        run_checkpoint()
         final_params = best_params or composed_params_from_state(cka_state)
         final_vector = (
             best_vector

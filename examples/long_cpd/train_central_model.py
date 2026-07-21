@@ -11,14 +11,13 @@ import tyro
 from metaworld_algorithms.config.networks import (
     ContinuousActionPolicyConfig,
     SeqTransformerPolicyConfig,
-    TaskEmbedderConfig,
 )
 from metaworld_algorithms.config.nn import VanillaNetworkConfig, SwitchTransformerBlockConfig
 from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import WorkerPPOConfig
 from metaworld_algorithms.train_student import Run
-from metaworld_algorithms.rl.algorithms import CPDConfig, TEConfig
+from metaworld_algorithms.rl.algorithms import CPDConfig
 from metaworld_algorithms.config.rl import KickstartConfig
 
 try:
@@ -35,7 +34,6 @@ class Args:
     wandb_entity: str | None = None
     data_dir: Path = Path("./run_results")
     teacher_dir: Path = Path("/data/models/hqj/metaworld/teachers")
-    te_dir: Path = Path("./run_results/mt50_te")
     resume: bool = False
     resume_stage: int | None = None
     resume_load_cka_state: bool = True
@@ -50,27 +48,10 @@ def main() -> None:
         seed=args.seed,
         data_dir=args.data_dir,
         teacher_dir=args.teacher_dir,
-        te_dir=args.te_dir,
         env=MetaworldConfig(
             env_id="MT50",
             terminate_on_success=True,
             use_one_hot=False,
-        ),
-        use_te=False,
-        load_task_embedder=True,
-        task_embedding_config = TEConfig(
-            learning_rate=5e-5,
-            obs_dim = 39,
-            seq_len = 256,
-            act_dim = 4,
-            temperature= 0.1,
-            batch_size= 16,
-            policy_config=TaskEmbedderConfig(
-                embedding_dim=128,      # TE输出层
-                hidden_dim=256,         # 特征嵌入层，需要与layers的dim保持一致
-                network_config=SwitchTransformerBlockConfig(dim=256, use_aux_loss=False, causal= False, layer_norm_exp=False),
-                block_depth=2,
-            ),
         ),
         central_algorithm_config = CPDConfig(
             num_tasks=1,
@@ -87,12 +68,6 @@ def main() -> None:
                 use_tanh = False,
             ),
             hidden_size=256,
-            distill_num_epochs=3,
-            test_envs=40,
-            use_te = False,
-            te_len=128,
-            use_task_one_hot=False,
-            task_one_hot_dim=40,
             use_tanh = False,
             moe_vis = True,
         ),
@@ -124,12 +99,10 @@ def main() -> None:
             use_expert_policy=False,  # 是否使用专家策略进行评估
         ),
         teacher_configs=worker_configs,
-        load_pretrained=False,
-        load_cm_path="first_stage_cm",
         distill_batch_size=1024,
         distill_total_steps=6000,
         log_frequency=100,
-        eval_frequency=1000,
+        save_frequency=1000,
         eval_num_episodes=10,
         num_steps=60000,
         max_collect_devices=args.max_collect_devices,

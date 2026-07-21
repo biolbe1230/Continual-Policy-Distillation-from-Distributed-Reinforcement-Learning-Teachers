@@ -330,11 +330,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         learning_rate: float | None = None,
         batch_size: int | None = None,
         log_frequency: int = 100,
-        eval_frequency: int = 0,
+        save_frequency: int = 0,
         plateau_threshold: float = 0.0,
         plateau_patience: int = 3,
         plateau_scale: float = 0.1,
-        eval_fn: Callable[[Self], tuple[float, LogDict]] | None = None,
         checkpoint_fn: Callable[[Self, float], None] | None = None,
         warmup_step: int = 0,
         post_warmup_freeze: Literal["gating", "unfreeze"] = "gating",
@@ -355,11 +354,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             wandb_enabled=track,
             max_update_steps=config.total_steps,
             log_frequency=log_frequency,
-            eval_frequency=eval_frequency,
+            save_frequency=save_frequency,
             plateau_threshold=plateau_threshold,
             plateau_patience=plateau_patience,
             plateau_scale=plateau_scale,
-            eval_fn=eval_fn,
             checkpoint_fn=checkpoint_fn,
             warmup_step=warmup_step,
             post_warmup_freeze=post_warmup_freeze,
@@ -842,11 +840,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         wandb_enabled: bool = False,
         max_update_steps: int | None = None,
         log_frequency: int = 100,
-        eval_frequency: int = 0,
+        save_frequency: int = 0,
         plateau_threshold: float = 0.0,
         plateau_patience: int = 3,
         plateau_scale: float = 0.1,
-        eval_fn: Callable[[Self], tuple[float, LogDict]] | None = None,
         checkpoint_fn: Callable[[Self, float], None] | None = None,
         warmup_step: int = 0,
         post_warmup_freeze: Literal["gating", "unfreeze"] = "gating",
@@ -1092,47 +1089,29 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
 
 
         update_steps_done = 0
-        best_eval_score = -float("inf")
         warmup_switched = warmup_step <= 0
         last_logged_mse_loss: float | None = None
         plateau_count = 0
         plateau_applied = False
         train_start_time = time.time()
         recent_losses = []
-        last_eval_update_step = -1
         sample_time_accum = 0.0
         transfer_time_accum = 0.0
         update_time_accum = 0.0
         log_window_updates = 0
 
-        def run_eval_and_checkpoint(
+        def run_checkpoint(
             state: TrainState,
-            current_key: PRNGKeyArray,
             current_mask: FrozenDict | None,
         ) -> None:
-            nonlocal best_eval_score, last_eval_update_step
-            if eval_fn is None or last_eval_update_step == update_steps_done:
+            if checkpoint_fn is None:
                 return
-            eval_start_time = time.time()
             current_model = self.replace(
                 policy=self.policy.replace(params=state.params),
-                key=current_key,
+                key=key,
                 _param_mask=current_mask,
             )
-            eval_score, eval_logs = eval_fn(current_model)
-            eval_elapsed = time.time() - eval_start_time
-            eval_logs["time/eval_seconds"] = eval_elapsed
-            print(
-                f"[CPD eval] update_step={update_steps_done}/{total_update_steps}, "
-                f"score={eval_score:.4f}, time={eval_elapsed:.2f}s"
-            )
-            if wandb_enabled:
-                wandb.log(eval_logs, step=self.stats['step'])
-            if eval_score > best_eval_score:
-                best_eval_score = eval_score
-                if checkpoint_fn is not None:
-                    checkpoint_fn(current_model, eval_score)
-            last_eval_update_step = update_steps_done
+            checkpoint_fn(current_model, float("nan"))
 
         print(
             f"[CPD train] buffer_size={total_size}, sample_envs={sample_envs}, "
@@ -1336,11 +1315,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     last_logged_mse_loss = mse_loss_float
 
             if (
-                eval_fn is not None
-                and eval_frequency > 0
-                and update_steps_done % eval_frequency == 0
+                checkpoint_fn is not None
+                and save_frequency > 0
+                and update_steps_done % save_frequency == 0
             ):
-                run_eval_and_checkpoint(state_for_eval(), key, param_mask)
+                run_checkpoint(state_for_eval(), param_mask)
 
             for k, v in aux_info.items():
                 logs[k].append(v)
@@ -1357,7 +1336,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             key=key,
             _param_mask=param_mask,
         )
-        run_eval_and_checkpoint(final_policy_state, key, param_mask)
+        run_checkpoint(final_policy_state, param_mask)
 
         # 8. 准备最终的日志
         final_logs = {"distill/loss": logs["distill/loss"][-1] if logs["distill/loss"] else 0.0}
