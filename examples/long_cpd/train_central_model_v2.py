@@ -102,10 +102,10 @@ def main() -> None:
         ),
         teacher_configs=worker_configs,
         # training config
-        distill_batch_size=1024*16,
+        distill_batch_size=1024*8,
         distill_total_steps=12000,
         log_frequency=500,
-        save_frequency=12000 // 5,
+        save_frequency=12000 // 6,
         eval_num_episodes=20,
         eval_terminate_on_success=False,
         num_steps=60000,
