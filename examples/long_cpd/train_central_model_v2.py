@@ -55,7 +55,6 @@ def main() -> None:
         central_algorithm_config=CKACPDConfig(
             num_tasks=1,
             learning_rate=1e-5,
-            cka_learning_rate=1e-5,
             distill_loss="MSE",
             policy_config=SeqTransformerPolicyConfig(
                 network_config=SwitchTransformerBlockConfig(
@@ -72,6 +71,8 @@ def main() -> None:
             moe_vis=False,
             # CKA config
             cka_max_pool_size=25,
+            cka_learning_rate=1e-5,
+            cka_alpha_learning_rate=1e-5,
         ),
         test_worker_config=WorkerPPOConfig(
             num_tasks=1,

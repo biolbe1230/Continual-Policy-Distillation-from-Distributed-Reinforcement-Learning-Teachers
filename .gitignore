@@ -200,6 +200,7 @@ tmp/
 img/
 img_pca/
 logs/
+tests/
 *.sh
 !train.sh
 !test.sh

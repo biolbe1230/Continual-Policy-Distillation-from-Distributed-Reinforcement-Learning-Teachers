@@ -1,10 +1,11 @@
 """CKA-style continual policy distillation.
 
-This variant keeps the original CPD evaluation/data interface, but after the
-first stage it adapts only the SeqTransformerPolicy action head (``self.fc``)
-through knowledge vectors. The effective policy parameters are:
+This variant keeps the original CPD evaluation/data interface. After the first
+stage, the policy head (``self.fc``) is represented with CKA knowledge vectors,
+while the shared Transformer/MoE backbone remains trainable on the current
+stage data and ER samples. The effective policy parameters are:
 
-    base_params with fc = base_fc + sum_j softmax(beta)_j * pool_j + current_vector
+    current_backbone with fc = base_fc + sum_j softmax(beta)_j * pool_j + current_vector
 """
 
 from collections import defaultdict
@@ -103,6 +104,7 @@ def _compose_params(
     pool_vectors: tuple[FrozenDict, ...],
     beta: Array,
     current_vector: FrozenDict,
+    template_params: FrozenDict | None = None,
 ) -> FrozenDict:
     base_fc = _get_policy_fc(base_params)
     current_vector = _to_plain_dict(current_vector)
@@ -125,7 +127,13 @@ def _compose_params(
         _to_plain_dict(historical_vector),
         current_vector,
     )
-    return _replace_policy_fc(base_params, fc_params)
+    # CKA protects the head decomposition, but the template supplies the
+    # current trainable shared backbone. This is the fuse_heads=True,
+    # fuse_shared=False setting used by the reference implementation.
+    return _replace_policy_fc(
+        base_params if template_params is None else template_params,
+        fc_params,
+    )
 
 
 def _vector_cosine(a: FrozenDict, b: FrozenDict) -> float:
@@ -353,18 +361,31 @@ class CKACPD(CPD):
         current_vector = _tree_zeros_like(_get_policy_fc(base_params))
 
         beta_key = jax.random.fold_in(self.key, int(self.stats.get("cka_stage", 1)))
-        beta = jax.random.normal(beta_key, (len(pool_vectors),), dtype=jnp.float32)
+        # Match the reference implementation's Randn initialization: keep the
+        # initial historical mixture small when the pool grows, while v_k starts
+        # exactly at zero as required by CKA-RL.
+        beta = jax.random.normal(
+            beta_key,
+            (len(pool_vectors),),
+            dtype=jnp.float32,
+        ) / max(1, len(pool_vectors))
+        policy_labels = jax.tree_util.tree_map(lambda _: "shared", self.policy.params)
         vector_labels = jax.tree_util.tree_map(lambda _: "vector", current_vector)
         cka_tx = optax.multi_transform(
             {
+                "shared": optax.adam(learning_rate),
                 "vector": optax.adam(learning_rate),
                 "beta": optax.adam(alpha_learning_rate),
             },
-            {"vector": vector_labels, "beta": "beta"},
+            {"policy": policy_labels, "vector": vector_labels, "beta": "beta"},
         )
         cka_state = TrainState.create(
             apply_fn=self.policy.apply_fn,
-            params={"vector": current_vector, "beta": beta},
+            params={
+                "policy": self.policy.params,
+                "vector": current_vector,
+                "beta": beta,
+            },
             tx=cka_tx,
         )
 
@@ -379,6 +400,7 @@ class CKACPD(CPD):
                 pool_vectors,
                 cka_params["beta"],
                 cka_params["vector"],
+                template_params=cka_params["policy"],
             )
             dist, aux_info = self.policy.apply_fn(
                 params,
@@ -439,6 +461,7 @@ class CKACPD(CPD):
                 pool_vectors,
                 state.params["beta"],
                 state.params["vector"],
+                template_params=state.params["policy"],
             )
 
         def run_checkpoint() -> None:
