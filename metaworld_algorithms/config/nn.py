@@ -177,6 +177,25 @@ class SwitchTransformerBlockConfig(NeuralNetworkConfig):
     layer_norm_exp: bool = False
 
 @dataclass(frozen=True, kw_only=True)
+class BRMoEBlockConfig(NeuralNetworkConfig):
+    dim: int = 256
+    num_experts: int = 16
+    num_task_routers: int = 50
+    num_heads: int = 4
+    top_m_routers: int = 2
+    top_k_experts: int = 3
+    expert_hidden_dim: int = 64
+    shared_hidden_dim: int = 256
+    router_hidden_dim: int | None = None
+    mult: int = 4
+    causal: bool = True
+    dropout_rate: float = 0.05
+    use_aux_loss: bool = True
+    use_shared_expert: bool = True
+    force_current_router_train: bool = True
+    normalize_router_outputs: bool = False
+
+@dataclass(frozen=True, kw_only=True)
 class SwitchTransformerBlockConfig2(NeuralNetworkConfig):
     # 模块输出维度
     dim: int = 256

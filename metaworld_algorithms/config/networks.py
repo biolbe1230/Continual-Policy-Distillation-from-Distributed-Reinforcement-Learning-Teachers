@@ -9,6 +9,7 @@ from .nn import (
     VanillaNetworkConfig,
     TransformerMoEConfig,
     SwitchTransformerBlockConfig,
+    BRMoEBlockConfig,
     NoiseBlockMoEConfig,
 )
 import jax.numpy as jnp
@@ -123,6 +124,24 @@ class SeqTransformerPolicyConfig():
     log_std_max: float | None = 2.0
     """The maximum possible log standard deviation for each action distribution."""
     use_tanh : bool = False
+
+
+@dataclass(frozen=True)
+class BRMoEPolicyConfig():
+    block_depth: int = 1
+
+    network_config: BRMoEBlockConfig = BRMoEBlockConfig()
+
+    kernel_init: Initializer | None = Initializer.HE_UNIFORM
+    bias_init: Initializer | None = Initializer.ZEROS
+
+    log_std_min: float | None = -20.0
+    """The minimum possible log standard deviation for each action distribution."""
+
+    log_std_max: float | None = 2.0
+    """The maximum possible log standard deviation for each action distribution."""
+
+    use_tanh: bool = False
 
 
 @dataclass(frozen=True)

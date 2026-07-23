@@ -10,6 +10,7 @@ from .multi_head import MultiHeadNetwork
 from .paco import PaCoNetwork
 from .soft_modules import SoftModularizationNetwork
 from .switch_transformer import SwitchTransformerBlock
+from .br_moe import BRMoETransformerBlock
 
 from .CBP import CBPSwitchTransformerBlock
 from .decision_trans import DT_Block
@@ -34,6 +35,8 @@ def get_nn_arch_for_config(
         return VanillaNetwork
     elif type(config) is metaworld_algorithms.config.nn.SwitchTransformerBlockConfig:
         return SwitchTransformerBlock
+    elif type(config) is metaworld_algorithms.config.nn.BRMoEBlockConfig:
+        return BRMoETransformerBlock
     # elif type(config) is metaworld_algorithms.config.nn.SwitchTransformerBlockConfig2:
     #     return SwitchTransformerBlock2
     elif type(config) is metaworld_algorithms.config.nn.DT_BlockConfig:

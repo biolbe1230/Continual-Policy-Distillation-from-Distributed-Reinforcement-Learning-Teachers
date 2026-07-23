@@ -29,12 +29,16 @@ from jaxtyping import Array, Float, PRNGKeyArray, PyTree
 import wandb
 from metaworld_algorithms.config.envs import EnvConfig
 from metaworld_algorithms.config.networks import (
-    DistillTransformerPolicyConfig,
     SeqTransformerPolicyConfig,
+    BRMoEPolicyConfig,
     ContinuousActionPolicyConfig,
 )
 from metaworld_algorithms.config.rl import AlgorithmConfig, OffPolicyTrainingConfig
-from metaworld_algorithms.rl.networks import SeqTransformerPolicy, ContinuousActionPolicy
+from metaworld_algorithms.rl.networks import (
+    SeqTransformerPolicy,
+    BRMoEPolicy,
+    ContinuousActionPolicy,
+)
 
 CPD_SEQ_LEN = 1
 from metaworld_algorithms.types import (
@@ -69,19 +73,6 @@ def _eval_action(
     return jnp.clip(action, -1.0, 1.0)
     # return action
 
-@jax.jit
-def _eval_ct_action(
-    policy: TrainState, observation: Observation, task_ids: jnp.ndarray
-) -> Float[Array, "... action_dim"]:
-
-    dist: distrax.Distribution
-    action_preds, _ = policy.apply_fn(
-        {"params": policy.params},
-        x=observation,
-        task_ids=task_ids,
-    )    
-    return action_preds.mode()
-    
 @jax.jit
 def _sample_action_dist(
     policy: TrainState,
@@ -171,7 +162,7 @@ class CPDConfig(AlgorithmConfig):
     """
     初始化参数
     """
-    policy_config: DistillTransformerPolicyConfig | ContinuousActionPolicyConfig = DistillTransformerPolicyConfig()
+    policy_config: SeqTransformerPolicyConfig | BRMoEPolicyConfig | ContinuousActionPolicyConfig = SeqTransformerPolicyConfig()
     normalize_advantages: bool = True
     num_tasks: int = 1
     target_kl: float | None = None
@@ -188,6 +179,8 @@ class CPDConfig(AlgorithmConfig):
     use_tanh: bool = False
     te_len: int = 16
     use_trac: bool = False
+    use_task_id: bool = False
+    task_router_loss_coef: float = 1.0
     # TODO: other configs
 
 
@@ -212,6 +205,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
     use_te : bool = struct.field(pytree_node=False)
     use_task_one_hot: bool = struct.field(pytree_node=False)
     use_tanh : bool = struct.field(pytree_node=False)
+    use_task_id: bool = struct.field(pytree_node=False)
+    task_router_loss_coef: float = struct.field(pytree_node=False)
     moe_vis: bool = struct.field(pytree_node=False)
     num_experts : int = struct.field(pytree_node=False)
     _param_mask: FrozenDict | None = struct.field(pytree_node=False)
@@ -261,6 +256,16 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 )
             print(f"[CPD] Init SeqTransformerPolicy with dummy_obs.shape={dummy_obs.shape}")
             # print(dummy_obs.shape)
+        elif isinstance(config.policy_config, BRMoEPolicyConfig):
+            policy_net = BRMoEPolicy(
+                action_dim=env_config.action_space.shape[0],
+                config=config.policy_config,
+                hidden_dim=config.hidden_size,
+                seq_len=CPD_SEQ_LEN,
+            )
+            print(f"[CPD] Init BRMoEPolicy with dummy_obs.shape={dummy_obs.shape}")
+        else:
+            raise ValueError(f"Unsupported CPD policy config: {type(config.policy_config)}")
             
         optimizer = optax.adam(learning_rate=config.learning_rate)
         # if config.use_trac:
@@ -292,7 +297,13 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             task_embed = None,
             moe_vis = config.moe_vis,
             use_tanh = config.use_tanh,
-            num_experts = config.policy_config.network_config.num_experts,
+            use_task_id=config.use_task_id,
+            task_router_loss_coef=config.task_router_loss_coef,
+            num_experts=getattr(
+                getattr(config.policy_config, "network_config", None),
+                "num_experts",
+                1,
+            ),
             _param_mask = None,
         )
 
@@ -418,7 +429,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
     
     @override
     def eval_action(self, observations: Observation) -> Action:
-        if self.policy_kind != "SeqTransformerPolicy" and self.policy_kind != "SeqMOOREPolicy" and self.policy_kind != "ContextTransformer":
+        if self.policy_kind not in ("SeqTransformerPolicy", "BRMoEPolicy"):
             # print("isn't a sequential model, use normal eval")
             return jax.device_get(_eval_action(self.policy, observations))
         
@@ -466,17 +477,6 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             observations = np.array(processed_observations) 
 
         model_input = jnp.asarray(observations)
-
-        if self.policy_kind == "ContextTransformer":
-            # 为每个环境分配 task id，形状为 (batch,)
-            num_envs = int(self.stats['current_test_envs'])
-            task_ids = jnp.arange(num_envs, dtype=jnp.int32)
-            # print(task_ids.shape)
-            # 调用 ContextTransformer 的 apply_fn 获取动作预测（返回值通常是 (action_preds, aux_info)）
-            action_preds = _eval_ct_action(self.policy, model_input, task_ids)
-            actions_np = jax.device_get(action_preds)
-            self.stats['last_action'] = actions_np
-            return actions_np
         
         dist, aux_info = self.policy.apply_fn(self.policy.params, model_input)
         actions = dist.mode()
@@ -543,6 +543,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         observations = distillation_dataset["observations"]
         teacher_means = distillation_dataset["action_means"] 
         teacher_stds = distillation_dataset["action_stds"]
+        task_ids = distillation_dataset.get("task_id")
 
         def flatten_samples(array: Array) -> Array:
             array = np.asarray(jax.device_get(array))
@@ -553,6 +554,15 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         observations = flatten_samples(observations)
         teacher_means = flatten_samples(teacher_means)
         teacher_stds = flatten_samples(teacher_stds)
+        if self.use_task_id:
+            if task_ids is None:
+                raise ValueError("CPDConfig.use_task_id=True requires distillation_dataset['task_id'].")
+            task_ids = jnp.asarray(task_ids).reshape(-1).astype(jnp.int32)
+            if task_ids.shape[0] != observations.shape[0]:
+                repeat = max(1, observations.shape[0] // max(1, task_ids.shape[0]))
+                task_ids = jnp.repeat(task_ids, repeat)[: observations.shape[0]]
+        else:
+            task_ids = None
 
         distill_optimizer = optax.adam(learning_rate)
         # if self.CPD_config_copy.use_trac:
@@ -852,6 +862,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         observations = distillation_dataset["observations"]
         teacher_means = distillation_dataset["action_means"] 
         teacher_stds = distillation_dataset["action_stds"]
+        task_ids = distillation_dataset.get("task_ids", None)
 
         def flatten_samples(array: Array) -> Array:
             array = jnp.asarray(array)
@@ -893,15 +904,27 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             obs_batch = batch["observations"]
             teacher_means_batch = batch["action_means"]
             teacher_stds_batch = batch["action_stds"]
+            task_ids_batch = batch.get("task_ids")
 
             # print("Shape of obs_batch entering the model: ", obs_batch.shape)
             rngs = {'dropout': self.stats['dropout_key']}
 
-            center_dist, aux_info = distill_policy_state.apply_fn(center_params, obs_batch, deterministic = False,rngs=rngs)
+            if self.policy_kind == "BRMoEPolicy":
+                center_dist, aux_info = distill_policy_state.apply_fn(
+                    center_params,
+                    obs_batch,
+                    task_ids=task_ids_batch,
+                    deterministic=False,
+                    rngs=rngs,
+                )
+            else:
+                center_dist, aux_info = distill_policy_state.apply_fn(center_params, obs_batch, deterministic = False,rngs=rngs)
             aux_loss = aux_info.get("aux_loss", 0.0)
+            task_router_loss = aux_info.get("task_router_loss", 0.0)
             expert_assign = aux_info.get("expert_assignments", None)
             expert_weight = aux_info.get("expert_weights", None)
             aux_loss_coefficient = jnp.maximum(0.002, self.stats['aux_loss_coef'] - (jnp.array(self.stats.get('round_step', 0)) * 0.05 / 1000))
+            task_router_loss_term = self.task_router_loss_coef * task_router_loss
 
             if self.distill_loss == "KL":
                 # print(f"[Sequpdate] teacher dist: {teacher_means_batch.shape}, student dist: {center_dist.mean().shape}")
@@ -910,26 +933,28 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 )
                 
                 kl_loss = jnp.mean(distrax.Distribution.kl_divergence(center_dist, teacher_dist))
-                loss = kl_loss + aux_loss * aux_loss_coefficient
+                loss = kl_loss + aux_loss * aux_loss_coefficient + task_router_loss_term
 
                 return loss, {
                     "losses/distill_kl_loss": kl_loss, 
                     "losses/aux_loss": aux_loss * aux_loss_coefficient,
+                    "losses/task_router_loss": task_router_loss_term,
                     "expert_assign": (expert_assign, expert_weight),
                 }
             elif self.distill_loss == "pureMSE":
                 student_means = center_dist.mode()
-                loss = jnp.mean((student_means - teacher_means_batch) ** 2) + aux_loss_coefficient * aux_loss
+                loss = jnp.mean((student_means - teacher_means_batch) ** 2) + aux_loss_coefficient * aux_loss + task_router_loss_term
                 return loss, {
                     "losses/distill_mse_loss": loss, 
                     "losses/aux_loss": aux_loss * aux_loss_coefficient, 
+                    "losses/task_router_loss": task_router_loss_term,
                     "expert_assign": (expert_assign, expert_weight)
                 }
             elif self.distill_loss == "MSE":
                 student_means = center_dist.mode()
                 loss = jnp.mean((student_means - teacher_means_batch) ** 2)
                 tmp_loss = loss
-                loss = loss + aux_loss_coefficient * aux_loss
+                loss = loss + aux_loss_coefficient * aux_loss + task_router_loss_term
                 # if ewc_params is not None:
                 #     jprint("Loss: {loss}; Aux loss: {aux_loss}; EWC penalty: {ewc_penalty}", 
                 #         loss=tmp_loss, aux_loss=aux_loss, ewc_penalty=ewc_penalty
@@ -938,6 +963,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 return loss, {
                     "losses/distill_mse_loss": tmp_loss,
                     "losses/aux_loss": aux_loss * aux_loss_coefficient,
+                    "losses/task_router_loss": task_router_loss_term,
                     "expert_assign": (expert_assign, expert_weight),
                 }         
 
@@ -1126,12 +1152,14 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             batch_obs = observations[batch_indices]
             batch_means = teacher_means[batch_indices]
             batch_stds = teacher_stds[batch_indices]
+            batch_task_ids = task_ids[batch_indices] if task_ids is not None else None
             dropout_key, new_dropout_key = jax.random.split(self.stats['dropout_key'])
 
             batch = {
                 "observations": batch_obs,
                 "action_means": batch_means,
                 "action_stds": batch_stds,
+                "task_ids": batch_task_ids,
                 "gating_targets": None,
             }
 
@@ -1385,8 +1413,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         config = self.CPD_config_copy
         env_config = self.env_config_copy
 
-        if self.policy_kind != "SeqTransformerPolicy":
-            print(f"\033[31m[CPD Expand] Skipped. Policy is {self.policy_kind}, expected SeqTransformerPolicy.\033[0m")
+        if self.policy_kind not in ("SeqTransformerPolicy", "BRMoEPolicy"):
+            print(
+                f"\033[31m[CPD Expand] Skipped. Policy is {self.policy_kind}, "
+                "expected SeqTransformerPolicy or BRMoEPolicy.\033[0m"
+            )
             return self
         if num_experts_to_add <= 0:
             print("\033[33m[CPD Expand] No experts requested; keeping the current model unchanged.\033[0m")
@@ -1427,7 +1458,12 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             policy_config=new_policy_config
         )
 
-        new_policy_net = SeqTransformerPolicy(
+        policy_cls = (
+            BRMoEPolicy
+            if self.policy_kind == "BRMoEPolicy"
+            else SeqTransformerPolicy
+        )
+        new_policy_net = policy_cls(
             action_dim=env_config.action_space.shape[0],
             config=new_config.policy_config,
             hidden_dim=new_config.hidden_size,
@@ -1458,17 +1494,28 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 old_val = old_params_flat[key]
                 
                 # === Case A: Gate (路由) ===
-                if 'moe' in key and 'gate' in key and 'fc' in key:
+                is_switch_gate = 'moe' in key and 'gate' in key and 'fc' in key
+                is_br_router = 'br_moe' in key and 'expert_routers' in key
+                is_expert_bank = (
+                    ('moe' in key and 'experts' in key)
+                    or (
+                        'br_moe' in key
+                        and 'experts' in key
+                        and 'shared_expert' not in key
+                    )
+                )
+
+                if is_switch_gate or is_br_router:
                     if 'kernel' in key: 
                         # shape: (hidden, new_total_experts)
                         # 1. 恢复旧权重
-                        merged_val = new_val.at[:, :old_num_experts].set(old_val)
+                        merged_val = new_val.at[..., :old_num_experts].set(old_val)
                         rng, noise_rng = jax.random.split(rng)
-                        copied_columns = old_val[:, source_indices]
+                        copied_columns = jnp.take(old_val, source_indices, axis=-1)
                         copied_columns += (
                             jax.random.normal(noise_rng, copied_columns.shape) * 1e-4
                         )
-                        merged_val = merged_val.at[:, old_num_experts:].set(copied_columns)
+                        merged_val = merged_val.at[..., old_num_experts:].set(copied_columns)
                         
                         # 2. 构建掩码 (0.0 = Freeze, 1.0 = Train)
                         # 冻结指向旧专家的路由权重 (前 old_num_experts 列设为 0)
@@ -1478,13 +1525,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                         mask_flat[key] = mask_val
                         
                     elif 'bias' in key:
-                        merged_val = new_val.at[:old_num_experts].set(old_val)
+                        merged_val = new_val.at[..., :old_num_experts].set(old_val)
                         # Give copied experts a short warm-up advantage. With
                         # hard top-k, a negative bias can leave them with zero
                         # gradient forever.
-                        merged_val = merged_val.at[old_num_experts:].set(
-                            jnp.max(old_val) + 0.1
-                        )
+                        merged_val = merged_val.at[..., old_num_experts:].set(jnp.max(old_val) + 0.1)
 
                         mask_val = jnp.ones_like(merged_val, dtype=jnp.float32)
                         # mask_val = mask_val.at[:old_num_experts].set(0.0)
@@ -1496,7 +1541,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     merged_params_flat[key] = merged_val
 
                 # === Case B: Expert (专家) 权重 ===
-                elif 'moe' in key and 'experts' in key:
+                elif is_expert_bank:
                     # shape: (new_total_experts, input, output)
                     # 1. 恢复旧专家
                     merged_val = new_val.at[:old_num_experts, ...].set(old_val)
@@ -1643,9 +1688,12 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         old_num_experts = max(0, min(old_num_experts, self.num_experts))
         for key, leaf in params_flat.items():
             mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
-            if 'moe' in key and 'gate' in key and old_num_experts > 0:
+            is_gate = ('moe' in key and 'gate' in key) or (
+                'br_moe' in key and 'expert_routers' in key
+            )
+            if is_gate and old_num_experts > 0:
                 mask_val = mask_val.at[..., :old_num_experts].set(0.0)
-            elif 'moe' not in key:
+            elif 'moe' not in key and 'br_moe' not in key:
                 mask_val = jnp.full_like(leaf, shared_scale, dtype=jnp.float32)
             mask_flat[key] = mask_val
 
@@ -1664,7 +1712,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         params_flat = flatten_dict(params_un)
         mask_flat = {}
         for key, leaf in params_flat.items():
-            if 'moe' in key and 'gate' in key:
+            is_gate = ('moe' in key and 'gate' in key) or (
+                'br_moe' in key and 'expert_routers' in key
+            )
+            if is_gate:
                 mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
             else:
                 mask_val = jnp.full_like(leaf, scale, dtype=jnp.float32)
@@ -1681,7 +1732,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         params_flat = flatten_dict(params_un)
         mask_flat = {}
         for key, leaf in params_flat.items():
-            if 'moe' in key and 'gate' in key:
+            is_gate = ('moe' in key and 'gate' in key) or (
+                'br_moe' in key and 'expert_routers' in key
+            )
+            if is_gate:
                 mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
             else:
                 mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
@@ -1705,9 +1759,20 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         frozen_experts = max(0, min(frozen_experts, self.num_experts))
         for key, leaf in params_flat.items():
             mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
-            if 'moe' in key and 'experts' in key and frozen_experts > 0:
+            is_gate = ('moe' in key and 'gate' in key) or (
+                'br_moe' in key and 'expert_routers' in key
+            )
+            is_expert_bank = (
+                ('moe' in key and 'experts' in key)
+                or (
+                    'br_moe' in key
+                    and 'experts' in key
+                    and 'shared_expert' not in key
+                )
+            )
+            if is_expert_bank and frozen_experts > 0:
                 mask_val = mask_val.at[:frozen_experts, ...].set(0.0)
-            elif 'moe' in key and 'gate' in key:
+            elif is_gate:
                 if freeze_all_gate:
                     mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
                 elif frozen_experts > 0:
@@ -1725,9 +1790,20 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         for key, leaf in params_flat.items():
             # Expansion warm-up: train the router and newly added experts only.
             mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
-            if 'moe' in key and 'experts' in key:
+            is_gate = ('moe' in key and 'gate' in key) or (
+                'br_moe' in key and 'expert_routers' in key
+            )
+            is_expert_bank = (
+                ('moe' in key and 'experts' in key)
+                or (
+                    'br_moe' in key
+                    and 'experts' in key
+                    and 'shared_expert' not in key
+                )
+            )
+            if is_expert_bank:
                 mask_val = mask_val.at[old_num_experts:, ...].set(1.0)
-            elif 'moe' in key and 'gate' in key:
+            elif is_gate:
                 # Preserve all old router logits; train only columns/biases
                 # belonging to the newly appended experts.
                 mask_val = mask_val.at[..., old_num_experts:].set(1.0)
@@ -1746,7 +1822,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         mask_flat = {}
         for key, leaf in params_flat.items():
             mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
-            if 'moe' in key and 'gate' in key:
+            is_gate = ('moe' in key and 'gate' in key) or (
+                'br_moe' in key and 'expert_routers' in key
+            )
+            if is_gate:
                 mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
             mask_flat[key] = mask_val
 
