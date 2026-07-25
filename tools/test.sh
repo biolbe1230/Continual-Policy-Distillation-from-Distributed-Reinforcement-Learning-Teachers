@@ -10,8 +10,8 @@ exec 2>&1
 #     --data_dir ${root_dir} \
 #     --run_name "CKACPD_mt40_2" \
 
-CUDA_VISIBLE_DEVICES=0 SLCPD_EVAL_WORKERS_PER_DEVICE=8 PYTHONWARNINGS="ignore::UserWarning" \
-python examples/long_cpd/test_central_model_v3.py \
+CUDA_VISIBLE_DEVICES=1,2 SLCPD_EVAL_WORKERS_PER_DEVICE=8 PYTHONWARNINGS="ignore::UserWarning" \
+python examples/long_cpd/test_central_model.py \
     --seed 42 \
     --data_dir ${root_dir} \
-    --run_name "BRMoE_CPD_1" \
+    --run_name "CKACPD_mt40_2" \

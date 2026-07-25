@@ -358,7 +358,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         lr = self.CPD_config_copy.learning_rate if learning_rate is None else learning_rate
         bsz = config.batch_size if batch_size is None else batch_size
 
-        return self.Sequpdate(
+        return self.update(
             distillation_dataset,
             learning_rate=lr,
             batch_size=bsz,
@@ -533,8 +533,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             for key, p in self.params.items()
         }
         
-    @override
-    def update(
+    def _legacy_update(
         self,
         distillation_dataset: dict[str, Array],
         learning_rate: float = 3e-4,
@@ -840,7 +839,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         return mean_success_per_task
 
 
-    def Sequpdate(
+    @override
+    def update(
         self,
         distillation_dataset: dict[str, Array],
         learning_rate: float = 3e-4,
@@ -860,9 +860,12 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         old_num_experts: int | None = None,
     ) -> tuple[Self, LogDict]:
         observations = distillation_dataset["observations"]
-        teacher_means = distillation_dataset["action_means"] 
+        teacher_means = distillation_dataset["action_means"]
         teacher_stds = distillation_dataset["action_stds"]
-        task_ids = distillation_dataset.get("task_ids", None)
+        task_ids = distillation_dataset.get(
+            "task_ids",
+            distillation_dataset.get("task_id", None),
+        )
 
         def flatten_samples(array: Array) -> Array:
             array = jnp.asarray(array)
@@ -873,6 +876,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         observations = flatten_samples(observations)
         teacher_means = flatten_samples(teacher_means)
         teacher_stds = flatten_samples(teacher_stds)
+        if task_ids is not None:
+            task_ids = jnp.asarray(task_ids).reshape((-1,))
 
         if 'dropout_key' not in self.stats:
             self.stats['dropout_key'] = jax.random.PRNGKey(42)
@@ -1103,7 +1108,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             )
 
         total_size = observations.shape[0]
-        sample_envs = int(distillation_dataset["observations"].shape[1]) if distillation_dataset["observations"].ndim >= 3 else 1
+        sample_envs = 1
         total_update_steps = (
             max_update_steps // max(1, sample_envs)
             if max_update_steps is not None
@@ -1371,6 +1376,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         # print(final_logs)
         print(f"[CPD train] Finished {update_steps_done} update steps.", final_logs)
         return updated_self, final_logs
+
+    def Sequpdate(self, *args, **kwargs) -> tuple[Self, LogDict]:
+        """Backward-compatible alias for older experiment scripts."""
+        return self.update(*args, **kwargs)
 
 
 

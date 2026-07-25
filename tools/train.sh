@@ -16,23 +16,23 @@ exec 2>&1
 #     --teacher_dir /data/models/hqj/metaworld/teachers \
 #     --track
 
-# CUDA_VISIBLE_DEVICES=0 PYTHONWARNINGS="ignore::UserWarning" \
-# python examples/long_cpd/train_central_model_v2.py \
-#     --wandb_project cpd_metaworld \
-#     --wandb_entity CPD-VLA\
-#     --seed 42 \
-#     --run_name CKACPD_mt40_2 \
-#     --data_dir ${root_dir} \
-#     --teacher_dir /data/models/hqj/metaworld/teachers \
-#     --track \
-#     --resume --resume_stage 1 \
-
 CUDA_VISIBLE_DEVICES=0 PYTHONWARNINGS="ignore::UserWarning" \
-python examples/long_cpd/train_central_model_v3.py \
+python examples/long_cpd/train_central_model_v2.py \
     --wandb_project cpd_metaworld \
     --wandb_entity CPD-VLA\
     --seed 42 \
-    --run_name BRMoE_CPD_1 \
+    --run_name CKACPD_mt40_2 \
     --data_dir ${root_dir} \
     --teacher_dir /data/models/hqj/metaworld/teachers \
     --track \
+    # --resume --resume_stage 1 \
+
+# CUDA_VISIBLE_DEVICES=0 PYTHONWARNINGS="ignore::UserWarning" \
+# python examples/long_cpd/train_central_model_v3.py \
+#     --wandb_project cpd_metaworld \
+#     --wandb_entity CPD-VLA\
+#     --seed 42 \
+#     --run_name BRMoE_CPD_1 \
+#     --data_dir ${root_dir} \
+#     --teacher_dir /data/models/hqj/metaworld/teachers \
+#     --track \

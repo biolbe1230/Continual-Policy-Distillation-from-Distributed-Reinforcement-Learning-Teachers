@@ -176,6 +176,8 @@ class CKACPD(CPD):
             num_experts=base.num_experts,
             _param_mask=base._param_mask,
             stats=base.stats,
+            use_task_id=False,
+            task_router_loss_coef=1.0,
         )
 
     def compose_stage_policy(self, stage_number: int) -> "CKACPD":
@@ -236,7 +238,7 @@ class CKACPD(CPD):
                 else learning_rate
             )
             bsz = config.batch_size if batch_size is None else batch_size
-            return CPD.Sequpdate(
+            return CPD.update(
                 self,
                 distillation_dataset,
                 learning_rate=lr,
@@ -270,7 +272,7 @@ class CKACPD(CPD):
             print("[CKA-CPD] Stage 1 trained normally; committed policy as CKA base and null vector.")
             return trained.replace(stats=stats)
 
-        return self.Sequpdate(
+        return self.update(
             distillation_dataset,
             learning_rate=(
                 self.CPD_config_copy.cka_learning_rate
@@ -289,16 +291,27 @@ class CKACPD(CPD):
             log_frequency=log_frequency,
             save_frequency=save_frequency,
             checkpoint_fn=checkpoint_fn,
+            append_knowledge_vector=kwargs.get("append_knowledge_vector", True),
+            train_current_vector=kwargs.get("train_current_vector", True),
+            active_pool_size=kwargs.get("active_pool_size", None),
+            fixed_current_vector=kwargs.get("fixed_current_vector", None),
         )[0]
 
-    def _append_knowledge_vector(self, vector: FrozenDict) -> dict:
+    def _append_knowledge_vector(
+        self,
+        vector: FrozenDict,
+    ) -> dict:
         stats = dict(self.stats)
         pool = [_as_fc_vector(vector) for vector in stats.get("cka_pool", [])]
-        pool.append(_as_fc_vector(vector))
 
         max_size = int(getattr(self.CPD_config_copy, "cka_max_pool_size", 40))
-        if len(pool) > max_size:
-            pool = self._merge_similar_vectors(pool, max_size)
+        if max_size <= 0:
+            raise ValueError("cka_max_pool_size must be positive.")
+        if max_size == 1:
+            pool = []
+        elif len(pool) >= max_size:
+            pool = self._merge_similar_vectors(pool, max_size - 1)
+        pool.append(_as_fc_vector(vector))
         stats["cka_pool"] = pool
         stats["cka_stage"] = int(stats.get("cka_stage", 1)) + 1
         return stats
@@ -323,16 +336,12 @@ class CKACPD(CPD):
                     pool[j],
                 )
             )
-            pool = [
-                vector
-                for idx, vector in enumerate(pool)
-                if idx not in {i, j}
-            ]
+            pool = [vector for idx, vector in enumerate(pool) if idx not in {i, j}]
             pool.append(merged)
             print(f"[CKA-CPD] Merged pool vectors {i} and {j}; cosine={best_sim:.4f}.")
         return pool
 
-    def Sequpdate(
+    def update(
         self,
         distillation_dataset: dict[str, Array],
         learning_rate: float,
@@ -343,38 +352,61 @@ class CKACPD(CPD):
         log_frequency: int = 100,
         save_frequency: int = 0,
         checkpoint_fn=None,
+        append_knowledge_vector: bool = True,
+        train_current_vector: bool = True,
+        active_pool_size: int | None = None,
+        fixed_current_vector: FrozenDict | None = None,
     ) -> tuple[Self, LogDict]:
         observations = np.asarray(jax.device_get(distillation_dataset["observations"]))
         teacher_means = np.asarray(jax.device_get(distillation_dataset["action_means"]))
         teacher_stds = np.asarray(jax.device_get(distillation_dataset["action_stds"]))
-        observations = observations.reshape((-1, observations.shape[-1]))
-        teacher_means = teacher_means.reshape((-1, teacher_means.shape[-1]))
-        teacher_stds = teacher_stds.reshape((-1, teacher_stds.shape[-1]))
 
         base_params = self.stats["cka_base_params"]
-        pool_vectors = tuple(
+        all_pool_vectors = tuple(
             _as_fc_vector(vector)
             for vector in self.stats.get("cka_pool", [])
         )
+        if active_pool_size is not None:
+            pool_vectors = all_pool_vectors[: int(active_pool_size)]
+        else:
+            pool_vectors = all_pool_vectors
         if not pool_vectors:
             pool_vectors = (_tree_zeros_like(_get_policy_fc(base_params)),)
-        current_vector = _tree_zeros_like(_get_policy_fc(base_params))
+        current_vector = (
+            _tree_zeros_like(_get_policy_fc(base_params))
+            if fixed_current_vector is None
+            else _as_fc_vector(fixed_current_vector)
+        )
 
-        beta_key = jax.random.fold_in(self.key, int(self.stats.get("cka_stage", 1)))
-        # Match the reference implementation's Randn initialization: keep the
-        # initial historical mixture small when the pool grows, while v_k starts
-        # exactly at zero as required by CKA-RL.
-        beta = jax.random.normal(
-            beta_key,
-            (len(pool_vectors),),
-            dtype=jnp.float32,
-        ) / max(1, len(pool_vectors))
+        stage_key = f"stage{int(self.stats.get('cka_stage', 1))}"
+        stored_alpha = self.stats.get("cka_stage_alphas", {}).get(stage_key)
+        if not append_knowledge_vector and stored_alpha is not None:
+            alpha = np.asarray(stored_alpha, dtype=np.float32)
+            if len(alpha) >= len(pool_vectors):
+                alpha = alpha[: len(pool_vectors)]
+            else:
+                alpha = np.pad(
+                    alpha,
+                    (0, len(pool_vectors) - len(alpha)),
+                    constant_values=1e-8,
+                )
+            alpha = alpha / max(float(np.sum(alpha)), 1e-8)
+            beta = jnp.log(jnp.asarray(alpha, dtype=jnp.float32) + 1e-8)
+        else:
+            beta_key = jax.random.fold_in(self.key, int(self.stats.get("cka_stage", 1)))
+            beta = jax.random.normal(
+                beta_key,
+                (len(pool_vectors),),
+                dtype=jnp.float32,
+            ) / max(1, len(pool_vectors))
         policy_labels = jax.tree_util.tree_map(lambda _: "shared", self.policy.params)
-        vector_labels = jax.tree_util.tree_map(lambda _: "vector", current_vector)
+        vector_label = "vector" if train_current_vector else "frozen"
+        vector_labels = jax.tree_util.tree_map(lambda _: vector_label, current_vector)
         cka_tx = optax.multi_transform(
             {
                 "shared": optax.adam(learning_rate),
                 "vector": optax.adam(learning_rate),
+                "frozen": optax.set_to_zero(),
                 "beta": optax.adam(alpha_learning_rate),
             },
             {"policy": policy_labels, "vector": vector_labels, "beta": "beta"},
@@ -412,23 +444,17 @@ class CKACPD(CPD):
             expert_assign = aux_info.get("expert_assignments", None)
             expert_weight = aux_info.get("expert_weights", None)
             student_means = dist.mode()
-            mse = jnp.mean((student_means - batch["action_means"]) ** 2)
             if self.distill_loss == "KL":
                 teacher_dist = distrax.MultivariateNormalDiag(
                     loc=batch["action_means"],
                     scale_diag=batch["action_stds"],
                 )
                 raw = jnp.mean(distrax.Distribution.kl_divergence(dist, teacher_dist))
-                loss = raw + self.stats["aux_loss_coef"] * aux_loss
                 raw_key = "losses/distill_kl_loss"
-            elif self.distill_loss == "pureMSE":
-                raw = mse
-                loss = mse
-                raw_key = "losses/distill_mse_loss"
             else:
-                raw = mse
-                loss = mse + self.stats["aux_loss_coef"] * aux_loss
+                raw = jnp.mean((student_means - batch["action_means"]) ** 2)
                 raw_key = "losses/distill_mse_loss"
+            loss = raw + self.stats["aux_loss_coef"] * aux_loss
             return loss, {
                 raw_key: raw,
                 "losses/aux_loss": self.stats["aux_loss_coef"] * aux_loss,
@@ -554,13 +580,19 @@ class CKACPD(CPD):
             policy=self.policy.replace(params=final_params),
             key=key,
         )
+        final_alpha = np.asarray(jax.nn.softmax(final_beta), dtype=np.float32)
         vector = final_vector
-        stats = updated._append_knowledge_vector(vector)
-        stage_key = f"stage{int(self.stats.get('cka_stage', 1)) + 1}"
+        if append_knowledge_vector:
+            stats = updated._append_knowledge_vector(vector)
+            stage_key = f"stage{int(self.stats.get('cka_stage', 1)) + 1}"
+        else:
+            stats = dict(updated.stats)
+            stage_key = f"stage{int(stats.get('cka_stage', 1))}"
         stage_vectors = dict(stats.get("cka_stage_vectors", {}))
         stage_alphas = dict(stats.get("cka_stage_alphas", {}))
-        stage_vectors[stage_key] = vector
-        stage_alphas[stage_key] = np.asarray(jax.nn.softmax(final_beta), dtype=np.float32)
+        if append_knowledge_vector:
+            stage_vectors[stage_key] = vector
+        stage_alphas[stage_key] = final_alpha
         stats["cka_stage_vectors"] = stage_vectors
         stats["cka_stage_alphas"] = stage_alphas
         updated = updated.replace(stats=stats)

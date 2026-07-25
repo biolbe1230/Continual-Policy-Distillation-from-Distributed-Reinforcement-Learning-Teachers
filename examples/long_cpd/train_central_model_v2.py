@@ -63,7 +63,7 @@ def main() -> None:
                     num_experts=16,causal= True,
                     mult=4, layer_norm_exp=False
                 ),
-                block_depth=3,
+                block_depth=1,
                 use_tanh = False,
             ),
             hidden_size=256,
@@ -104,9 +104,9 @@ def main() -> None:
         teacher_configs=worker_configs,
         # training config
         distill_batch_size=1024*8,
-        distill_total_steps=12000,
+        distill_total_steps=10000,
         log_frequency=500,
-        save_frequency=12000 // 6,
+        save_frequency=10000 // 5,
         eval_num_episodes=20,
         eval_terminate_on_success=False,
         num_steps=60000,
