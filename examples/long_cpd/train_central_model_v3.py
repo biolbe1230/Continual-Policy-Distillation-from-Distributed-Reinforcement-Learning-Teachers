@@ -36,8 +36,8 @@ class Args:
     resume: bool = False
     resume_stage: int | None = None
     resume_load_cka_state: bool = True
-    max_collect_devices: int = 4
-    collect_workers_per_device: int = 2
+    max_collect_devices: int = 2
+    collect_workers_per_device: int = 16
 
 
 def main() -> None:
@@ -60,8 +60,8 @@ def main() -> None:
             policy_config=BRMoEPolicyConfig(
                 network_config=BRMoEBlockConfig(
                     dim=256,
-                    num_experts=16,
-                    num_task_routers=50,
+                    num_experts=32,
+                    num_task_routers=20,
                     top_m_routers=2,
                     top_k_experts=3,
                     expert_hidden_dim=64,
@@ -109,23 +109,28 @@ def main() -> None:
             use_expert_policy=False,
         ),
         teacher_configs=worker_configs,
-        distill_batch_size=1024,
-        distill_total_steps=6000,
-        log_frequency=100,
-        save_frequency=1000,
-        eval_num_episodes=10,
+        # training config
+        distill_batch_size=1024*8,
+        distill_total_steps=10000,
+        log_frequency=500,
+        save_frequency=10000 // 5,
+        eval_num_episodes=20,
         num_steps=60000,
         max_collect_devices=args.max_collect_devices,
         collect_workers_per_device=args.collect_workers_per_device,
+        # replay config
         use_replay=True,
         replay_ratio=0.05,
-        replay_merge_ratio=0.25,
+        replay_merge_ratio=1.0,
+        # expansion config
         use_expand=False,
         num_experts_to_add=2,
         max_experts=16,
+        # freeze config.
         disable_param_freeze=True,
         plateau_threshold=1e-5,
         plateau_patience=3,
+        # resume config
         resume=args.resume,
         resume_stage=args.resume_stage,
         resume_load_cka_state=args.resume_load_cka_state,

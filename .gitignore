@@ -202,8 +202,6 @@ img_pca/
 logs/
 tests/
 *.sh
-!train.sh
-!test.sh
 
-test*.py
+
 MUJOCO_LOG.TXT
