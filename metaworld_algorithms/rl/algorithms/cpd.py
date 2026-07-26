@@ -19,6 +19,7 @@ from functools import partial
 import re
 import time
 import numpy as np
+import matplotlib.pyplot as plt
 from flax import struct
 from flax.core import FrozenDict
 from collections.abc import Callable
@@ -181,6 +182,9 @@ class CPDConfig(AlgorithmConfig):
     use_trac: bool = False
     use_task_id: bool = False
     task_router_loss_coef: float = 1.0
+    orthogonal_grad_projection: bool = False
+    orthogonal_grad_projection_scope: Literal["moe", "gate", "all"] = "moe"
+    orthogonal_grad_projection_eps: float = 1e-8
     # TODO: other configs
 
 
@@ -866,6 +870,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             "task_ids",
             distillation_dataset.get("task_id", None),
         )
+        is_replay = distillation_dataset.get("is_replay", None)
 
         def flatten_samples(array: Array) -> Array:
             array = jnp.asarray(array)
@@ -878,6 +883,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         teacher_stds = flatten_samples(teacher_stds)
         if task_ids is not None:
             task_ids = jnp.asarray(task_ids).reshape((-1,))
+        if is_replay is None:
+            is_replay = jnp.zeros((observations.shape[0],), dtype=jnp.float32)
+        else:
+            is_replay = jnp.asarray(is_replay).reshape((-1,)).astype(jnp.float32)
 
         if 'dropout_key' not in self.stats:
             self.stats['dropout_key'] = jax.random.PRNGKey(42)
@@ -903,6 +912,34 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             params=self.policy.params,
             tx=distill_optimizer,
         )
+        orthogonal_projection_enabled = bool(
+            getattr(self.CPD_config_copy, "orthogonal_grad_projection", False)
+        )
+        orthogonal_projection_mask = self._build_orthogonal_projection_mask(
+            distill_policy_state.params,
+            getattr(
+                self.CPD_config_copy,
+                "orthogonal_grad_projection_scope",
+                "moe",
+            ),
+        )
+        orthogonal_projection_eps = float(
+            getattr(
+                self.CPD_config_copy,
+                "orthogonal_grad_projection_eps",
+                1e-8,
+            )
+        )
+        if orthogonal_projection_enabled:
+            matched = sum(
+                int(np.any(np.asarray(leaf)))
+                for leaf in jax.tree_util.tree_leaves(orthogonal_projection_mask)
+            )
+            print(
+                "[CPD train] Orthogonal gradient projection enabled: "
+                f"scope={self.CPD_config_copy.orthogonal_grad_projection_scope}, "
+                f"matched_param_leaves={matched}."
+            )
 
         @jax.jit
         def distill_loss_fn(center_params: FrozenDict, batch: dict) -> tuple[Float[Array, ""], dict]:
@@ -910,6 +947,18 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             teacher_means_batch = batch["action_means"]
             teacher_stds_batch = batch["action_stds"]
             task_ids_batch = batch.get("task_ids")
+            sample_weights = batch.get("sample_weights")
+            if sample_weights is None:
+                sample_weights = jnp.ones((obs_batch.shape[0],), dtype=jnp.float32)
+            else:
+                sample_weights = jnp.asarray(sample_weights, dtype=jnp.float32).reshape((-1,))
+
+            def weighted_mean(values: Array) -> Array:
+                values = jnp.asarray(values)
+                return (
+                    jnp.sum(values.reshape((-1,)) * sample_weights)
+                    / jnp.maximum(jnp.sum(sample_weights), 1e-8)
+                )
 
             # print("Shape of obs_batch entering the model: ", obs_batch.shape)
             rngs = {'dropout': self.stats['dropout_key']}
@@ -937,7 +986,9 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     loc=teacher_means_batch, scale_diag=teacher_stds_batch
                 )
                 
-                kl_loss = jnp.mean(distrax.Distribution.kl_divergence(center_dist, teacher_dist))
+                kl_loss = weighted_mean(
+                    distrax.Distribution.kl_divergence(center_dist, teacher_dist)
+                )
                 loss = kl_loss + aux_loss * aux_loss_coefficient + task_router_loss_term
 
                 return loss, {
@@ -948,7 +999,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 }
             elif self.distill_loss == "pureMSE":
                 student_means = center_dist.mode()
-                loss = jnp.mean((student_means - teacher_means_batch) ** 2) + aux_loss_coefficient * aux_loss + task_router_loss_term
+                mse_loss = weighted_mean(
+                    jnp.mean((student_means - teacher_means_batch) ** 2, axis=-1)
+                )
+                loss = mse_loss + aux_loss_coefficient * aux_loss + task_router_loss_term
                 return loss, {
                     "losses/distill_mse_loss": loss, 
                     "losses/aux_loss": aux_loss * aux_loss_coefficient, 
@@ -957,7 +1011,9 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 }
             elif self.distill_loss == "MSE":
                 student_means = center_dist.mode()
-                loss = jnp.mean((student_means - teacher_means_batch) ** 2)
+                loss = weighted_mean(
+                    jnp.mean((student_means - teacher_means_batch) ** 2, axis=-1)
+                )
                 tmp_loss = loss
                 loss = loss + aux_loss_coefficient * aux_loss + task_router_loss_term
                 # if ewc_params is not None:
@@ -982,6 +1038,52 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         if param_mask is not None:
             print("[Sequpdate] Using param_mask for gradient masking.")
 
+        def replay_loss_fn(center_params: FrozenDict, batch: dict) -> Float[Array, ""]:
+            replay_batch = dict(batch)
+            replay_batch["sample_weights"] = batch["is_replay"]
+            replay_loss, _ = distill_loss_fn(center_params, replay_batch)
+            return jnp.where(jnp.sum(batch["is_replay"]) > 0.0, replay_loss, 0.0)
+
+        def tree_dot(a, b, mask) -> Array:
+            leaves = jax.tree_util.tree_map(
+                lambda x, y, m: jnp.sum(jnp.asarray(x) * jnp.asarray(y) * jnp.asarray(m)),
+                a,
+                b,
+                mask,
+            )
+            return sum(jax.tree_util.tree_leaves(leaves))
+
+        def project_grads(grads, replay_grads, batch: dict):
+            replay_weight = jnp.sum(batch["is_replay"])
+            numerator = tree_dot(grads, replay_grads, orthogonal_projection_mask)
+            denominator = (
+                tree_dot(replay_grads, replay_grads, orthogonal_projection_mask)
+                + orthogonal_projection_eps
+            )
+            coefficient = jnp.where(
+                replay_weight > 0.0,
+                numerator / denominator,
+                0.0,
+            )
+            return jax.tree_util.tree_map(
+                lambda grad, replay_grad, mask: grad - coefficient * replay_grad * mask,
+                grads,
+                replay_grads,
+                orthogonal_projection_mask,
+            )
+
+        def maybe_project_grads(grads, params, batch: dict, mask=None):
+            if not orthogonal_projection_enabled:
+                return grads
+            replay_grads = jax.grad(replay_loss_fn)(params, batch)
+            if mask is not None:
+                replay_grads = jax.tree_util.tree_map(
+                    lambda grad, mask_value: grad * mask_value,
+                    replay_grads,
+                    mask,
+                )
+            return project_grads(grads, replay_grads, batch)
+
         @jax.jit
         def distill_update_step_masked(
             state: TrainState, batch: dict, mask: dict
@@ -990,6 +1092,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
             # Match the mask pytree to the current TrainState param container.
             grads = jax.tree_util.tree_map(lambda g, m: g * m, grads, mask)
+            grads = maybe_project_grads(grads, state.params, batch, mask)
             state = state.apply_gradients(grads=grads)
             return state, loss, aux_info, aux_info["expert_assign"]
 
@@ -999,6 +1102,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         ) -> tuple[TrainState, Float[Array, ""], dict]:
             loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
             (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
+            grads = maybe_project_grads(grads, state.params, batch)
             state = state.apply_gradients(grads=grads)
             return state, loss, aux_info, aux_info["expert_assign"]
 
@@ -1010,6 +1114,18 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
             grads = jax.tree_util.tree_map(lambda g, m: g * m, grads, mask)
             grads = jax.lax.pmean(grads, axis_name="devices")
+            if orthogonal_projection_enabled:
+                replay_grads = jax.grad(replay_loss_fn)(state.params, batch)
+                replay_grads = jax.tree_util.tree_map(
+                    lambda g, m: g * m,
+                    replay_grads,
+                    mask,
+                )
+                replay_grads = jax.lax.pmean(replay_grads, axis_name="devices")
+                replay_batch = {
+                    "is_replay": jax.lax.pmean(batch["is_replay"], axis_name="devices"),
+                }
+                grads = project_grads(grads, replay_grads, replay_batch)
             loss = jax.lax.pmean(loss, axis_name="devices")
             state = state.apply_gradients(grads=grads)
             return state, loss, aux_info, aux_info["expert_assign"]
@@ -1021,6 +1137,13 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
             (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
             grads = jax.lax.pmean(grads, axis_name="devices")
+            if orthogonal_projection_enabled:
+                replay_grads = jax.grad(replay_loss_fn)(state.params, batch)
+                replay_grads = jax.lax.pmean(replay_grads, axis_name="devices")
+                replay_batch = {
+                    "is_replay": jax.lax.pmean(batch["is_replay"], axis_name="devices"),
+                }
+                grads = project_grads(grads, replay_grads, replay_batch)
             loss = jax.lax.pmean(loss, axis_name="devices")
             state = state.apply_gradients(grads=grads)
             return state, loss, aux_info, aux_info["expert_assign"]
@@ -1158,6 +1281,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             batch_means = teacher_means[batch_indices]
             batch_stds = teacher_stds[batch_indices]
             batch_task_ids = task_ids[batch_indices] if task_ids is not None else None
+            batch_is_replay = is_replay[batch_indices]
             dropout_key, new_dropout_key = jax.random.split(self.stats['dropout_key'])
 
             batch = {
@@ -1165,6 +1289,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 "action_means": batch_means,
                 "action_stds": batch_stds,
                 "task_ids": batch_task_ids,
+                "is_replay": batch_is_replay,
+                "sample_weights": jnp.ones_like(batch_is_replay, dtype=jnp.float32),
                 "gating_targets": None,
             }
 
@@ -1232,6 +1358,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 warmup_switched = True
 
             update_start_time = time.time()
+            log_expert_assign = None
+            log_batch_task_ids = batch_task_ids
             if use_parallel_update:
                 if parallel_param_mask is not None:
                     parallel_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked_pmap(
@@ -1244,6 +1372,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                         parallel_policy_state,
                         batch,
                     )
+                log_expert_assign = expert_assign
                 loss = first_device_value(jax.block_until_ready(loss))
                 aux_info = jax.tree_util.tree_map(first_device_value, aux_info)
                 expert_assign = first_device_value(expert_assign)
@@ -1255,12 +1384,14 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     param_mask_for_update,
                 )
                 loss = jax.block_until_ready(loss)
+                log_expert_assign = expert_assign
             else:
                 distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_unmasked(
                     distill_policy_state,
                     batch,
                 )
                 loss = jax.block_until_ready(loss)
+                log_expert_assign = expert_assign
             update_time_accum += time.time() - update_start_time
 
             if self.moe_vis:
@@ -1301,6 +1432,13 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 loss_logs["charts/global_batch_size"] = global_batch_size
                 loss_logs["charts/num_update_devices"] = num_update_devices
                 logs["distill/loss"].append(mean_recent_loss)
+                self.log_expert_assignment_heatmaps(
+                    log_expert_assign,
+                    log_batch_task_ids,
+                    step=self.stats["step"],
+                    wandb_enabled=wandb_enabled,
+                    prefix="experts/train_assignment",
+                )
                 print(
                     f"[CPD train] update_step={update_steps_done}/{total_update_steps}, "
                     f"global_step={self.stats['step']}, loss={mean_recent_loss:.6f}, "
@@ -1381,6 +1519,128 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         """Backward-compatible alias for older experiment scripts."""
         return self.update(*args, **kwargs)
 
+
+    @staticmethod
+    def _build_orthogonal_projection_mask(
+        params: FrozenDict,
+        scope: Literal["moe", "gate", "all"],
+    ) -> FrozenDict:
+        params_is_frozen = isinstance(params, FrozenDict)
+        params_un = unfreeze(params) if params_is_frozen else params
+        params_flat = flatten_dict(params_un)
+
+        def matches(path: tuple) -> bool:
+            key = "/".join(str(part).lower() for part in path)
+            if scope == "all":
+                return True
+            if scope == "gate":
+                return "gate" in key or "router" in key
+            return (
+                "moe" in key
+                or "expert" in key
+                or "gate" in key
+                or "router" in key
+            )
+
+        mask_flat = {
+            key: jnp.ones_like(value, dtype=jnp.float32)
+            if matches(key)
+            else jnp.zeros_like(value, dtype=jnp.float32)
+            for key, value in params_flat.items()
+        }
+        mask = unflatten_dict(mask_flat)
+        return freeze(mask) if params_is_frozen else mask
+
+
+    def log_expert_assignment_heatmaps(
+        self,
+        expert_ids: Array | None,
+        task_ids: Array | None,
+        step: int,
+        wandb_enabled: bool,
+        prefix: str = "experts/train_assignment",
+    ) -> None:
+        """Log per-block expert assignment ratios as task-by-expert heatmaps."""
+        if not wandb_enabled or expert_ids is None:
+            return
+
+        ids = np.asarray(jax.device_get(expert_ids))
+        if ids.size == 0 or ids.ndim < 4:
+            return
+
+        # Non-pmap: [block, batch, seq, topk].
+        # Pmap: [device, block, per_device_batch, seq, topk].
+        if ids.ndim == 5:
+            num_blocks = ids.shape[1]
+            ids = np.transpose(ids, (1, 0, 2, 3, 4)).reshape(
+                num_blocks,
+                ids.shape[0] * ids.shape[2],
+                ids.shape[3],
+                ids.shape[4],
+            )
+        elif ids.ndim != 4:
+            return
+
+        batch_size = ids.shape[1]
+        if task_ids is None:
+            task_array = np.zeros((batch_size,), dtype=np.int32)
+            task_labels = ["all"]
+        else:
+            task_array = np.asarray(jax.device_get(task_ids)).reshape(-1).astype(np.int32)
+            if task_array.size < batch_size:
+                repeat = int(np.ceil(batch_size / max(1, task_array.size)))
+                task_array = np.repeat(task_array, repeat)
+            task_array = task_array[:batch_size]
+            task_labels = None
+
+        if task_array.size != batch_size:
+            return
+
+        valid_ids = ids[np.isfinite(ids)]
+        if valid_ids.size == 0:
+            return
+        max_expert = max(
+            int(self.num_experts),
+            int(np.max(valid_ids)) + 1,
+        )
+        unique_tasks = np.unique(task_array)
+        if task_labels is None:
+            task_labels = [str(int(task_id)) for task_id in unique_tasks]
+
+        log_data = {}
+        for block_idx in range(ids.shape[0]):
+            heatmap = np.zeros((len(unique_tasks), max_expert), dtype=np.float32)
+            block_ids = ids[block_idx].astype(np.int32)
+            for row_idx, task_id in enumerate(unique_tasks):
+                task_mask = task_array == task_id
+                if not np.any(task_mask):
+                    continue
+                selected = block_ids[task_mask].reshape(-1)
+                selected = selected[(selected >= 0) & (selected < max_expert)]
+                if selected.size == 0:
+                    continue
+                counts = np.bincount(selected, minlength=max_expert).astype(np.float32)
+                heatmap[row_idx] = counts / max(float(np.sum(counts)), 1.0)
+
+            fig_height = max(3.0, 0.28 * len(unique_tasks) + 1.8)
+            fig_width = max(6.0, 0.32 * max_expert + 2.5)
+            fig, ax = plt.subplots(figsize=(fig_width, fig_height))
+            image = ax.imshow(heatmap, aspect="auto", vmin=0.0, vmax=1.0, cmap="viridis")
+            ax.set_title(f"Expert assignment block {block_idx}")
+            ax.set_xlabel("Expert")
+            ax.set_ylabel("Task")
+            ax.set_xticks(np.arange(max_expert))
+            ax.set_xticklabels([str(idx) for idx in range(max_expert)], rotation=90)
+            ax.set_yticks(np.arange(len(unique_tasks)))
+            ax.set_yticklabels(task_labels)
+            ax.tick_params(axis="both", labelsize=7)
+            fig.colorbar(image, ax=ax, fraction=0.025, pad=0.02, label="assignment ratio")
+            fig.tight_layout()
+            log_data[f"{prefix}/block_{block_idx}"] = wandb.Image(fig)
+            plt.close(fig)
+
+        if log_data:
+            wandb.log(log_data, step=step)
 
 
     def log_expert_usage(

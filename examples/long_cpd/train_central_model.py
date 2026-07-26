@@ -38,7 +38,7 @@ class Args:
     resume_stage: int | None = None
     resume_load_cka_state: bool = True
     max_collect_devices: int = 4
-    collect_workers_per_device: int = 2
+    collect_workers_per_device: int = 16
 
 def main() -> None:
     args = tyro.cli(Args)
@@ -64,12 +64,14 @@ def main() -> None:
                     num_experts=16,causal= True,
                     mult=4, layer_norm_exp=False
                 ),
-                block_depth=3,
+                block_depth=1,
                 use_tanh = False,
             ),
             hidden_size=256,
             use_tanh = False,
             moe_vis = True,
+            orthogonal_grad_projection=True,
+            orthogonal_grad_projection_scope="moe",
         ),
         test_worker_config = WorkerPPOConfig(
             num_tasks=1,
@@ -99,18 +101,18 @@ def main() -> None:
             use_expert_policy=False,  # 是否使用专家策略进行评估
         ),
         teacher_configs=worker_configs,
-        distill_batch_size=1024,
-        distill_total_steps=6000,
-        log_frequency=100,
-        save_frequency=1000,
-        eval_num_episodes=10,
+        distill_batch_size=1024*8,
+        distill_total_steps=10000,
+        log_frequency=500,
+        save_frequency=10000 // 5,
+        eval_num_episodes=20,
         num_steps=60000,
         max_collect_devices=args.max_collect_devices,
         collect_workers_per_device=args.collect_workers_per_device,
         # replay params
         use_replay=True,
         replay_ratio=0.05,
-        replay_merge_ratio=0.25,
+        replay_merge_ratio=2.0,
         # expand params
         use_expand=False,
         num_experts_to_add=2,

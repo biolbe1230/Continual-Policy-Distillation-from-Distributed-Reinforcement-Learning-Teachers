@@ -6,26 +6,16 @@ export CODEX_API_KEY=sk-c139d61ea59f45d8a03a1814cc43ca39
 root_dir=./run_results
 exec 2>&1
 
-# CUDA_VISIBLE_DEVICES=3 PYTHONWARNINGS="ignore::UserWarning" \
-# python examples/long_cpd/train_te.py \
-#     --wandb_project cpd_metaworld \
-#     --wandb_entity CPD-VLA\
-#     --seed 42 \
-#     --run_name mt50_te_by_teacher \
-#     --data_dir ${root_dir} \
-#     --teacher_dir /data/models/hqj/metaworld/teachers \
-#     --track
-
 CUDA_VISIBLE_DEVICES=0 PYTHONWARNINGS="ignore::UserWarning" \
-python examples/long_cpd/train_central_model_v2.py \
+python examples/long_cpd/train_central_model.py \
     --wandb_project cpd_metaworld \
     --wandb_entity CPD-VLA\
     --seed 42 \
-    --run_name CKACPD_mt40_2 \
+    --run_name mt40_3 \
     --data_dir ${root_dir} \
     --teacher_dir /data/models/hqj/metaworld/teachers \
     --track \
-    # --resume --resume_stage 1 \
+    --resume --resume_stage 2 \
 
 # CUDA_VISIBLE_DEVICES=0 PYTHONWARNINGS="ignore::UserWarning" \
 # python examples/long_cpd/train_central_model_v3.py \

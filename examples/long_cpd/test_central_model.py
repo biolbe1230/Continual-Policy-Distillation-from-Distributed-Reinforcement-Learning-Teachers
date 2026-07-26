@@ -103,7 +103,6 @@ def main() -> None:
         log_frequency=500,
         save_frequency=10000 // 5,
         eval_num_episodes=20,
-        eval_terminate_on_success=False,
         num_steps=60000,
         # replay(ER) config
         use_replay=True,

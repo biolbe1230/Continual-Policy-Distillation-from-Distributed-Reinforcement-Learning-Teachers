@@ -360,6 +360,12 @@ class CKACPD(CPD):
         observations = np.asarray(jax.device_get(distillation_dataset["observations"]))
         teacher_means = np.asarray(jax.device_get(distillation_dataset["action_means"]))
         teacher_stds = np.asarray(jax.device_get(distillation_dataset["action_stds"]))
+        task_ids = distillation_dataset.get(
+            "task_ids",
+            distillation_dataset.get("task_id", None),
+        )
+        if task_ids is not None:
+            task_ids = np.asarray(jax.device_get(task_ids)).reshape((-1,))
 
         base_params = self.stats["cka_base_params"]
         all_pool_vectors = tuple(
@@ -512,10 +518,12 @@ class CKACPD(CPD):
         for _ in range(total_update_steps):
             sample_start = time.time()
             indices = rng.choice(total_size, size=batch_size, replace=total_size < batch_size)
+            batch_task_ids = task_ids[indices] if task_ids is not None else None
             batch = {
                 "observations": jax.device_put(observations[indices]),
                 "action_means": jax.device_put(teacher_means[indices]),
                 "action_stds": jax.device_put(teacher_stds[indices]),
+                "task_ids": None if batch_task_ids is None else jax.device_put(batch_task_ids),
             }
             sample_seconds += time.time() - sample_start
             update_start = time.time()
@@ -552,6 +560,13 @@ class CKACPD(CPD):
                 loss_logs["time/update_seconds"] = update_seconds
                 loss_logs["charts/SPS"] = update_steps_done / max(time.time() - train_start, 1e-6)
                 logs["distill/loss"].append(mean_loss)
+                self.log_expert_assignment_heatmaps(
+                    expert_assign,
+                    batch_task_ids,
+                    step=self.stats["step"],
+                    wandb_enabled=wandb_enabled,
+                    prefix="cka/experts/train_assignment",
+                )
                 sample_seconds = 0.0
                 update_seconds = 0.0
                 print(

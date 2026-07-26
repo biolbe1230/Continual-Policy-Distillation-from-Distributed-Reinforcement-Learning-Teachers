@@ -665,8 +665,8 @@ class Run:
             return self._flatten_dataset_to_steps(
                 self._mark_replay_dataset(current_dataset, False)
             )
-        if not 0.0 < self.replay_merge_ratio <= 1.0:
-            raise ValueError("replay_merge_ratio must be in (0, 1]")
+        # if not 0.0 < self.replay_merge_ratio <= 1.0:
+        #     raise ValueError("replay_merge_ratio must be in (0, 1]")
 
         current_size = self._dataset_sample_count(current_dataset)
         replay_budget = int(current_size * self.replay_merge_ratio)
@@ -1102,7 +1102,7 @@ class Run:
             # Training is intentionally evaluation-free. The standalone test
             # watcher owns all environment rollouts; these placeholders keep
             # older metadata consumers structurally compatible.
-            baseline_success = {task: 0.0 for task in sample_env_names}
+            baseline_success = {task: 1.0 for task in sample_env_names}
             print(
                 "[Train] Skipping teacher baseline evaluation; "
                 "the independent test watcher owns evaluation."
@@ -1294,11 +1294,6 @@ class Run:
                 for stage in stages[:stage_idx]
                 for task in stage
             ]
-            is_cka_two_phase = (
-                isinstance(self.central_algorithm_config, CKACPDConfig)
-                and "cka_base_params" in self.central_model.stats
-            )
-
             print(f"\n--- CPD offline train ---")
             start = time.time()
             trained_tasks = [
@@ -1317,159 +1312,50 @@ class Run:
                 total_steps=self.distill_total_steps,
                 batch_size=self.distill_batch_size,
             )
-            if is_cka_two_phase:
-                vector_steps = max(1, self.distill_total_steps // 2)
-                replay_steps = max(0, self.distill_total_steps - vector_steps)
-                current_training_dataset = self._flatten_dataset_to_steps(
-                    self._mark_replay_dataset(dataset_current_stage, False)
-                )
-                print(
-                    f"[CKA] Phase 1: current-task vector training for "
-                    f"{vector_steps} step(s)."
-                )
-                self.central_model = self.central_model.train(
-                    OffPolicyTrainingConfig(
-                        total_steps=vector_steps,
-                        batch_size=self.distill_batch_size,
-                    ),
-                    envs=None,
-                    env_config=self.env,
-                    seed=self.seed,
-                    track=self._wandb_enabled,
-                    distillation_dataset=current_training_dataset,
-                    learning_rate=self.central_algorithm_config.learning_rate,
-                    batch_size=self.distill_batch_size,
-                    log_frequency=self.log_frequency,
-                    save_frequency=0,
-                    plateau_threshold=(
-                        0.0
-                        if self.disable_param_freeze
-                        else self.plateau_threshold
-                    ),
-                    plateau_patience=self.plateau_patience,
-                    plateau_scale=(
-                        1.0
-                        if self.central_model.num_experts >= self.max_experts
-                        else 0.1
-                    ),
-                    checkpoint_fn=None,
-                    warmup_step=0,
-                    post_warmup_freeze="gating",
-                    old_num_experts=None,
-                )
-                del current_training_dataset
-                gc.collect()
-
-                stage_key = f"stage{int(self.central_model.stats.get('cka_stage', stage_idx + 1))}"
-                fixed_current_vector = self.central_model.stats["cka_stage_vectors"][stage_key]
-                active_pool_size = max(
-                    1,
-                    len(self.central_model.stats.get("cka_pool", [])) - 1,
+            print(f"\n--- CPD replay merge ---")
+            replay_merge_start = time.time()
+            merged_training_dataset = self._merge_replay_before_update(
+                dataset_current_stage,
+                previous_trained_tasks if self.use_replay else [],
+                None,
+            )
+            replay_merge_seconds = time.time() - replay_merge_start
+            print(f"Replay merge finished in {replay_merge_seconds:.2f}s")
+            del dataset_current_stage
+            gc.collect()
+            if self._wandb_enabled:
+                wandb.log(
+                    {"time/replay_merge_seconds": replay_merge_seconds},
+                    step=self.central_model.stats["step"],
                 )
 
-                print(f"\n--- CPD replay merge ---")
-                replay_merge_start = time.time()
-                merged_training_dataset = self._merge_replay_before_update(
-                    dataset_current_stage,
-                    previous_trained_tasks if self.use_replay else [],
-                    None,
-                )
-                replay_merge_seconds = time.time() - replay_merge_start
-                print(f"Replay merge finished in {replay_merge_seconds:.2f}s")
-                del dataset_current_stage
-                gc.collect()
-                if self._wandb_enabled:
-                    wandb.log(
-                        {"time/replay_merge_seconds": replay_merge_seconds},
-                        step=self.central_model.stats["step"],
-                    )
-
-                print(
-                    f"[CKA] Phase 2: replay refinement for "
-                    f"{replay_steps} step(s) with frozen current vector."
-                )
-                if replay_steps > 0:
-                    self.central_model = self.central_model.train(
-                        OffPolicyTrainingConfig(
-                            total_steps=replay_steps,
-                            batch_size=self.distill_batch_size,
-                        ),
-                        envs=None,
-                        env_config=self.env,
-                        seed=self.seed,
-                        track=self._wandb_enabled,
-                        distillation_dataset=merged_training_dataset,
-                        learning_rate=self.central_algorithm_config.learning_rate,
-                        batch_size=self.distill_batch_size,
-                        log_frequency=self.log_frequency,
-                        save_frequency=self.save_frequency,
-                        plateau_threshold=(
-                            0.0
-                            if self.disable_param_freeze
-                            else self.plateau_threshold
-                        ),
-                        plateau_patience=self.plateau_patience,
-                        plateau_scale=(
-                            1.0
-                            if self.central_model.num_experts >= self.max_experts
-                            else 0.1
-                        ),
-                        checkpoint_fn=save_stage_checkpoint,
-                        warmup_step=0,
-                        post_warmup_freeze="gating",
-                        old_num_experts=None,
-                        append_knowledge_vector=False,
-                        train_current_vector=False,
-                        active_pool_size=active_pool_size,
-                        fixed_current_vector=fixed_current_vector,
-                    )
-                else:
-                    save_stage_checkpoint(self.central_model, float("nan"))
-            else:
-                print(f"\n--- CPD replay merge ---")
-                replay_merge_start = time.time()
-                merged_training_dataset = self._merge_replay_before_update(
-                    dataset_current_stage,
-                    previous_trained_tasks if self.use_replay else [],
-                    None,
-                )
-                replay_merge_seconds = time.time() - replay_merge_start
-                print(f"Replay merge finished in {replay_merge_seconds:.2f}s")
-                del dataset_current_stage
-                gc.collect()
-                if self._wandb_enabled:
-                    wandb.log(
-                        {"time/replay_merge_seconds": replay_merge_seconds},
-                        step=self.central_model.stats["step"],
-                    )
-
-                self.central_model = self.central_model.train(
-                    train_config,
-                    envs=None,
-                    env_config=self.env,
-                    seed=self.seed,
-                    track=self._wandb_enabled,
-                    distillation_dataset=merged_training_dataset,
-                    learning_rate=self.central_algorithm_config.learning_rate,
-                    batch_size=self.distill_batch_size,
-                    log_frequency=self.log_frequency,
-                    save_frequency=self.save_frequency,
-                    plateau_threshold=(
-                        0.0
-                        if self.disable_param_freeze
-                        else self.plateau_threshold
-                    ),
-                    plateau_patience=self.plateau_patience,
-                    plateau_scale=(
-                        1.0
-                        if self.central_model.num_experts >= self.max_experts
-                        else 0.1
-                    ),
-                    checkpoint_fn=save_stage_checkpoint,
-                    warmup_step=0,
-                    post_warmup_freeze="gating",
-                    old_num_experts=None,
-                )
+            self.central_model = self.central_model.train(
+                train_config,
+                envs=None,
+                env_config=self.env,
+                seed=self.seed,
+                track=self._wandb_enabled,
+                distillation_dataset=merged_training_dataset,
+                learning_rate=self.central_algorithm_config.learning_rate,
+                batch_size=self.distill_batch_size,
+                log_frequency=self.log_frequency,
+                save_frequency=self.save_frequency,
+                plateau_threshold=(
+                    0.0
+                    if self.disable_param_freeze
+                    else self.plateau_threshold
+                ),
+                plateau_patience=self.plateau_patience,
+                plateau_scale=(
+                    1.0
+                    if self.central_model.num_experts >= self.max_experts
+                    else 0.1
+                ),
+                checkpoint_fn=save_stage_checkpoint,
+                warmup_step=0,
+                post_warmup_freeze="gating",
+                old_num_experts=None,
+            )
             print(f"Update finished in {time.time() - start:.2f}s")
 
             # Unfreeze everything for next stage
