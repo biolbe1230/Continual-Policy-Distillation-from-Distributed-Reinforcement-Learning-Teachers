@@ -14,4 +14,4 @@ CUDA_VISIBLE_DEVICES=1 SLCPD_EVAL_WORKERS_PER_DEVICE=16 PYTHONWARNINGS="ignore::
 python examples/long_cpd/test_central_model.py \
     --seed 42 \
     --data_dir ${root_dir} \
-    --run_name "mt40_3" \
+    --run_name mt40_3 \

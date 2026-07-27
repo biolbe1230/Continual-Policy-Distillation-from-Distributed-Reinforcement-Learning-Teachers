@@ -56,7 +56,7 @@ def main() -> None:
         central_algorithm_config = CPDConfig(
             num_tasks=1,
             learning_rate=1e-5,
-            distill_loss = "KL",
+            distill_loss = "MSE",
             policy_config=SeqTransformerPolicyConfig(
                 network_config=SwitchTransformerBlockConfig(
                     dim=256,           # 需要与central_algorithm的hidden_size保持一致
@@ -71,7 +71,7 @@ def main() -> None:
             use_tanh = False,
             moe_vis = True,
             orthogonal_grad_projection=True,
-            orthogonal_grad_projection_scope="gate",
+            orthogonal_grad_projection_scope="moe",
         ),
         test_worker_config = WorkerPPOConfig(
             num_tasks=1,
@@ -104,7 +104,7 @@ def main() -> None:
         distill_batch_size=1024*12,
         distill_total_steps=10000,
         log_frequency=500,
-        save_frequency=10000 // 5,
+        save_frequency=10000 // 4,
         eval_num_episodes=20,
         num_steps=60000,
         max_collect_devices=args.max_collect_devices,

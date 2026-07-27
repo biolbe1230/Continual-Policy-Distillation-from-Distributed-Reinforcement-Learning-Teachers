@@ -100,10 +100,10 @@ def main() -> None:
         ),
         teacher_configs=worker_configs,
         # training config
-        distill_batch_size=1024*8,
+        distill_batch_size=1024*16,
         distill_total_steps=10000,
         log_frequency=500,
-        save_frequency=10000 // 5,
+        save_frequency=10000 // 4,
         eval_num_episodes=20,
         num_steps=60000,
         # replay(ER) config
