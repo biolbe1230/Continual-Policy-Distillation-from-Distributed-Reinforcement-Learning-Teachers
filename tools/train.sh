@@ -15,7 +15,7 @@ python examples/long_cpd/train_central_model.py \
     --data_dir ${root_dir} \
     --teacher_dir /data/models/hqj/metaworld/teachers \
     --track \
-    --resume --resume_stage 2 \
+    # --resume --resume_stage 2 \
 
 # CUDA_VISIBLE_DEVICES=0 PYTHONWARNINGS="ignore::UserWarning" \
 # python examples/long_cpd/train_central_model_v3.py \

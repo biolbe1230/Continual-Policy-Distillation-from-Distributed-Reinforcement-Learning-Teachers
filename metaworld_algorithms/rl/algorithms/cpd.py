@@ -200,7 +200,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
     gamma: float = struct.field(pytree_node=False)
     normalize_advantages: bool = struct.field(pytree_node=False)
     target_kl: float | None = struct.field(pytree_node=False)
-    distill_loss: Literal["MSE", "pureMSE", "KL"] = struct.field(pytree_node=False) # MSE or KL
+    distill_loss: Literal["MSE", "KL"] = struct.field(pytree_node=False) # MSE or KL
     distill_epoch: int = struct.field(pytree_node=False)
     policy_kind: str = struct.field(pytree_node=False)
     task_embed: List[dict] = struct.field(pytree_node=False)
@@ -1039,10 +1039,49 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             print("[Sequpdate] Using param_mask for gradient masking.")
 
         def replay_loss_fn(center_params: FrozenDict, batch: dict) -> Float[Array, ""]:
-            replay_batch = dict(batch)
-            replay_batch["sample_weights"] = batch["is_replay"]
-            replay_loss, _ = distill_loss_fn(center_params, replay_batch)
-            return jnp.where(jnp.sum(batch["is_replay"]) > 0.0, replay_loss, 0.0)
+            obs_batch = batch["observations"]
+            teacher_means_batch = batch["action_means"]
+            teacher_stds_batch = batch["action_stds"]
+            task_ids_batch = batch.get("task_ids")
+            sample_weights = jnp.asarray(batch["is_replay"], dtype=jnp.float32).reshape((-1,))
+            rngs = {'dropout': self.stats['dropout_key']}
+
+            if self.policy_kind == "BRMoEPolicy":
+                center_dist, _ = distill_policy_state.apply_fn(
+                    center_params,
+                    obs_batch,
+                    task_ids=task_ids_batch,
+                    deterministic=False,
+                    rngs=rngs,
+                )
+            else:
+                center_dist, _ = distill_policy_state.apply_fn(
+                    center_params,
+                    obs_batch,
+                    deterministic=False,
+                    rngs=rngs,
+                )
+
+            def weighted_mean(values: Array) -> Array:
+                values = jnp.asarray(values)
+                return (
+                    jnp.sum(values.reshape((-1,)) * sample_weights)
+                    / jnp.maximum(jnp.sum(sample_weights), 1e-8)
+                )
+
+            if self.distill_loss == "KL":
+                teacher_dist = distrax.MultivariateNormalDiag(
+                    loc=teacher_means_batch,
+                    scale_diag=teacher_stds_batch,
+                )
+                replay_loss = weighted_mean(
+                    distrax.Distribution.kl_divergence(center_dist, teacher_dist)
+                )
+            else:
+                replay_loss = weighted_mean(
+                    jnp.mean((center_dist.mode() - teacher_means_batch) ** 2, axis=-1)
+                )
+            return jnp.where(jnp.sum(sample_weights) > 0.0, replay_loss, 0.0)
 
         def tree_dot(a, b, mask) -> Array:
             leaves = jax.tree_util.tree_map(
@@ -1061,7 +1100,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 + orthogonal_projection_eps
             )
             coefficient = jnp.where(
-                replay_weight > 0.0,
+                (replay_weight > 0.0) & (numerator < 0.0),
                 numerator / denominator,
                 0.0,
             )

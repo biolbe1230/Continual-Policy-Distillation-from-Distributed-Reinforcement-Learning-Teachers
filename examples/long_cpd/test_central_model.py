@@ -68,6 +68,8 @@ def main() -> None:
             hidden_size=256,
             use_tanh = False,
             moe_vis = True,
+            orthogonal_grad_projection=True,
+            orthogonal_grad_projection_scope="moe",
         ),
         test_worker_config = WorkerPPOConfig(
             num_tasks=1,

@@ -1643,7 +1643,7 @@ class Run:
             vmin=0.0,
             vmax=1.0,
             square=True,
-            xticklabels=False,
+            xticklabels=[str(index) for index in range(1, len(task_names) + 1)],
             yticklabels=[str(index) for index in range(1, max_stage + 1)],
             cbar_kws={"shrink": 0.8},
         )
