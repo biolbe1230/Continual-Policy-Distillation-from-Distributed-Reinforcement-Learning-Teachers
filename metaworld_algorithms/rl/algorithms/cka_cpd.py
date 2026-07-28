@@ -11,7 +11,7 @@ stage data and ER samples. The effective policy parameters are:
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Self, override
+from typing import Literal, Self, override
 import time
 
 import distrax
@@ -38,6 +38,10 @@ class CKACPDConfig(CPDConfig):
     cka_learning_rate: float | None = None
     cka_alpha_learning_rate: float | None = None
     cka_max_pool_size: int = 40
+    cka_delta_theta_mode: Literal["T", "TAT"] = "T"
+
+
+_CKA_STATE_KEY = "__cka_state__"
 
 
 def _tree_zeros_like(tree):
@@ -56,12 +60,29 @@ def _to_frozen_dict(tree) -> FrozenDict:
     return freeze(_to_plain_dict(tree))
 
 
+def _split_embedded_cka_state(params: FrozenDict) -> tuple[FrozenDict, dict | None]:
+    params = _to_plain_dict(params)
+    state = params.pop(_CKA_STATE_KEY, None)
+    return _to_frozen_dict(params), state
+
+
+def _strip_embedded_cka_state(params: FrozenDict) -> FrozenDict:
+    params, _ = _split_embedded_cka_state(params)
+    return params
+
+
+def _attach_embedded_cka_state(params: FrozenDict, state: dict) -> FrozenDict:
+    params = _to_plain_dict(_strip_embedded_cka_state(params))
+    params[_CKA_STATE_KEY] = _to_plain_dict(state)
+    return _to_frozen_dict(params)
+
+
 def _has_wrapped_params(params: Mapping) -> bool:
     return "params" in params and isinstance(params["params"], Mapping)
 
 
 def _get_policy_fc(params: FrozenDict) -> FrozenDict:
-    params = _to_plain_dict(params)
+    params = _to_plain_dict(_strip_embedded_cka_state(params))
     if _has_wrapped_params(params) and "fc" in params["params"]:
         return _to_frozen_dict(params["params"]["fc"])
     raise KeyError(
@@ -79,7 +100,7 @@ def _as_fc_vector(vector: FrozenDict) -> FrozenDict:
 
 
 def _replace_policy_fc(params: FrozenDict, fc_params: FrozenDict) -> FrozenDict:
-    params = _to_plain_dict(params)
+    params = _to_plain_dict(_strip_embedded_cka_state(params))
     if _has_wrapped_params(params) and "fc" in params["params"]:
         params["params"]["fc"] = _to_plain_dict(fc_params)
     else:
@@ -136,6 +157,25 @@ def _compose_params(
     )
 
 
+def _weighted_pool_vector(
+    base_params: FrozenDict,
+    pool_vectors: tuple[FrozenDict, ...],
+    beta: Array,
+) -> FrozenDict:
+    base_fc = _get_policy_fc(base_params)
+    pool_vectors = tuple(_to_plain_dict(_as_fc_vector(vector)) for vector in pool_vectors)
+    if not pool_vectors:
+        return _tree_zeros_like(base_fc)
+
+    alpha = jax.nn.softmax(beta)
+
+    def weighted_leaf(*leaves):
+        stacked = jnp.stack(leaves, axis=0)
+        return jnp.tensordot(alpha, stacked, axes=1)
+
+    return _to_frozen_dict(jax.tree_util.tree_map(weighted_leaf, *pool_vectors))
+
+
 def _vector_cosine(a: FrozenDict, b: FrozenDict) -> float:
     a_leaves = [np.ravel(np.asarray(x)) for x in jax.tree_util.tree_leaves(a)]
     b_leaves = [np.ravel(np.asarray(x)) for x in jax.tree_util.tree_leaves(b)]
@@ -150,6 +190,176 @@ def _vector_cosine(a: FrozenDict, b: FrozenDict) -> float:
 
 
 class CKACPD(CPD):
+    def _clean_policy_params(self) -> FrozenDict:
+        return _strip_embedded_cka_state(self.policy.params)
+
+    def _clean_policy(self) -> TrainState:
+        return self.policy.replace(params=self._clean_policy_params())
+
+    def _pool_to_checkpoint_dict(self, pool: list[FrozenDict] | tuple[FrozenDict, ...]) -> dict:
+        return {
+            str(index): _as_fc_vector(vector)
+            for index, vector in enumerate(pool)
+        }
+
+    def _checkpoint_dict_to_pool(self, pool_dict) -> list[FrozenDict]:
+        if pool_dict is None:
+            return []
+        return [
+            _as_fc_vector(pool_dict[key])
+            for key in sorted(pool_dict, key=lambda item: int(item))
+        ]
+
+    def _commit_vector_for_mode(
+        self,
+        current_vector: FrozenDict,
+        pool_vectors: tuple[FrozenDict, ...],
+        beta: Array,
+    ) -> FrozenDict:
+        mode = getattr(self.CPD_config_copy, "cka_delta_theta_mode", "T")
+        if mode == "T":
+            return _as_fc_vector(current_vector)
+        if mode == "TAT":
+            historical_vector = _weighted_pool_vector(
+                self.stats["cka_base_params"],
+                pool_vectors,
+                beta,
+            )
+            return _to_frozen_dict(
+                jax.tree_util.tree_map(
+                    lambda current, historical: current + historical,
+                    _to_plain_dict(_as_fc_vector(current_vector)),
+                    _to_plain_dict(historical_vector),
+                )
+            )
+        raise ValueError(f"Unsupported cka_delta_theta_mode: {mode}")
+
+    def _stats_with_committed_vector(
+        self,
+        vector: FrozenDict,
+        alpha: np.ndarray,
+        *,
+        base_stats: dict | None = None,
+    ) -> dict:
+        stats = dict(self.stats if base_stats is None else base_stats)
+        pool = [_as_fc_vector(vector) for vector in stats.get("cka_pool", [])]
+
+        max_size = int(getattr(self.CPD_config_copy, "cka_max_pool_size", 40))
+        if max_size <= 0:
+            raise ValueError("cka_max_pool_size must be positive.")
+        if max_size == 1:
+            pool = []
+        elif len(pool) >= max_size:
+            pool = self._merge_similar_vectors(pool, max_size - 1)
+        pool.append(_as_fc_vector(vector))
+
+        stage_number = int(stats.get("cka_stage", 1)) + 1
+        stage_key = f"stage{stage_number}"
+        stage_vectors = dict(stats.get("cka_stage_vectors", {}))
+        stage_alphas = dict(stats.get("cka_stage_alphas", {}))
+        stage_vectors[stage_key] = _as_fc_vector(vector)
+        stage_alphas[stage_key] = np.asarray(alpha, dtype=np.float32)
+
+        stats["cka_pool"] = pool
+        stats["cka_stage_vectors"] = stage_vectors
+        stats["cka_stage_alphas"] = stage_alphas
+        stats["cka_stage"] = stage_number
+        return stats
+
+    def _make_embedded_cka_state(self, stats: dict) -> dict:
+        stage_key = f"stage{int(stats.get('cka_stage', 1))}"
+        stage_alphas = stats.get("cka_stage_alphas", {})
+        alpha = np.asarray(
+            stage_alphas.get(stage_key, np.asarray([1.0], dtype=np.float32)),
+            dtype=np.float32,
+        )
+        return {
+            "base_params": _strip_embedded_cka_state(stats["cka_base_params"]),
+            "pool": self._pool_to_checkpoint_dict(stats.get("cka_pool", [])),
+            "stage_vectors": {
+                str(key): _as_fc_vector(value)
+                for key, value in stats.get("cka_stage_vectors", {}).items()
+            },
+            "stage_alphas": {
+                str(key): np.asarray(value, dtype=np.float32)
+                for key, value in stats.get("cka_stage_alphas", {}).items()
+            },
+            "alpha": alpha,
+            "cka_stage": np.asarray(int(stats.get("cka_stage", 1))),
+            "step": np.asarray(int(stats.get("step", 0))),
+            "delta_theta_mode": np.asarray(
+                1 if getattr(self.CPD_config_copy, "cka_delta_theta_mode", "T") == "TAT" else 0
+            ),
+        }
+
+    def _embed_cka_state_in_params(self, params: FrozenDict, stats: dict) -> FrozenDict:
+        if "cka_base_params" not in stats:
+            return _strip_embedded_cka_state(params)
+        return _attach_embedded_cka_state(params, self._make_embedded_cka_state(stats))
+
+    def _restore_cka_stats_from_policy_params(self) -> "CKACPD":
+        clean_params, embedded_state = _split_embedded_cka_state(self.policy.params)
+        if embedded_state is None:
+            if clean_params is self.policy.params:
+                return self
+            return self.replace(policy=self.policy.replace(params=clean_params))
+
+        stats = dict(self.stats)
+        stats["cka_base_params"] = _strip_embedded_cka_state(embedded_state["base_params"])
+        pool = self._checkpoint_dict_to_pool(embedded_state.get("pool", None))
+        if not pool:
+            pool = self._rebuild_pool_from_stage_vectors(
+                dict(embedded_state.get("stage_vectors", {})),
+                int(np.asarray(embedded_state.get("cka_stage", 1))),
+            )
+        stats["cka_pool"] = pool
+        stats["cka_stage_vectors"] = {
+            str(key): _as_fc_vector(value)
+            for key, value in embedded_state.get("stage_vectors", {}).items()
+        }
+        stage_alphas = {
+            str(key): np.asarray(value, dtype=np.float32)
+            for key, value in embedded_state.get("stage_alphas", {}).items()
+        }
+        restored_stage = int(np.asarray(embedded_state.get("cka_stage", stats.get("cka_stage", 1))))
+        if not stage_alphas and "alpha" in embedded_state:
+            stage_alphas[f"stage{restored_stage}"] = np.asarray(
+                embedded_state["alpha"],
+                dtype=np.float32,
+            )
+        stats["cka_stage_alphas"] = stage_alphas
+        stats["cka_stage"] = restored_stage
+        stats["step"] = max(
+            int(stats.get("step", 0)),
+            int(np.asarray(embedded_state.get("step", stats.get("step", 0)))),
+        )
+        return self.replace(
+            policy=self.policy.replace(params=clean_params),
+            stats=stats,
+        )
+
+    def _rebuild_pool_from_stage_vectors(
+        self,
+        stage_vectors: dict,
+        target_stage: int,
+    ) -> list[FrozenDict]:
+        pool = []
+        max_size = int(getattr(self.CPD_config_copy, "cka_max_pool_size", 40))
+        for stage_idx in range(1, target_stage + 1):
+            stage_key = f"stage{stage_idx}"
+            if stage_key not in stage_vectors:
+                raise KeyError(
+                    f"Cannot rebuild CKA pool: missing {stage_key} in embedded state."
+                )
+            if max_size <= 0:
+                raise ValueError("cka_max_pool_size must be positive.")
+            if max_size == 1:
+                pool = []
+            elif len(pool) >= max_size:
+                pool = self._merge_similar_vectors(pool, max_size - 1)
+            pool.append(_as_fc_vector(stage_vectors[stage_key]))
+        return pool
+
     @override
     @staticmethod
     def initialize(config: CKACPDConfig, env_config: EnvConfig, seed: int = 42) -> "CKACPD":
@@ -182,31 +392,53 @@ class CKACPD(CPD):
 
     def compose_stage_policy(self, stage_number: int) -> "CKACPD":
         """Reconstruct the task/stage policy from CKA base, alpha, and vector."""
-        if "cka_base_params" not in self.stats:
-            return self
+        model = self._restore_cka_stats_from_policy_params()
+        if "cka_base_params" not in model.stats:
+            return model
         if stage_number <= 1:
-            return self.replace(
-                policy=self.policy.replace(params=self.stats["cka_base_params"])
+            return model.replace(
+                policy=model.policy.replace(params=model.stats["cka_base_params"])
             )
 
         stage_key = f"stage{stage_number}"
-        stage_vectors = self.stats.get("cka_stage_vectors", {})
-        stage_alphas = self.stats.get("cka_stage_alphas", {})
+        stage_vectors = model.stats.get("cka_stage_vectors", {})
+        stage_alphas = model.stats.get("cka_stage_alphas", {})
         if stage_key not in stage_vectors or stage_key not in stage_alphas:
-            return self
+            return model
 
-        pool = tuple(_as_fc_vector(vector) for vector in self.stats.get("cka_pool", []))
+        pool = tuple(_as_fc_vector(vector) for vector in model.stats.get("cka_pool", []))
         alpha = np.asarray(stage_alphas[stage_key], dtype=np.float32)
         if len(pool) < len(alpha):
-            return self
+            return model
         beta = jnp.log(jnp.asarray(alpha) + 1e-8)
         params = _compose_params(
-            self.stats["cka_base_params"],
+            model.stats["cka_base_params"],
             pool[: len(alpha)],
             beta,
             _as_fc_vector(stage_vectors[stage_key]),
         )
-        return self.replace(policy=self.policy.replace(params=params))
+        return model.replace(policy=model.policy.replace(params=params))
+
+    @override
+    def sample_action(self, observation):
+        model = self._restore_cka_stats_from_policy_params()
+        self.stats.update(model.stats)
+        clean_model = self.replace(
+            policy=self.policy.replace(params=model.policy.params),
+            stats=self.stats,
+        )
+        updated, action = CPD.sample_action(clean_model, observation)
+        return self.replace(key=updated.key, stats=self.stats), action
+
+    @override
+    def eval_action(self, observations):
+        model = self._restore_cka_stats_from_policy_params()
+        self.stats.update(model.stats)
+        clean_model = self.replace(
+            policy=self.policy.replace(params=model.policy.params),
+            stats=self.stats,
+        )
+        return CPD.eval_action(clean_model, observations)
 
     @override
     def train(
@@ -229,6 +461,8 @@ class CKACPD(CPD):
         checkpoint_fn=None,
         **kwargs,
     ) -> Self:
+        self = self._restore_cka_stats_from_policy_params()
+
         def run_cpd_update() -> Self:
             if distillation_dataset is None:
                 raise ValueError("CKACPD.train requires a distillation_dataset.")
@@ -263,14 +497,23 @@ class CKACPD(CPD):
         if not has_base:
             trained = run_cpd_update()
             stats = dict(trained.stats)
-            stats["cka_base_params"] = trained.policy.params
-            null_vector = _tree_zeros_like(_get_policy_fc(trained.policy.params))
+            clean_params = _strip_embedded_cka_state(trained.policy.params)
+            stats["cka_base_params"] = clean_params
+            null_vector = _tree_zeros_like(_get_policy_fc(clean_params))
             stats["cka_pool"] = [null_vector]
             stats["cka_stage_vectors"] = {"stage1": null_vector}
             stats["cka_stage_alphas"] = {"stage1": np.asarray([1.0], dtype=np.float32)}
             stats["cka_stage"] = 1
             print("[CKA-CPD] Stage 1 trained normally; committed policy as CKA base and null vector.")
-            return trained.replace(stats=stats)
+            trained = trained.replace(
+                policy=trained.policy.replace(
+                    params=self._embed_cka_state_in_params(clean_params, stats)
+                ),
+                stats=stats,
+            )
+            if checkpoint_fn is not None:
+                checkpoint_fn(trained, float("nan"))
+            return trained
 
         return self.update(
             distillation_dataset,
@@ -357,6 +600,7 @@ class CKACPD(CPD):
         active_pool_size: int | None = None,
         fixed_current_vector: FrozenDict | None = None,
     ) -> tuple[Self, LogDict]:
+        self = self._restore_cka_stats_from_policy_params()
         observations = np.asarray(jax.device_get(distillation_dataset["observations"]))
         teacher_means = np.asarray(jax.device_get(distillation_dataset["action_means"]))
         teacher_stds = np.asarray(jax.device_get(distillation_dataset["action_stds"]))
@@ -367,7 +611,7 @@ class CKACPD(CPD):
         if task_ids is not None:
             task_ids = np.asarray(jax.device_get(task_ids)).reshape((-1,))
 
-        base_params = self.stats["cka_base_params"]
+        base_params = _strip_embedded_cka_state(self.stats["cka_base_params"])
         all_pool_vectors = tuple(
             _as_fc_vector(vector)
             for vector in self.stats.get("cka_pool", [])
@@ -405,7 +649,8 @@ class CKACPD(CPD):
                 (len(pool_vectors),),
                 dtype=jnp.float32,
             ) / max(1, len(pool_vectors))
-        policy_labels = jax.tree_util.tree_map(lambda _: "shared", self.policy.params)
+        clean_policy_params = self._clean_policy_params()
+        policy_labels = jax.tree_util.tree_map(lambda _: "shared", clean_policy_params)
         vector_label = "vector" if train_current_vector else "frozen"
         vector_labels = jax.tree_util.tree_map(lambda _: vector_label, current_vector)
         cka_tx = optax.multi_transform(
@@ -420,7 +665,7 @@ class CKACPD(CPD):
         cka_state = TrainState.create(
             apply_fn=self.policy.apply_fn,
             params={
-                "policy": self.policy.params,
+                "policy": clean_policy_params,
                 "vector": current_vector,
                 "beta": beta,
             },
@@ -501,13 +746,30 @@ class CKACPD(CPD):
             if checkpoint_fn is None:
                 return
             composed_params = composed_params_from_state(cka_state)
+            checkpoint_beta = jax.device_get(cka_state.params["beta"])
+            checkpoint_alpha = np.asarray(jax.nn.softmax(checkpoint_beta), dtype=np.float32)
+            checkpoint_vector = self._commit_vector_for_mode(
+                _to_frozen_dict(cka_state.params["vector"]),
+                pool_vectors,
+                checkpoint_beta,
+            )
+            checkpoint_stats = self._stats_with_committed_vector(
+                checkpoint_vector,
+                checkpoint_alpha,
+            )
+            checkpoint_stats["step"] = int(self.stats.get("step", 0))
+            params_with_state = self._embed_cka_state_in_params(
+                composed_params,
+                checkpoint_stats,
+            )
             current_model = self.replace(
-                policy=self.policy.replace(params=composed_params),
+                policy=self.policy.replace(params=params_with_state),
                 key=key,
+                stats=checkpoint_stats,
             )
             best_params = composed_params
             best_vector = _to_frozen_dict(cka_state.params["vector"])
-            best_beta = jax.device_get(cka_state.params["beta"])
+            best_beta = checkpoint_beta
             checkpoint_fn(current_model, float("nan"))
 
         print(
@@ -596,10 +858,10 @@ class CKACPD(CPD):
             key=key,
         )
         final_alpha = np.asarray(jax.nn.softmax(final_beta), dtype=np.float32)
-        vector = final_vector
+        vector = self._commit_vector_for_mode(final_vector, pool_vectors, final_beta)
         if append_knowledge_vector:
-            stats = updated._append_knowledge_vector(vector)
-            stage_key = f"stage{int(self.stats.get('cka_stage', 1)) + 1}"
+            stats = updated._stats_with_committed_vector(vector, final_alpha)
+            stage_key = f"stage{int(stats.get('cka_stage', 1))}"
         else:
             stats = dict(updated.stats)
             stage_key = f"stage{int(stats.get('cka_stage', 1))}"
@@ -610,7 +872,12 @@ class CKACPD(CPD):
         stage_alphas[stage_key] = final_alpha
         stats["cka_stage_vectors"] = stage_vectors
         stats["cka_stage_alphas"] = stage_alphas
-        updated = updated.replace(stats=stats)
+        updated = updated.replace(
+            policy=updated.policy.replace(
+                params=updated._embed_cka_state_in_params(final_params, stats)
+            ),
+            stats=stats,
+        )
         final_logs = {"distill/loss": logs["distill/loss"][-1] if logs["distill/loss"] else 0.0}
         print(f"[CKA-CPD] Finished {update_steps_done} update steps.", final_logs)
         return updated, final_logs

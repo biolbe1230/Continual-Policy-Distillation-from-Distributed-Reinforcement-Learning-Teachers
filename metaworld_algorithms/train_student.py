@@ -816,6 +816,108 @@ class Run:
         except (OSError, ValueError, KeyError, json.JSONDecodeError):
             # The watcher may be between its atomic metadata and npy writes.
             return {}
+
+    def _evaluate_or_load_teacher_success_rates(
+        self,
+        task_names: list[str],
+        num_episodes: int,
+        stage_tasks: dict[int, list[str]],
+        eval_meta_path: pathlib.Path,
+    ) -> tuple[dict[str, float], dict]:
+        eval_meta = {}
+        if eval_meta_path.exists():
+            try:
+                with open(eval_meta_path, "r") as f:
+                    eval_meta = json.load(f)
+            except json.JSONDecodeError:
+                eval_meta = {}
+
+        cached_rates = eval_meta.get("teacher_success_rates", {})
+        if (
+            eval_meta.get("tasks") == task_names
+            and int(eval_meta.get("teacher_num_episodes", -1)) == int(num_episodes)
+            and all(task in cached_rates for task in task_names)
+        ):
+            print(
+                f"\033[1;36m[Eval] Reusing teacher success rates from "
+                f"{eval_meta_path}\033[0m"
+            )
+            return {task: float(cached_rates[task]) for task in task_names}, eval_meta
+
+        print(
+            f"\033[1;36m[Eval] Evaluating {len(task_names)} teacher(s) "
+            f"for ratio metrics...\033[0m"
+        )
+        checkpointer = PyTreeCheckpointer()
+        teacher_success_rates: dict[str, float] = {}
+        for worker_id, task_name in enumerate(task_names):
+            teacher_config = self._get_teacher_config(task_name)
+            algorithm_cls = get_algorithm_for_config(teacher_config)
+            teacher_env_config = MetaworldConfig(
+                env_id="MT1",
+                env_name=task_name,
+                terminate_on_success=True,
+                use_one_hot=False,
+            )
+            teacher_algorithm = algorithm_cls.initialize(
+                teacher_config,
+                teacher_env_config,
+                seed=self.seed + worker_id,
+            )
+            teacher_params = checkpointer.restore(self._get_teacher_dir() / task_name)
+            teacher_algorithm = teacher_algorithm.replace(
+                policy=teacher_algorithm.policy.replace(params=teacher_params)
+            )
+
+            eval_env_config = MetaworldConfig(
+                env_id="MT1",
+                env_name=task_name,
+                terminate_on_success=self.eval_terminate_on_success,
+                use_one_hot=False,
+            )
+            env = eval_env_config.spawn(seed=self.seed + 10_000 + worker_id)
+            if env.autoreset_mode != AutoresetMode.SAME_STEP:
+                env.autoreset_mode = AutoresetMode.SAME_STEP
+            try:
+                mean_success, _, _ = eval_env_config.evaluate(
+                    env,
+                    teacher_algorithm,
+                    num_episodes=num_episodes,
+                )
+            finally:
+                env.close()
+            teacher_success_rates[task_name] = float(mean_success)
+            print(
+                f"[Eval Teacher] {worker_id + 1}/{len(task_names)} "
+                f"{task_name}: success={float(mean_success):.4f}"
+            )
+            del env, teacher_algorithm, teacher_params
+            gc.collect()
+            if hasattr(jax, "clear_caches"):
+                jax.clear_caches()
+
+        eval_meta.update(
+            {
+                "tasks": task_names,
+                "stage_tasks": {
+                    f"stage{stage}": tasks
+                    for stage, tasks in sorted(stage_tasks.items())
+                },
+                "teacher_num_episodes": int(num_episodes),
+                "teacher_success_rates": teacher_success_rates,
+                "teacher_evaluated_at": time.strftime(
+                    "%Y-%m-%d %H:%M:%S",
+                    time.localtime(),
+                ),
+            }
+        )
+        tmp_path = eval_meta_path.with_suffix(".tmp")
+        with open(tmp_path, "w") as f:
+            json.dump(eval_meta, f, indent=4)
+        os.replace(tmp_path, eval_meta_path)
+        if hasattr(jax, "clear_caches"):
+            jax.clear_caches()
+        return teacher_success_rates, eval_meta
     
     def enable_wandb(self, project: str, entity: str, **wandb_kwargs) -> None:
         self._wandb_enabled = True
@@ -1482,7 +1584,14 @@ class Run:
         max_stage = min(len(task_names), max(stage_tasks, default=0))
         results_path = data_dir / "checkpoint_eval_success.npy"
         meta_path = data_dir / "checkpoint_eval_meta.json"
+        eval_stage_meta_path = data_dir / "eval_stages_meta.json"
         matrix = np.full((max_stage, len(task_names)), np.nan, dtype=np.float32)
+        teacher_success_rates, eval_stage_meta = self._evaluate_or_load_teacher_success_rates(
+            task_names,
+            num_episodes,
+            stage_tasks,
+            eval_stage_meta_path,
+        )
         meta = {}
         if meta_path.exists():
             with open(meta_path, "r") as f:
@@ -1505,7 +1614,111 @@ class Run:
             int(key): value
             for key, value in meta.get("best_checkpoints", {}).items()
         }
+        best_stage_metrics = {
+            int(key): value
+            for key, value in eval_stage_meta.get("best_stage_metrics", {}).items()
+        }
+        checkpoint_metrics = dict(eval_stage_meta.get("checkpoint_metrics", {}))
         evaluated = set(meta.get("evaluated_checkpoints", []))
+        task_to_stage = {
+            task: stage_number
+            for stage_number, tasks in stage_tasks.items()
+            for task in tasks
+        }
+
+        def task_indices(tasks: list[str]) -> list[int]:
+            return [task_names.index(task) for task in tasks if task in task_names]
+
+        def safe_mean(values) -> float:
+            array = np.asarray(values, dtype=np.float32)
+            if array.size == 0:
+                return 0.0
+            array = np.nan_to_num(array, nan=0.0)
+            return float(np.mean(array))
+
+        def compute_stage_metrics(stage_number: int, row: np.ndarray) -> dict[str, float]:
+            current_tasks = list(stage_tasks.get(stage_number, []))
+            previous_tasks = [
+                task
+                for index in range(1, stage_number)
+                for task in stage_tasks.get(index, [])
+            ]
+            trained_tasks = previous_tasks + current_tasks
+            future_tasks = [
+                task
+                for index in range(stage_number + 1, max_stage + 1)
+                for task in stage_tasks.get(index, [])
+            ]
+            current_indices = task_indices(current_tasks)
+            previous_indices = task_indices(previous_tasks)
+            trained_indices = task_indices(trained_tasks)
+            future_indices = task_indices(future_tasks)
+
+            current_values = row[current_indices] if current_indices else []
+            current_ratios = []
+            for task in current_tasks:
+                if task not in task_names:
+                    continue
+                teacher_score = float(teacher_success_rates.get(task, 0.0))
+                student_score = float(row[task_names.index(task)])
+                if teacher_score > 1e-6:
+                    current_ratios.append(student_score / teacher_score)
+                else:
+                    current_ratios.append(0.0)
+
+            bwt_values = []
+            for task in previous_tasks:
+                if task not in task_names:
+                    continue
+                task_index = task_names.index(task)
+                learned_stage = int(task_to_stage.get(task, 0))
+                reference = 0.0
+                if 1 <= learned_stage <= matrix.shape[0]:
+                    reference_value = matrix[learned_stage - 1, task_index]
+                    if np.isfinite(reference_value):
+                        reference = float(reference_value)
+                bwt_values.append(float(row[task_index]) - reference)
+
+            metrics = {
+                "stage": float(stage_number),
+                "trained_task_score": (
+                    safe_mean(row[trained_indices])
+                    if trained_indices
+                    else safe_mean(row)
+                ),
+                "avg_current": safe_mean(current_values),
+                "avg_ratio": safe_mean(current_ratios),
+                "avg_previous": (
+                    safe_mean(row[previous_indices])
+                    if previous_indices
+                    else 0.0
+                ),
+                "forward_transfer": (
+                    safe_mean(row[future_indices])
+                    if future_indices
+                    else 0.0
+                ),
+                "backward_transfer": safe_mean(bwt_values),
+                "total_score": safe_mean(row),
+            }
+            return metrics
+
+        def refresh_best_stage_metrics() -> None:
+            for stage_number, checkpoint_id in best_checkpoints.items():
+                matrix_index = stage_number - 1
+                if matrix_index < 0 or matrix_index >= matrix.shape[0]:
+                    continue
+                row = matrix[matrix_index]
+                if not np.any(np.isfinite(row)):
+                    continue
+                metrics = compute_stage_metrics(stage_number, row)
+                if checkpoint_id in checkpoint_metrics:
+                    update_step = checkpoint_metrics[checkpoint_id].get(
+                        "checkpoint_update_step"
+                    )
+                    if update_step is not None:
+                        metrics["checkpoint_update_step"] = update_step
+                best_stage_metrics[stage_number] = metrics
 
         def checkpoint_jobs() -> list[dict]:
             jobs = []
@@ -1536,6 +1749,7 @@ class Run:
             return jobs
 
         def save_progress() -> None:
+            refresh_best_stage_metrics()
             np.save(results_path, matrix)
             payload = {
                 "tasks": task_names,
@@ -1549,6 +1763,39 @@ class Run:
             with open(tmp_path, "w") as f:
                 json.dump(payload, f, indent=4)
             os.replace(tmp_path, meta_path)
+            eval_stage_meta.update(
+                {
+                    "tasks": task_names,
+                    "stage_tasks": {
+                        f"stage{stage}": tasks
+                        for stage, tasks in sorted(stage_tasks.items())
+                    },
+                    "teacher_num_episodes": int(num_episodes),
+                    "teacher_success_rates": teacher_success_rates,
+                    "evaluated_checkpoints": sorted(evaluated),
+                    "best_scores": {
+                        str(key): value
+                        for key, value in best_scores.items()
+                    },
+                    "best_checkpoints": {
+                        str(key): value
+                        for key, value in best_checkpoints.items()
+                    },
+                    "best_stage_metrics": {
+                        str(key): value
+                        for key, value in best_stage_metrics.items()
+                    },
+                    "checkpoint_metrics": checkpoint_metrics,
+                    "updated_at": time.strftime(
+                        "%Y-%m-%d %H:%M:%S",
+                        time.localtime(),
+                    ),
+                }
+            )
+            eval_tmp_path = eval_stage_meta_path.with_suffix(".tmp")
+            with open(eval_tmp_path, "w") as f:
+                json.dump(eval_stage_meta, f, indent=4)
+            os.replace(eval_tmp_path, eval_stage_meta_path)
 
         def apply_result(job: dict, result: tuple[int, list[float]]) -> None:
             stage_number, task_successes = result
@@ -1561,19 +1808,47 @@ class Run:
             ]
             task_indices = [task_names.index(task) for task in trained_tasks if task in task_names]
             score = float(np.mean(row[task_indices])) if task_indices else float(np.nanmean(row))
+            metrics = compute_stage_metrics(stage_number, row)
+            try:
+                metrics["checkpoint_update_step"] = float(
+                    str(job["checkpoint_id"]).split(":", maxsplit=1)[1]
+                )
+            except (IndexError, ValueError):
+                metrics["checkpoint_update_step"] = float("nan")
+            checkpoint_metrics[job["checkpoint_id"]] = metrics
             previous = best_scores.get(stage_number, -float("inf"))
             if score > previous:
                 matrix[stage_number - 1] = row
                 best_scores[stage_number] = score
                 best_checkpoints[stage_number] = job["checkpoint_id"]
+                best_stage_metrics[stage_number] = metrics
                 print(
                     f"[TestWatcher] stage={stage_number} new best checkpoint="
-                    f"{job['checkpoint_id']} total_score={score:.4f}"
+                    f"{job['checkpoint_id']} trained_task_score={score:.4f}, "
+                    f"total_score={metrics['total_score']:.4f}"
                 )
+                if self._wandb_enabled:
+                    wandb.log(
+                        {
+                            "eval_best/stage": stage_number,
+                            "eval_best/trained_task_score": metrics["trained_task_score"],
+                            "eval_best/avg_current": metrics["avg_current"],
+                            "eval_best/avg_ratio": metrics["avg_ratio"],
+                            "eval_best/avg_previous": metrics["avg_previous"],
+                            "eval_best/forward_transfer": metrics["forward_transfer"],
+                            "eval_best/backward_transfer": metrics["backward_transfer"],
+                            "eval_best/total_score": metrics["total_score"],
+                            "eval_best/checkpoint_update_step": metrics[
+                                "checkpoint_update_step"
+                            ],
+                        },
+                        step=stage_number,
+                    )
             else:
                 print(
                     f"[TestWatcher] evaluated {job['checkpoint_id']} "
-                    f"total_score={score:.4f}; kept {best_checkpoints.get(stage_number)}"
+                    f"trained_task_score={score:.4f}; kept "
+                    f"{best_checkpoints.get(stage_number)}: {previous:.4f}"
                 )
             save_progress()
 
@@ -1631,27 +1906,74 @@ class Run:
         finally:
             save_progress()
 
+        if self._wandb_enabled:
+            for stage_number in sorted(best_stage_metrics):
+                metrics = best_stage_metrics[stage_number]
+                wandb.log(
+                    {
+                        "eval_best/stage": stage_number,
+                        "eval_best/trained_task_score": metrics["trained_task_score"],
+                        "eval_best/avg_current": metrics["avg_current"],
+                        "eval_best/avg_ratio": metrics["avg_ratio"],
+                        "eval_best/avg_previous": metrics["avg_previous"],
+                        "eval_best/forward_transfer": metrics["forward_transfer"],
+                        "eval_best/backward_transfer": metrics["backward_transfer"],
+                        "eval_best/total_score": metrics["total_score"],
+                        "eval_best/checkpoint_update_step": metrics.get(
+                            "checkpoint_update_step",
+                            float("nan"),
+                        ),
+                    },
+                    step=stage_number,
+                )
+
         # Plot only the cumulative best matrix. NaN rows/cells remain visibly
         # incomplete when the watcher is intentionally stopped mid-training.
-        figsize = (18, 16) if max_stage > 20 else (12, 10)
-        plt.figure(figsize=figsize)
+        num_rows, num_cols = matrix.shape
+        fig_width = max(12.0, min(36.0, 0.45 * num_cols + 4.0))
+        fig_height = max(8.0, min(36.0, 0.42 * num_rows + 3.0))
+        annot_enabled = num_rows * num_cols <= 2_500
+        annot = None
+        if annot_enabled:
+            annot = np.empty(matrix.shape, dtype=object)
+            for row_idx in range(num_rows):
+                for col_idx in range(num_cols):
+                    value = matrix[row_idx, col_idx]
+                    annot[row_idx, col_idx] = (
+                        "" if np.isnan(value) else str(int(round(float(value) * 100)))
+                    )
+        annotation_font = max(4.0, min(8.0, 220.0 / max(num_rows, num_cols, 1)))
+        heatmap_path = data_dir / "checkpoint_best_success_heatmap.png"
+        fig, ax = plt.subplots(figsize=(fig_width, fig_height))
         sns.heatmap(
             matrix,
             mask=np.isnan(matrix),
-            annot=False,
-            cmap="YlGnBu",
+            annot=annot,
+            fmt="",
+            cmap="RdBu",
             vmin=0.0,
             vmax=1.0,
-            square=True,
+            square=False,
+            linewidths=0.15 if max(num_rows, num_cols) <= 50 else 0.0,
+            linecolor="white",
             xticklabels=[str(index) for index in range(1, len(task_names) + 1)],
             yticklabels=[str(index) for index in range(1, max_stage + 1)],
-            cbar_kws={"shrink": 0.8},
+            annot_kws={"fontsize": annotation_font},
+            cbar_kws={"shrink": 0.8, "label": "success"},
+            ax=ax,
         )
-        plt.xlabel("Task")
-        plt.ylabel("Best checkpoint stage")
-        plt.tight_layout()
-        plt.savefig(data_dir / "checkpoint_best_success_heatmap.png", dpi=200)
-        plt.close()
+        ax.set_xlabel("Task")
+        ax.set_ylabel("Best checkpoint stage")
+        ax.set_title("Best checkpoint success by stage and task")
+        ax.tick_params(axis="both", labelsize=max(6.0, annotation_font))
+        fig.tight_layout()
+        fig.savefig(heatmap_path, dpi=220)
+        if self._wandb_enabled:
+            wandb.log(
+                {"eval_best/success_heatmap": wandb.Image(fig)},
+                step=max_stage,
+            )
+        plt.close(fig)
 
 
 
