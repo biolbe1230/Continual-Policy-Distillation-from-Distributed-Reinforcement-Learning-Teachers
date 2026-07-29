@@ -42,7 +42,7 @@ def main() -> None:
     args = tyro.cli(Args)
     
     run = Run(
-        run_name=f"{args.run_name}",
+        run_name=f"{args.run_name}_eval",
         seed=args.seed,
         data_dir=args.data_dir,
         teacher_dir=args.teacher_dir,

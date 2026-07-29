@@ -115,7 +115,7 @@ def main() -> None:
         # replay(ER) config
         use_replay=True,
         replay_ratio=0.05,
-        replay_merge_ratio=2.0,
+        replay_merge_ratio=1.0,
         # expand experts config. NOTE:(unabled in CKA)
         use_expand=False,
         num_experts_to_add=0,

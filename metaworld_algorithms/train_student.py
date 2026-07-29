@@ -1950,7 +1950,7 @@ class Run:
             mask=np.isnan(matrix),
             annot=annot,
             fmt="",
-            cmap="RdBu",
+            cmap="Blues",
             vmin=0.0,
             vmax=1.0,
             square=False,
@@ -2063,8 +2063,8 @@ TRAIN_ENV_LIST_40 = [
     "door-close-v3", "door-lock-v3", "door-unlock-v3", "faucet-open-v3", "faucet-close-v3",
     "handle-press-v3", "handle-press-side-v3", "handle-pull-v3", "handle-pull-side-v3", "dial-turn-v3",
     "plate-slide-v3", "plate-slide-side-v3", "plate-slide-back-v3", "plate-slide-back-side-v3", "soccer-v3",
-    "pick-out-of-hole-v3", "peg-insert-side-v3", "peg-unplug-side-v3", "bin-picking-v3", "shelf-place-v3",
     "stick-push-v3", "stick-pull-v3", "lever-pull-v3", "sweep-v3", "sweep-into-v3",
+    "pick-out-of-hole-v3", "peg-insert-side-v3", "peg-unplug-side-v3", "bin-picking-v3", "shelf-place-v3",
 ]
 
 

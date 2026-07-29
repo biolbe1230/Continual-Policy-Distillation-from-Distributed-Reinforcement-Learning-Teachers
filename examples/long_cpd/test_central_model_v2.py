@@ -111,7 +111,7 @@ def main() -> None:
         eval_terminate_on_success=False,
         num_steps=60000,
         # replay(ER) config
-        use_replay=True,
+        use_replay=False,
         replay_ratio=0.05,
         replay_merge_ratio=1.0,
         # expand experts config. NOTE:(unabled in CKA)

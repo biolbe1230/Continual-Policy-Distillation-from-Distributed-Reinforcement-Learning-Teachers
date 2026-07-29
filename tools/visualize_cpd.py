@@ -22,8 +22,8 @@ import seaborn as sns
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Read a .npy matrix and save a padded confusion-matrix heatmap. "
-            "For example, a 13x40 matrix is padded to 40x40 with 0.0."
+            "Read a .npy matrix and save the same best-checkpoint heatmap "
+            "style used by Run.test()."
         )
     )
     parser.add_argument(
@@ -43,25 +43,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--min-size",
         type=int,
-        default=40,
-        help="Minimum square matrix size after padding.",
+        default=0,
+        help="Optional minimum square matrix size after padding. Default disables padding.",
     )
     parser.add_argument(
         "--pad-value",
         type=float,
-        default=0.0,
+        default=float("nan"),
         help="Value used for padding missing rows/columns.",
     )
     parser.add_argument(
         "--nan-value",
         type=float,
-        default=0.0,
-        help="Value used to replace NaN/Inf entries before plotting.",
+        default=None,
+        help="Optional value used to replace NaN/Inf entries before plotting.",
     )
     parser.add_argument(
         "--title",
         type=str,
-        default="offline-CPD: 40*1 tasks; replay: 0.05",
+        default="Best checkpoint success by stage and task",
         help="Figure title.",
     )
     parser.add_argument(
@@ -73,31 +73,40 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--ylabel",
         type=str,
-        default="Checkpoint Stage",
+        default="Best checkpoint stage",
         help="Y-axis label.",
     )
     parser.add_argument(
         "--cmap",
         type=str,
-        default="YlGnBu",
+        default="Blues",  # RdBu_r
         help="Matplotlib/seaborn colormap.",
     )
     parser.add_argument("--vmin", type=float, default=0.0)
     parser.add_argument("--vmax", type=float, default=1.0)
-    parser.add_argument("--dpi", type=int, default=300)
+    parser.add_argument("--dpi", type=int, default=220)
     parser.add_argument(
         "--annot",
         action="store_true",
-        help="Draw numeric values in cells. Useful only for small matrices.",
+        default=True,
+        help="Draw integer percentage labels in cells when the matrix is not too large.",
+    )
+    parser.add_argument(
+        "--no-annot",
+        action="store_false",
+        dest="annot",
+        help="Disable numeric cell labels.",
     )
     return parser.parse_args()
 
 
-def load_matrix(path: Path, nan_value: float) -> np.ndarray:
+def load_matrix(path: Path, nan_value: float | None) -> np.ndarray:
     matrix = np.load(path)
     if matrix.ndim != 2:
         raise ValueError(f"Expected a 2D .npy matrix, got shape {matrix.shape}.")
     matrix = np.asarray(matrix, dtype=np.float32)
+    if nan_value is None:
+        return matrix
     return np.nan_to_num(matrix, nan=nan_value, posinf=nan_value, neginf=nan_value)
 
 
@@ -106,25 +115,35 @@ def pad_to_square(
     min_size: int,
     pad_value: float,
 ) -> np.ndarray:
+    if min_size <= 0:
+        return matrix
     rows, cols = matrix.shape
     target_size = max(min_size, rows, cols)
+    if target_size == rows and target_size == cols:
+        return matrix
     padded = np.full((target_size, target_size), pad_value, dtype=np.float32)
     padded[:rows, :cols] = matrix
     return padded
 
 
-def figure_size(matrix_size: int) -> tuple[float, float]:
-    cell_size = 0.38 if matrix_size <= 50 else 0.24
-    size = min(28.0, max(10.0, matrix_size * cell_size + 2.5))
-    return size, size
+def figure_size(num_rows: int, num_cols: int) -> tuple[float, float]:
+    fig_width = max(12.0, min(36.0, 0.45 * num_cols + 4.0))
+    fig_height = max(8.0, min(36.0, 0.42 * num_rows + 3.0))
+    return fig_width, fig_height
 
 
-def tick_font_size(matrix_size: int) -> int:
-    if matrix_size <= 20:
-        return 10
-    if matrix_size <= 50:
-        return 7
-    return 5
+def annotation_labels(matrix: np.ndarray, enabled: bool) -> np.ndarray | None:
+    num_rows, num_cols = matrix.shape
+    if not enabled or num_rows * num_cols > 2_500:
+        return None
+    annot = np.empty(matrix.shape, dtype=object)
+    for row_idx in range(num_rows):
+        for col_idx in range(num_cols):
+            value = matrix[row_idx, col_idx]
+            annot[row_idx, col_idx] = (
+                "" if np.isnan(value) else str(int(round(float(value) * 100)))
+            )
+    return annot
 
 
 def plot_heatmap(
@@ -139,32 +158,35 @@ def plot_heatmap(
     dpi: int,
     annot: bool,
 ) -> None:
-    matrix_size = matrix.shape[0]
-    labels = [str(i) for i in range(1, matrix_size + 1)]
-    fontsize = tick_font_size(matrix_size)
-
-    plt.figure(figsize=figure_size(matrix_size))
+    num_rows, num_cols = matrix.shape
+    annot_labels = annotation_labels(matrix, annot)
+    annotation_font = max(4.0, min(8.0, 220.0 / max(num_rows, num_cols, 1)))
+    fig, ax = plt.subplots(figsize=figure_size(num_rows, num_cols))
     sns.heatmap(
         matrix,
-        annot=annot and matrix_size <= 25,
-        fmt=".2f",
+        mask=np.isnan(matrix),
+        annot=annot_labels,
+        fmt="",
         cmap=cmap,
         vmin=vmin,
         vmax=vmax,
-        square=True,
-        xticklabels=labels,
-        yticklabels=labels,
-        cbar_kws={"shrink": 0.8},
+        square=False,
+        linewidths=0.15 if max(num_rows, num_cols) <= 50 else 0.0,
+        linecolor="white",
+        xticklabels=[str(index) for index in range(1, num_cols + 1)],
+        yticklabels=[str(index) for index in range(1, num_rows + 1)],
+        annot_kws={"fontsize": annotation_font},
+        cbar_kws={"shrink": 0.8, "label": "success"},
+        ax=ax,
     )
-    plt.xlabel(xlabel)
-    plt.ylabel(ylabel)
-    plt.title(title)
-    plt.xticks(rotation=90, fontsize=fontsize)
-    plt.yticks(rotation=0, fontsize=fontsize)
-    plt.tight_layout()
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    ax.tick_params(axis="both", labelsize=max(6.0, annotation_font))
+    fig.tight_layout()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    plt.savefig(output_path, dpi=dpi)
-    plt.close()
+    fig.savefig(output_path, dpi=dpi)
+    plt.close(fig)
 
 
 def main() -> None:
