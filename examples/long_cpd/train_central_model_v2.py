@@ -109,13 +109,13 @@ def main() -> None:
         save_frequency=10000 // 4,
         eval_num_episodes=20,
         eval_terminate_on_success=False,
-        num_steps=60000,
+        num_steps=500 * 200,
         max_collect_devices=args.max_collect_devices,
         collect_workers_per_device=args.collect_workers_per_device,
         # replay(ER) config
         use_replay=True,
         replay_ratio=0.05,
-        replay_merge_ratio=1.0,
+        replay_merge_ratio=2.0,
         # expand experts config. NOTE:(unabled in CKA)
         use_expand=False,
         num_experts_to_add=0,
