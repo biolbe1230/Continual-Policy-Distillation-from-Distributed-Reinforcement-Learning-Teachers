@@ -13,10 +13,12 @@ from metaworld_algorithms.config.networks import (
     RecurrentContinuousActionPolicyConfig,
     ValueFunctionConfig,
     SeqTransformerPolicyConfig,
+    SeqMLPPolicyConfig,
     TaskEmbedderConfig,
     BRMoEPolicyConfig,
 )
 from metaworld_algorithms.config.utils import CellType, StdType
+from metaworld_algorithms.nn.base import MLP
 from metaworld_algorithms.nn import get_nn_arch_for_config
 from metaworld_algorithms.nn.distributions import TanhMultivariateNormalDiag
 from metaworld_algorithms.nn.initializers import uniform
@@ -665,6 +667,116 @@ class SeqTransformerPolicy(nn.Module):
         return policy_distribution, aux_info
 
 
+class SeqMLPPolicy(nn.Module):
+    """
+    Central distillation policy with an MLP backbone and the same fc/log_head
+    action heads used by SeqTransformerPolicy.
+    """
+    action_dim: int
+    config: SeqMLPPolicyConfig
+    hidden_dim: int = 128
+    seq_len: int = 20
+
+    def setup(self):
+        self.embed = nn.Dense(
+            self.hidden_dim,
+            kernel_init=self.config.kernel_init(),
+            bias_init=self.config.bias_init(),
+        )
+
+        self.pos_embedding = self.param(
+            "pos_embedding",
+            nn.initializers.normal(stddev=0.02),
+            (self.seq_len, self.hidden_dim),
+        )
+
+        self.backbone = MLP(
+            head_dim=self.hidden_dim,
+            width=self.config.network_config.width,
+            depth=self.config.network_config.depth,
+            activation_fn=self.config.network_config.activation,
+            kernel_init=self.config.network_config.kernel_init(),
+            bias_init=self.config.network_config.bias_init(),
+            use_bias=self.config.network_config.use_bias,
+            activate_last=True,
+            use_skip_connections=self.config.network_config.use_skip_connections,
+            use_layer_norm=self.config.network_config.use_layer_norm,
+        )
+
+        self.layer_norm = nn.LayerNorm(epsilon=1e-6, use_bias=True, use_scale=True)
+
+        self.fc = nn.Sequential([
+            nn.Dense(
+                self.hidden_dim,
+                kernel_init=self.config.kernel_init(),
+                bias_init=self.config.bias_init(),
+            ),
+            nn.gelu,
+            nn.Dense(
+                self.hidden_dim,
+                kernel_init=self.config.kernel_init(),
+                bias_init=self.config.bias_init(),
+            ),
+            nn.gelu,
+            nn.Dense(
+                self.action_dim,
+                kernel_init=self.config.kernel_init(),
+                bias_init=self.config.bias_init(),
+            ),
+        ])
+        self.log_head = nn.Sequential([
+            nn.Dense(
+                self.hidden_dim,
+                kernel_init=nn.initializers.orthogonal(2**0.5),
+                bias_init=nn.initializers.zeros,
+            ),
+            nn.gelu,
+            nn.Dense(
+                self.hidden_dim,
+                kernel_init=nn.initializers.orthogonal(2**0.5),
+                bias_init=nn.initializers.zeros,
+            ),
+            nn.gelu,
+            nn.Dense(
+                self.action_dim,
+                kernel_init=nn.initializers.orthogonal(0.01),
+                bias_init=nn.initializers.constant(-0.5),
+            ),
+        ])
+
+    @nn.compact
+    def __call__(
+        self,
+        x: jax.Array,
+        deterministic: bool = True,
+    ) -> Tuple[distrax.Distribution, dict]:
+        del deterministic
+        if x.ndim == 2:
+            x = x[:, None, :]
+
+        x = self.embed(x)
+        x = x + self.pos_embedding[None, :, :]
+        x = x[:, -1, :]
+        latent_x = self.layer_norm(self.backbone(x))
+
+        mean = self.fc(latent_x)
+        log_std = self.log_head(latent_x)
+        log_std = jnp.clip(log_std, self.config.log_std_min, self.config.log_std_max)
+        std = jnp.exp(log_std)
+
+        if self.config.use_tanh:
+            policy_distribution = TanhMultivariateNormalDiag(loc=mean, scale_diag=std)
+        else:
+            policy_distribution = distrax.MultivariateNormalDiag(loc=mean, scale_diag=std)
+
+        aux_info = {
+            "aux_loss": 0.0,
+            "expert_assignments": None,
+            "expert_weights": None,
+        }
+        return policy_distribution, aux_info
+
+
 class TaskEmbedder(nn.Module):
     config: TaskEmbedderConfig
 
@@ -733,4 +845,3 @@ class TaskEmbedder(nn.Module):
         task_embed = task_embed_raw / (jnp.linalg.norm(task_embed_raw, axis=-1, keepdims=True) + 1e-8)
 
         return task_embed
-

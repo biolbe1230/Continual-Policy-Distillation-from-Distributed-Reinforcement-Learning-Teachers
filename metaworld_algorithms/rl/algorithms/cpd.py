@@ -31,12 +31,14 @@ import wandb
 from metaworld_algorithms.config.envs import EnvConfig
 from metaworld_algorithms.config.networks import (
     SeqTransformerPolicyConfig,
+    SeqMLPPolicyConfig,
     BRMoEPolicyConfig,
     ContinuousActionPolicyConfig,
 )
 from metaworld_algorithms.config.rl import AlgorithmConfig, OffPolicyTrainingConfig
 from metaworld_algorithms.rl.networks import (
     SeqTransformerPolicy,
+    SeqMLPPolicy,
     BRMoEPolicy,
     ContinuousActionPolicy,
 )
@@ -163,7 +165,7 @@ class CPDConfig(AlgorithmConfig):
     """
     初始化参数
     """
-    policy_config: SeqTransformerPolicyConfig | BRMoEPolicyConfig | ContinuousActionPolicyConfig = SeqTransformerPolicyConfig()
+    policy_config: SeqTransformerPolicyConfig | SeqMLPPolicyConfig | BRMoEPolicyConfig | ContinuousActionPolicyConfig = SeqTransformerPolicyConfig()
     normalize_advantages: bool = True
     num_tasks: int = 1
     target_kl: float | None = None
@@ -260,6 +262,23 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 )
             print(f"[CPD] Init SeqTransformerPolicy with dummy_obs.shape={dummy_obs.shape}")
             # print(dummy_obs.shape)
+        elif isinstance(config.policy_config, SeqMLPPolicyConfig):
+            policy_net = SeqMLPPolicy(
+                action_dim=env_config.action_space.shape[0],
+                config=config.policy_config,
+                hidden_dim=config.hidden_size,
+                seq_len=CPD_SEQ_LEN,
+            )
+            if config.use_te == True:
+                print("use task embed")
+                dummy_obs = jnp.concatenate([dummy_obs, jnp.zeros((config.num_tasks,config.te_len))], axis=-1)
+            if config.use_task_one_hot:
+                print(f"use {config.task_one_hot_dim}-dimensional task one-hot")
+                dummy_obs = jnp.concatenate(
+                    [dummy_obs, jnp.zeros((config.num_tasks, config.task_one_hot_dim))],
+                    axis=-1,
+                )
+            print(f"[CPD] Init SeqMLPPolicy with dummy_obs.shape={dummy_obs.shape}")
         elif isinstance(config.policy_config, BRMoEPolicyConfig):
             policy_net = BRMoEPolicy(
                 action_dim=env_config.action_space.shape[0],

@@ -127,6 +127,21 @@ class SeqTransformerPolicyConfig():
 
 
 @dataclass(frozen=True)
+class SeqMLPPolicyConfig():
+    network_config: VanillaNetworkConfig = VanillaNetworkConfig(width=256, depth=6)
+
+    kernel_init: Initializer | None = Initializer.HE_UNIFORM
+    bias_init: Initializer | None = Initializer.ZEROS
+
+    log_std_min: float | None = -20.0
+    """The minimum possible log standard deviation for each action distribution."""
+
+    log_std_max: float | None = 2.0
+    """The maximum possible log standard deviation for each action distribution."""
+    use_tanh: bool = False
+
+
+@dataclass(frozen=True)
 class BRMoEPolicyConfig():
     block_depth: int = 1
 

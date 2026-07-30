@@ -827,7 +827,7 @@ class CKACPD(CPD):
                     batch_task_ids,
                     step=self.stats["step"],
                     wandb_enabled=wandb_enabled,
-                    prefix="cka/experts/train_assignment",
+                    prefix="experts/train_assignment",
                 )
                 sample_seconds = 0.0
                 update_seconds = 0.0

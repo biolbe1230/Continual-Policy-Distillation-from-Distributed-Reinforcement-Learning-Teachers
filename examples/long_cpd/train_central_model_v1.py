@@ -34,15 +34,17 @@ class Args:
     wandb_entity: str | None = None
     data_dir: Path = Path("./run_results")
     teacher_dir: Path = Path("/data/models/hqj/metaworld/teachers")
-    num_episodes: int | None = None
-    poll_interval: int = 30
-    wait_for_training: bool = True
+    resume: bool = False
+    resume_stage: int | None = None
+    resume_load_cka_state: bool = True
+    max_collect_devices: int = 4
+    collect_workers_per_device: int = 16
 
 def main() -> None:
     args = tyro.cli(Args)
     
     run = Run(
-        run_name=f"{args.run_name}_eval",
+        run_name=f"{args.run_name}",
         seed=args.seed,
         data_dir=args.data_dir,
         teacher_dir=args.teacher_dir,
@@ -59,7 +61,7 @@ def main() -> None:
                 network_config=SwitchTransformerBlockConfig(
                     dim=256,           # 需要与central_algorithm的hidden_size保持一致
                     use_aux_loss=True, 
-                    num_experts=16,causal= True, 
+                    num_experts=16,causal= True,
                     mult=4, layer_norm_exp=False
                 ),
                 block_depth=1,
@@ -92,33 +94,36 @@ def main() -> None:
             use_sync_wandb=True,
             kickstart_config=KickstartConfig(
                 aneal_kl=False,
-                ks_steps=10000,
+                ks_steps=10000, 
                 ks_weight=0.5,
                 ks_loss_method="KL"  # MSE or KL
             ),
             use_expert_policy=False,  # 是否使用专家策略进行评估
         ),
         teacher_configs=worker_configs,
-        # training config
-        distill_batch_size=1024*16,
+        distill_batch_size=1024*12,
         distill_total_steps=10000,
         log_frequency=500,
         save_frequency=10000 // 4,
         eval_num_episodes=20,
-        num_steps=60000,
-        # replay(ER) config
+        num_steps=500 * 200,
+        max_collect_devices=args.max_collect_devices,
+        collect_workers_per_device=args.collect_workers_per_device,
+        # replay params
         use_replay=True,
         replay_ratio=0.05,
         replay_merge_ratio=1.0,
-        # expand experts config. NOTE:(unabled in CKA)
+        # expand params
         use_expand=False,
-        num_experts_to_add=0,
+        num_experts_to_add=2,
         max_experts=16,
-        # freeze config. NOTE:(unabled in CKA)
+        # freeze params
         disable_param_freeze=True,
-        plateau_threshold=0.0,
+        plateau_threshold=1e-5,
         plateau_patience=3,
-        # NOTE: no need to include "resume" and "collect" config in testing
+        resume=args.resume,
+        resume_stage=args.resume_stage,
+        resume_load_cka_state=args.resume_load_cka_state,
     )
 
 
@@ -131,11 +136,7 @@ def main() -> None:
             resume="allow",
         )
 
-    run.test(
-        num_episodes=args.num_episodes,
-        poll_interval=args.poll_interval,
-        wait_for_training=args.wait_for_training,
-    )
+    run.start()
 
 if __name__ == "__main__":
     main()
