@@ -8,14 +8,13 @@ import tyro
 
 from metaworld_algorithms.config.networks import (
     ContinuousActionPolicyConfig,
-    BRMoEPolicyConfig,
+    SeqMLPPolicyConfig,
 )
-from metaworld_algorithms.config.nn import VanillaNetworkConfig, BRMoEBlockConfig
+from metaworld_algorithms.config.nn import VanillaNetworkConfig
 from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.envs import MetaworldConfig
-from metaworld_algorithms.rl.algorithms import WorkerPPOConfig
+from metaworld_algorithms.rl.algorithms import CKACPDConfig, WorkerPPOConfig
 from metaworld_algorithms.train_student import Run
-from metaworld_algorithms.rl.algorithms import CPDConfig
 from metaworld_algorithms.config.rl import KickstartConfig
 
 try:
@@ -27,7 +26,7 @@ except ModuleNotFoundError:
 @dataclass(frozen=True)
 class Args:
     seed: int = 42
-    run_name: str = "mt50_cpd_br_moe"
+    run_name: str = "mt40_cka_cpd_mlp6"
     track: bool = False
     wandb_project: str | None = None
     wandb_entity: str | None = None
@@ -51,33 +50,25 @@ def main() -> None:
             terminate_on_success=True,
             use_one_hot=False,
         ),
-        central_algorithm_config=CPDConfig(
+        central_algorithm_config=CKACPDConfig(
             num_tasks=1,
             learning_rate=1e-5,
             distill_loss="MSE",
-            policy_config=BRMoEPolicyConfig(
-                network_config=BRMoEBlockConfig(
-                    dim=256,
-                    num_experts=16,
-                    num_task_routers=40,
-                    top_m_routers=2,
-                    top_k_experts=3,
-                    expert_hidden_dim=64,
-                    shared_hidden_dim=256,
-                    use_aux_loss=True,
-                    use_shared_expert=True,
-                    causal=True,
-                    mult=4,
-                    dropout_rate=0.05,
+            policy_config=SeqMLPPolicyConfig(
+                network_config=VanillaNetworkConfig(
+                    width=512,
+                    depth=12,
+                    use_layer_norm=False,
                 ),
-                block_depth=1,
                 use_tanh=False,
             ),
             hidden_size=256,
             use_tanh=False,
-            moe_vis=True,
-            use_task_id=True,
-            task_router_loss_coef=1.0,
+            moe_vis=False,
+            # CKA config. Knowledge vectors are applied only to the policy fc head.
+            cka_max_pool_size=25,
+            cka_learning_rate=1e-5,
+            cka_alpha_learning_rate=1e-5,
         ),
         test_worker_config=WorkerPPOConfig(
             num_tasks=1,
@@ -108,20 +99,21 @@ def main() -> None:
         ),
         teacher_configs=worker_configs,
         # training config
-        distill_batch_size=1024*8,
+        distill_batch_size=1024*12,
         distill_total_steps=10000,
         log_frequency=500,
-        save_frequency=10000 // 5,
+        save_frequency=10000 // 4,
         eval_num_episodes=20,
-        num_steps=60000,
+        eval_terminate_on_success=False,
+        num_steps=500 * 200,
         # replay config
         use_replay=True,
         replay_ratio=0.05,
-        replay_merge_ratio=1.0,
+        replay_merge_ratio=2.0,
         # expansion config
         use_expand=False,
-        num_experts_to_add=2,
-        max_experts=16,
+        num_experts_to_add=0,
+        max_experts=1,
         # freeze config.
         disable_param_freeze=True,
         plateau_threshold=1e-5,
