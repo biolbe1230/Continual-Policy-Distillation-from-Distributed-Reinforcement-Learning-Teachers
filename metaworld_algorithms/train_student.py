@@ -1619,12 +1619,110 @@ class Run:
             for key, value in eval_stage_meta.get("best_stage_metrics", {}).items()
         }
         checkpoint_metrics = dict(eval_stage_meta.get("checkpoint_metrics", {}))
+        eval_best_wandb_next_stage = int(
+            eval_stage_meta.get("eval_best_wandb_next_stage", 1)
+        )
         evaluated = set(meta.get("evaluated_checkpoints", []))
         task_to_stage = {
             task: stage_number
             for stage_number, tasks in stage_tasks.items()
             for task in tasks
         }
+        pending_wandb_stage_metrics: dict[int, dict[str, float]] = {}
+
+        def log_eval_best_to_wandb(
+            stage_number: int,
+            metrics: dict[str, float],
+        ) -> None:
+            if not self._wandb_enabled:
+                return
+            wandb.log(
+                {
+                    "eval_best/stage": stage_number,
+                    "eval_best/trained_task_score": metrics["trained_task_score"],
+                    "eval_best/avg_current": metrics["avg_current"],
+                    "eval_best/avg_ratio": metrics["avg_ratio"],
+                    "eval_best/avg_previous": metrics["avg_previous"],
+                    "eval_best/forward_transfer": metrics["forward_transfer"],
+                    "eval_best/backward_transfer": metrics["backward_transfer"],
+                    "eval_best/total_score": metrics["total_score"],
+                    "eval_best/checkpoint_update_step": metrics.get(
+                        "checkpoint_update_step",
+                        float("nan"),
+                    ),
+                },
+                step=stage_number,
+            )
+
+        def completed_training_stages() -> set[int]:
+            try:
+                with open(stage_json, "r") as f:
+                    current_stage_meta = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                current_stage_meta = stage_dict
+            completed = set()
+            for key in current_stage_meta.get("num_experts", {}):
+                try:
+                    completed.add(int(str(key).replace("stage", "")))
+                except ValueError:
+                    continue
+            for stage_number in range(1, max_stage):
+                later_checkpoint_dir = (
+                    data_dir
+                    / f"stage_{stage_number + 1}"
+                    / "checkpoints"
+                )
+                if later_checkpoint_dir.exists():
+                    completed.add(stage_number)
+            return completed
+
+        def ready_checkpoint_ids(stage_number: int) -> list[str]:
+            checkpoint_dir = data_dir / f"stage_{stage_number}" / "checkpoints"
+            if not checkpoint_dir.exists():
+                return []
+            checkpoint_ids = []
+            for checkpoint_path in checkpoint_dir.iterdir():
+                if not checkpoint_path.is_dir() or not checkpoint_path.name.isdigit():
+                    continue
+                marker = checkpoint_dir / f".{checkpoint_path.name}.complete"
+                if marker.exists():
+                    checkpoint_ids.append(f"{stage_number}:{checkpoint_path.name}")
+            return checkpoint_ids
+
+        def stage_eval_complete(stage_number: int) -> bool:
+            if stage_number not in best_stage_metrics:
+                return False
+            if stage_number not in completed_training_stages():
+                return False
+            checkpoint_ids = ready_checkpoint_ids(stage_number)
+            if not checkpoint_ids:
+                return False
+            return all(checkpoint_id in evaluated for checkpoint_id in checkpoint_ids)
+
+        def all_stage_evals_complete() -> bool:
+            return all(
+                stage_eval_complete(stage_number)
+                for stage_number in range(1, max_stage + 1)
+            )
+
+        def flush_ordered_wandb_logs() -> None:
+            if not self._wandb_enabled:
+                return
+            nonlocal eval_best_wandb_next_stage
+            for stage_number, metrics in best_stage_metrics.items():
+                if stage_number >= eval_best_wandb_next_stage:
+                    pending_wandb_stage_metrics[stage_number] = metrics
+            while eval_best_wandb_next_stage <= max_stage:
+                if not stage_eval_complete(eval_best_wandb_next_stage):
+                    break
+                metrics = pending_wandb_stage_metrics.get(
+                    eval_best_wandb_next_stage
+                )
+                if metrics is None:
+                    break
+                log_eval_best_to_wandb(eval_best_wandb_next_stage, metrics)
+                pending_wandb_stage_metrics.pop(eval_best_wandb_next_stage, None)
+                eval_best_wandb_next_stage += 1
 
         def task_indices(tasks: list[str]) -> list[int]:
             return [task_names.index(task) for task in tasks if task in task_names]
@@ -1786,6 +1884,7 @@ class Run:
                         for key, value in best_stage_metrics.items()
                     },
                     "checkpoint_metrics": checkpoint_metrics,
+                    "eval_best_wandb_next_stage": eval_best_wandb_next_stage,
                     "updated_at": time.strftime(
                         "%Y-%m-%d %H:%M:%S",
                         time.localtime(),
@@ -1827,29 +1926,15 @@ class Run:
                     f"{job['checkpoint_id']} trained_task_score={score:.4f}, "
                     f"total_score={metrics['total_score']:.4f}"
                 )
-                if self._wandb_enabled:
-                    wandb.log(
-                        {
-                            "eval_best/stage": stage_number,
-                            "eval_best/trained_task_score": metrics["trained_task_score"],
-                            "eval_best/avg_current": metrics["avg_current"],
-                            "eval_best/avg_ratio": metrics["avg_ratio"],
-                            "eval_best/avg_previous": metrics["avg_previous"],
-                            "eval_best/forward_transfer": metrics["forward_transfer"],
-                            "eval_best/backward_transfer": metrics["backward_transfer"],
-                            "eval_best/total_score": metrics["total_score"],
-                            "eval_best/checkpoint_update_step": metrics[
-                                "checkpoint_update_step"
-                            ],
-                        },
-                        step=stage_number,
-                    )
+                pending_wandb_stage_metrics[stage_number] = metrics
+                flush_ordered_wandb_logs()
             else:
                 print(
                     f"[TestWatcher] evaluated {job['checkpoint_id']} "
                     f"trained_task_score={score:.4f}; kept "
                     f"{best_checkpoints.get(stage_number)}: {previous:.4f}"
                 )
+                flush_ordered_wandb_logs()
             save_progress()
 
         eval_context = _serialize_eval_value({
@@ -1893,9 +1978,12 @@ class Run:
                             }
                             for future in as_completed(future_jobs):
                                 apply_result(future_jobs[future], future.result())
-                complete = len(best_scores) >= max_stage
+                complete = all_stage_evals_complete()
                 if complete and not jobs:
-                    print(f"[TestWatcher] all {max_stage} stages have a best result.")
+                    print(
+                        f"[TestWatcher] all checkpoints for {max_stage} "
+                        "stage(s) have been evaluated."
+                    )
                     break
                 if not wait_for_training:
                     break
@@ -1904,28 +1992,11 @@ class Run:
                 )
                 time.sleep(max(1, int(poll_interval)))
         finally:
+            flush_ordered_wandb_logs()
             save_progress()
 
         if self._wandb_enabled:
-            for stage_number in sorted(best_stage_metrics):
-                metrics = best_stage_metrics[stage_number]
-                wandb.log(
-                    {
-                        "eval_best/stage": stage_number,
-                        "eval_best/trained_task_score": metrics["trained_task_score"],
-                        "eval_best/avg_current": metrics["avg_current"],
-                        "eval_best/avg_ratio": metrics["avg_ratio"],
-                        "eval_best/avg_previous": metrics["avg_previous"],
-                        "eval_best/forward_transfer": metrics["forward_transfer"],
-                        "eval_best/backward_transfer": metrics["backward_transfer"],
-                        "eval_best/total_score": metrics["total_score"],
-                        "eval_best/checkpoint_update_step": metrics.get(
-                            "checkpoint_update_step",
-                            float("nan"),
-                        ),
-                    },
-                    step=stage_number,
-                )
+            flush_ordered_wandb_logs()
 
         # Plot only the cumulative best matrix. NaN rows/cells remain visibly
         # incomplete when the watcher is intentionally stopped mid-training.
@@ -1968,10 +2039,10 @@ class Run:
         ax.tick_params(axis="both", labelsize=max(6.0, annotation_font))
         fig.tight_layout()
         fig.savefig(heatmap_path, dpi=220)
-        if self._wandb_enabled:
+        if self._wandb_enabled and eval_best_wandb_next_stage > max_stage:
             wandb.log(
                 {"eval_best/success_heatmap": wandb.Image(fig)},
-                step=max_stage,
+                step=max_stage + 1,
             )
         plt.close(fig)
 

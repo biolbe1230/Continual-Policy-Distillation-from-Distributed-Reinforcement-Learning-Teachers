@@ -112,11 +112,11 @@ def main() -> None:
         # replay params
         use_replay=True,
         replay_ratio=0.05,
-        replay_merge_ratio=1.0,
+        replay_merge_ratio=2.0,
         # expand params
         use_expand=False,
         num_experts_to_add=2,
-        max_experts=16,
+        max_experts=40,
         # freeze params
         disable_param_freeze=True,
         plateau_threshold=1e-5,

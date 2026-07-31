@@ -35,7 +35,7 @@ class Args:
     resume: bool = False
     resume_stage: int | None = None
     resume_load_cka_state: bool = True
-    max_collect_devices: int = 2
+    max_collect_devices: int = 4
     collect_workers_per_device: int = 16
 
 
