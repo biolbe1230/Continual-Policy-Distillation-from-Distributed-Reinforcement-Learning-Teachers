@@ -38,7 +38,7 @@ class Args:
     resume_stage: int | None = None
     resume_load_cka_state: bool = True
     max_collect_devices: int = 4
-    collect_workers_per_device: int = 16
+    collect_workers_per_device: int = 20
 
 def main() -> None:
     args = tyro.cli(Args)
@@ -101,7 +101,7 @@ def main() -> None:
             use_expert_policy=False,  # 是否使用专家策略进行评估
         ),
         teacher_configs=worker_configs,
-        distill_batch_size=1024*12,
+        distill_batch_size=1024*10,
         distill_total_steps=10000,
         log_frequency=500,
         save_frequency=10000 // 4,
@@ -114,12 +114,16 @@ def main() -> None:
         replay_ratio=0.05,
         replay_merge_ratio=2.0,
         # expand params
-        use_expand=False,
-        num_experts_to_add=2,
+        use_expand=True,
+        num_experts_to_add=1,
         max_experts=40,
+        expansion_decision="router_saturation",
+        router_saturation_threshold=0.5,
+        router_target_bias_boost=5.0,
+        router_gate_freeze_warmup_steps=1500,
         # freeze params
-        disable_param_freeze=True,
-        plateau_threshold=1e-5,
+        disable_param_freeze=False,
+        plateau_threshold=0.0,
         plateau_patience=3,
         resume=args.resume,
         resume_stage=args.resume_stage,

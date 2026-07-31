@@ -987,11 +987,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     center_params,
                     obs_batch,
                     task_ids=task_ids_batch,
-                    deterministic=False,
+                    deterministic=True,
                     rngs=rngs,
                 )
             else:
-                center_dist, aux_info = distill_policy_state.apply_fn(center_params, obs_batch, deterministic = False,rngs=rngs)
+                center_dist, aux_info = distill_policy_state.apply_fn(center_params, obs_batch, deterministic=True, rngs=rngs)
             aux_loss = aux_info.get("aux_loss", 0.0)
             task_router_loss = aux_info.get("task_router_loss", 0.0)
             expert_assign = aux_info.get("expert_assignments", None)
@@ -1070,14 +1070,14 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     center_params,
                     obs_batch,
                     task_ids=task_ids_batch,
-                    deterministic=False,
+                    deterministic=True,
                     rngs=rngs,
                 )
             else:
                 center_dist, _ = distill_policy_state.apply_fn(
                     center_params,
                     obs_batch,
-                    deterministic=False,
+                    deterministic=True,
                     rngs=rngs,
                 )
 
@@ -1101,6 +1101,43 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     jnp.mean((center_dist.mode() - teacher_means_batch) ** 2, axis=-1)
                 )
             return jnp.where(jnp.sum(sample_weights) > 0.0, replay_loss, 0.0)
+
+        def replay_weighted_losses(center_params: FrozenDict, batch: dict) -> tuple[Array, Array]:
+            obs_batch = batch["observations"]
+            teacher_means_batch = batch["action_means"]
+            teacher_stds_batch = batch["action_stds"]
+            task_ids_batch = batch.get("task_ids")
+            sample_weights = jnp.asarray(batch["is_replay"], dtype=jnp.float32).reshape((-1,))
+            rngs = {'dropout': self.stats['dropout_key']}
+
+            if self.policy_kind == "BRMoEPolicy":
+                center_dist, _ = distill_policy_state.apply_fn(
+                    center_params,
+                    obs_batch,
+                    task_ids=task_ids_batch,
+                    deterministic=True,
+                    rngs=rngs,
+                )
+            else:
+                center_dist, _ = distill_policy_state.apply_fn(
+                    center_params,
+                    obs_batch,
+                    deterministic=True,
+                    rngs=rngs,
+                )
+
+            if self.distill_loss == "KL":
+                teacher_dist = distrax.MultivariateNormalDiag(
+                    loc=teacher_means_batch,
+                    scale_diag=teacher_stds_batch,
+                )
+                values = distrax.Distribution.kl_divergence(center_dist, teacher_dist)
+            else:
+                values = jnp.mean(
+                    (center_dist.mode() - teacher_means_batch) ** 2,
+                    axis=-1,
+                )
+            return values.reshape((-1,)) * sample_weights, sample_weights
 
         def tree_dot(a, b, mask) -> Array:
             leaves = jax.tree_util.tree_map(
@@ -1173,13 +1210,24 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             grads = jax.tree_util.tree_map(lambda g, m: g * m, grads, mask)
             grads = jax.lax.pmean(grads, axis_name="devices")
             if orthogonal_projection_enabled:
-                replay_grads = jax.grad(replay_loss_fn)(state.params, batch)
+                def global_replay_loss_fn(params):
+                    weighted_losses, sample_weights = replay_weighted_losses(params, batch)
+                    global_weight = jax.lax.psum(
+                        jnp.sum(sample_weights),
+                        axis_name="devices",
+                    )
+                    return (
+                        jnp.sum(weighted_losses)
+                        / jnp.maximum(global_weight, 1e-8)
+                    )
+
+                replay_grads = jax.grad(global_replay_loss_fn)(state.params)
                 replay_grads = jax.tree_util.tree_map(
                     lambda g, m: g * m,
                     replay_grads,
                     mask,
                 )
-                replay_grads = jax.lax.pmean(replay_grads, axis_name="devices")
+                replay_grads = jax.lax.psum(replay_grads, axis_name="devices")
                 replay_batch = {
                     "is_replay": jax.lax.pmean(batch["is_replay"], axis_name="devices"),
                 }
@@ -1196,8 +1244,19 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
             grads = jax.lax.pmean(grads, axis_name="devices")
             if orthogonal_projection_enabled:
-                replay_grads = jax.grad(replay_loss_fn)(state.params, batch)
-                replay_grads = jax.lax.pmean(replay_grads, axis_name="devices")
+                def global_replay_loss_fn(params):
+                    weighted_losses, sample_weights = replay_weighted_losses(params, batch)
+                    global_weight = jax.lax.psum(
+                        jnp.sum(sample_weights),
+                        axis_name="devices",
+                    )
+                    return (
+                        jnp.sum(weighted_losses)
+                        / jnp.maximum(global_weight, 1e-8)
+                    )
+
+                replay_grads = jax.grad(global_replay_loss_fn)(state.params)
+                replay_grads = jax.lax.psum(replay_grads, axis_name="devices")
                 replay_batch = {
                     "is_replay": jax.lax.pmean(batch["is_replay"], axis_name="devices"),
                 }
@@ -1311,6 +1370,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         transfer_time_accum = 0.0
         update_time_accum = 0.0
         log_window_updates = 0
+        stage_assignment_counts = None
 
         def run_checkpoint(
             state: TrainState,
@@ -1452,6 +1512,16 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 log_expert_assign = expert_assign
             update_time_accum += time.time() - update_start_time
 
+            assignment_counts = self._expert_assignment_counts(
+                log_expert_assign,
+                self.num_experts,
+            )
+            if assignment_counts is not None:
+                if stage_assignment_counts is None:
+                    stage_assignment_counts = assignment_counts
+                else:
+                    stage_assignment_counts += assignment_counts
+
             if self.moe_vis:
                 self.log_expert_usage(
                     expert_assign,
@@ -1565,6 +1635,19 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             key=key,
             _param_mask=param_mask,
         )
+        if stage_assignment_counts is not None:
+            total_counts = stage_assignment_counts.sum(axis=0)
+            usage = total_counts / max(float(np.sum(total_counts)), 1.0)
+            block_totals = np.maximum(
+                stage_assignment_counts.sum(axis=1, keepdims=True),
+                1.0,
+            )
+            block_usage = stage_assignment_counts / block_totals
+            stats = dict(updated_self.stats)
+            stats["router_stage_assignment_counts"] = stage_assignment_counts
+            stats["router_stage_usage"] = usage.astype(np.float32)
+            stats["router_stage_block_usage"] = block_usage.astype(np.float32)
+            updated_self = updated_self.replace(stats=stats)
         run_checkpoint(final_policy_state, param_mask)
 
         # 8. 准备最终的日志
@@ -1576,6 +1659,97 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
     def Sequpdate(self, *args, **kwargs) -> tuple[Self, LogDict]:
         """Backward-compatible alias for older experiment scripts."""
         return self.update(*args, **kwargs)
+
+
+    @staticmethod
+    def _expert_assignment_counts(
+        expert_ids: Array | None,
+        num_experts: int,
+    ) -> np.ndarray | None:
+        if expert_ids is None:
+            return None
+        ids = np.asarray(jax.device_get(expert_ids))
+        if ids.size == 0 or ids.ndim < 4:
+            return None
+        if ids.ndim == 5:
+            num_blocks = ids.shape[1]
+            ids = np.transpose(ids, (1, 0, 2, 3, 4)).reshape(
+                num_blocks,
+                ids.shape[0] * ids.shape[2],
+                ids.shape[3],
+                ids.shape[4],
+            )
+        elif ids.ndim != 4:
+            return None
+
+        counts = np.zeros((ids.shape[0], int(num_experts)), dtype=np.float64)
+        for block_idx in range(ids.shape[0]):
+            block_ids = ids[block_idx].reshape(-1).astype(np.int32)
+            block_ids = block_ids[
+                (block_ids >= 0)
+                & (block_ids < int(num_experts))
+            ]
+            if block_ids.size == 0:
+                continue
+            counts[block_idx] = np.bincount(
+                block_ids,
+                minlength=int(num_experts),
+            )[: int(num_experts)]
+        return counts
+
+    def boost_router_targets(
+        self,
+        target_experts: list[int] | tuple[int, ...],
+        boost: float = 1.0,
+    ) -> "CPD":
+        """Add a temporary prior to router bias columns for selected experts."""
+        target_experts = sorted(
+            {
+                int(expert)
+                for expert in target_experts
+                if 0 <= int(expert) < int(self.num_experts)
+            }
+        )
+        if not target_experts:
+            return self
+
+        params_un = unfreeze(self.policy.params)
+        params_flat = flatten_dict(params_un)
+        updated_flat = {}
+        changed = 0
+        target_array = jnp.asarray(target_experts, dtype=jnp.int32)
+        for key, leaf in params_flat.items():
+            key_text = "/".join(str(part).lower() for part in key)
+            is_gate_bias = (
+                ("moe" in key_text and "gate" in key_text)
+                or ("br_moe" in key_text and "expert_routers" in key_text)
+            ) and "bias" in key_text
+            if is_gate_bias and leaf.ndim >= 1 and leaf.shape[-1] >= self.num_experts:
+                boost_values = jnp.zeros_like(leaf)
+                boost_values = boost_values.at[..., target_array].add(float(boost))
+                updated_flat[key] = leaf + boost_values
+                changed += 1
+            else:
+                updated_flat[key] = leaf
+
+        if changed == 0:
+            print(
+                f"\033[33m[Router Boost] No router bias matched for targets "
+                f"{target_experts}; model unchanged.\033[0m"
+            )
+            return self
+
+        stats = dict(self.stats)
+        stats["router_last_boost_targets"] = np.asarray(target_experts, dtype=np.int32)
+        stats["router_last_boost"] = float(boost)
+        print(
+            f"\033[1;33m[Router Boost] Added bias boost={float(boost):.3f} "
+            f"to expert(s) {target_experts} across {changed} router bias leaf/leaves.\033[0m"
+        )
+        return self.replace(
+            policy=self.policy.replace(params=freeze(unflatten_dict(updated_flat))),
+            stats=stats,
+        )
 
 
     @staticmethod

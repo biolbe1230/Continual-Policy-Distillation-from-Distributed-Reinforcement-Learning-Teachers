@@ -169,6 +169,61 @@ class Run:
     use_expand: bool = True
     num_experts_to_add: int = 2
     max_experts: int = 16
+    expansion_decision: str = "fixed"
+    router_saturation_threshold: float = 0.5
+    router_target_bias_boost: float = 1.0
+    router_gate_freeze_warmup_steps: int = 1500
+
+    def _router_saturation_decision(self, stage_number: int) -> tuple[int, list[int], dict]:
+        usage = np.asarray(
+            self.central_model.stats.get("router_stage_usage", []),
+            dtype=np.float32,
+        ).reshape((-1,))
+        num_experts = int(getattr(self.central_model, "num_experts", 0))
+        if usage.size == 0 or num_experts <= 0:
+            decision = {
+                "stage": stage_number,
+                "available": False,
+                "num_experts": num_experts,
+                "threshold": float(self.router_saturation_threshold),
+                "min_required_usage": 0.0,
+                "usage": [],
+                "underused_experts": [],
+                "next_experts_to_add": 0,
+            }
+            return 0, [], decision
+
+        usage = usage[:num_experts]
+        min_required = float(self.router_saturation_threshold) / float(num_experts)
+        underused = [
+            int(index)
+            for index, value in enumerate(usage)
+            if float(value) < min_required
+        ]
+        saturated = len(underused) == 0
+        next_add = (
+            1
+            if saturated and num_experts < int(self.max_experts)
+            else 0
+        )
+        decision = {
+            "stage": stage_number,
+            "available": True,
+            "num_experts": num_experts,
+            "threshold": float(self.router_saturation_threshold),
+            "min_required_usage": min_required,
+            "usage": [float(value) for value in usage],
+            "underused_experts": underused,
+            "next_experts_to_add": int(next_add),
+            "saturated": bool(saturated),
+        }
+        print(
+            f"\033[1;36m[Router Saturation] stage={stage_number}, "
+            f"min_required={min_required:.4f}, "
+            f"min_usage={float(np.min(usage)):.4f}, "
+            f"underused={underused}, next_add={next_add}\033[0m"
+        )
+        return int(next_add), underused, decision
     
     def __post_init__(self) -> None:
         self._timestamp = str(int(time.time()))
@@ -1239,12 +1294,14 @@ class Run:
             stages_meta.setdefault("success_rates", baseline_success)
             stages_meta.setdefault("stage_best_task_success", {})
             stages_meta.setdefault("num_experts", {})
+            stages_meta.setdefault("router_expansion_decisions", {})
         else:
             stages_meta = {
                 "stage_tasks": stage_tasks,
                 "success_rates": baseline_success,
                 "stage_best_task_success": {},
                 "num_experts": {},
+                "router_expansion_decisions": {},
             }
         with open(stage_meta_path, "w") as f:
             json.dump(stages_meta, f, indent=4)
@@ -1298,6 +1355,11 @@ class Run:
                 if self.resume_load_cka_state:
                     self._load_cka_state(previous_stage)
         
+        router_saturation_expand = (
+            str(self.expansion_decision).lower() == "router_saturation"
+        )
+        router_target_experts_for_next_stage: list[int] = []
+
         # ====== Start Continual Policy Distillation ======
         for stage_idx, current_tasks in enumerate(
             stages[start_stage_number - 1:],
@@ -1326,6 +1388,8 @@ class Run:
             # Prepare for Distillation
             # NOTE: 使用动态专家拓展
             experts_added_this_stage = 0
+            old_num_experts_for_warmup = None
+            stage_gate_freeze_warmup = 0
             if self.disable_param_freeze:
                 self.central_model = self.central_model.freeze_params(type='unfreeze')
                 print(
@@ -1335,8 +1399,25 @@ class Run:
             if self.use_expand and stage_idx > 0:
                 current_experts = self.central_model.num_experts
                 remaining_capacity = max(0, self.max_experts - current_experts)
+                transition_idx = stage_idx - 1
+                if router_saturation_expand:
+                    if not router_target_experts_for_next_stage:
+                        previous_decision = stages_meta.get(
+                            "router_expansion_decisions",
+                            {},
+                        ).get(f"stage{stage_idx}", {})
+                        router_target_experts_for_next_stage = list(
+                            previous_decision.get("underused_experts", [])
+                        )
+                    requested_experts = (
+                        int(add_experts_meta[transition_idx])
+                        if transition_idx < len(add_experts_meta)
+                        else 0
+                    )
+                else:
+                    requested_experts = self.num_experts_to_add
                 experts_added_this_stage = min(
-                    self.num_experts_to_add,
+                    requested_experts,
                     remaining_capacity,
                 )
                 new_experts = current_experts + experts_added_this_stage
@@ -1348,6 +1429,10 @@ class Run:
                     )
                     self.central_model = self.central_model.expand_experts(
                         experts_added_this_stage
+                    )
+                    self.central_model = self.central_model.boost_router_targets(
+                        list(range(current_experts, new_experts)),
+                        boost=self.router_target_bias_boost,
                     )
                     if self.disable_param_freeze:
                         self.central_model = self.central_model.freeze_params(type='unfreeze')
@@ -1364,6 +1449,10 @@ class Run:
                             "\033[1;33m[Expert Freeze] Expansion mask: froze old gate "
                             "columns, kept experts at base LR, scaled shared LR by 0.1.\033[0m"
                         )
+                        old_num_experts_for_warmup = current_experts
+                        stage_gate_freeze_warmup = int(
+                            self.router_gate_freeze_warmup_steps
+                        )
                 elif current_experts >= self.max_experts:
                     if self.disable_param_freeze:
                         self.central_model = self.central_model.freeze_params(type='unfreeze')
@@ -1378,13 +1467,33 @@ class Run:
                             "gates and kept expert/shared LR unchanged.\033[0m"
                         )
                 else:
-                    self.central_model = self.central_model.freeze_params(type='unfreeze')
-                    print(
-                        "\033[1;33m[Expert Freeze] No expansion requested; "
-                        "training without stage-start freeze.\033[0m"
-                    )
+                    if (
+                        router_saturation_expand
+                        and router_target_experts_for_next_stage
+                    ):
+                        self.central_model = self.central_model.boost_router_targets(
+                            router_target_experts_for_next_stage,
+                            boost=self.router_target_bias_boost,
+                        )
+                    if self.disable_param_freeze:
+                        self.central_model = self.central_model.freeze_params(type='unfreeze')
+                        print(
+                            "[Expert Freeze] No expansion requested; "
+                            "freeze disabled."
+                        )
+                    else:
+                        self.central_model = self.central_model.freeze_params(type='gate_only')
+                        print(
+                            "[Expert Freeze] No expansion requested; "
+                            "froze gates for the whole stage and boosted "
+                            "underused experts if available."
+                        )
 
-                add_experts_meta.append(experts_added_this_stage)
+                if transition_idx < len(add_experts_meta):
+                    add_experts_meta[transition_idx] = experts_added_this_stage
+                else:
+                    add_experts_meta.append(experts_added_this_stage)
+                router_target_experts_for_next_stage = []
 
             if self._wandb_enabled:
                 wandb.log({
@@ -1454,9 +1563,9 @@ class Run:
                     else 0.1
                 ),
                 checkpoint_fn=save_stage_checkpoint,
-                warmup_step=0,
+                warmup_step=stage_gate_freeze_warmup,
                 post_warmup_freeze="gating",
-                old_num_experts=None,
+                old_num_experts=old_num_experts_for_warmup,
             )
             print(f"Update finished in {time.time() - start:.2f}s")
 
@@ -1500,6 +1609,43 @@ class Run:
                 stats["cka_stage_alphas"] = {"stage1": np.asarray([1.0], dtype=np.float32)}
                 self.central_model = self.central_model.replace(stats=stats)
                 print("[CKA] Synced stage 1 best checkpoint as CKA base params.")
+            if self.use_expand and router_saturation_expand:
+                next_add, underused, router_decision = self._router_saturation_decision(
+                    stage_idx + 1
+                )
+                if stage_idx >= len(stages) - 1:
+                    next_add = 0
+                    router_decision["next_experts_to_add"] = 0
+                router_target_experts_for_next_stage = (
+                    underused if next_add == 0 else []
+                )
+                stages_meta.setdefault("router_expansion_decisions", {})[
+                    f"stage{stage_idx + 1}"
+                ] = router_decision
+                transition_idx = stage_idx
+                if stage_idx < len(stages) - 1:
+                    if transition_idx < len(add_experts_meta):
+                        add_experts_meta[transition_idx] = int(next_add)
+                    else:
+                        add_experts_meta.append(int(next_add))
+                if self._wandb_enabled:
+                    wandb.log(
+                        {
+                            "router_saturation/min_required_usage": router_decision[
+                                "min_required_usage"
+                            ],
+                            "router_saturation/min_usage": (
+                                min(router_decision["usage"])
+                                if router_decision["usage"]
+                                else 0.0
+                            ),
+                            "router_saturation/underused_count": len(
+                                router_decision["underused_experts"]
+                            ),
+                            "router_saturation/next_experts_to_add": int(next_add),
+                        },
+                        step=self.central_model.stats["step"],
+                    )
             stages_meta["num_experts"][f"stage{stage_idx+1}"] = self.central_model.num_experts
             if add_experts_meta:
                 stages_meta["num_experts_to_add"] = add_experts_meta

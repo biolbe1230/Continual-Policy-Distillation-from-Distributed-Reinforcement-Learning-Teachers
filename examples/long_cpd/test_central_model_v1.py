@@ -59,7 +59,7 @@ def main() -> None:
                 network_config=SwitchTransformerBlockConfig(
                     dim=256,           # 需要与central_algorithm的hidden_size保持一致
                     use_aux_loss=True, 
-                    num_experts=16,causal= True, 
+                    num_experts=16,causal= True,
                     mult=4, layer_norm_exp=False
                 ),
                 block_depth=1,
@@ -111,11 +111,15 @@ def main() -> None:
         replay_ratio=0.05,
         replay_merge_ratio=2.0,
         # expand experts config. NOTE:(unabled in CKA)
-        use_expand=False,
-        num_experts_to_add=0,
+        use_expand=True,
+        num_experts_to_add=1,
         max_experts=40,
+        expansion_decision="router_saturation",
+        router_saturation_threshold=0.5,
+        router_target_bias_boost=5.0,
+        router_gate_freeze_warmup_steps=1500,
         # freeze config. NOTE:(unabled in CKA)
-        disable_param_freeze=True,
+        disable_param_freeze=False,
         plateau_threshold=0.0,
         plateau_patience=3,
         # NOTE: no need to include "resume" and "collect" config in testing
