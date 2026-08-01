@@ -619,12 +619,33 @@ class SeqTransformerPolicy(nn.Module):
         # print(self.config.network_config.use_aux_loss)
         all_expert_ids = []
         all_expert_weights = []
+        all_router_probs = []
+        all_dispatch_probs = []
         for layer in self.layers:
             # print(f"[SeqTrans] layer x shape: {x.shape}")
-            x, aux_loss, expert_id, expert_weight = layer(x, use_aux_loss=self.config.network_config.use_aux_loss, deterministic = deterministic) 
+            layer_output = layer(
+                x,
+                use_aux_loss=self.config.network_config.use_aux_loss,
+                deterministic=deterministic,
+            )
+            if len(layer_output) == 2:
+                x, layer_aux = layer_output
+                aux_loss = layer_aux.get("aux_loss", 0.0)
+                expert_id = layer_aux.get("expert_assignments", None)
+                expert_weight = layer_aux.get("expert_weights", None)
+                router_probs = layer_aux.get("router_probs", None)
+                dispatch_probs = layer_aux.get("dispatch_probs", None)
+            else:
+                x, aux_loss, expert_id, expert_weight = layer_output
+                router_probs = None
+                dispatch_probs = None
             # x: (B, seq_len, hidden_dim)
             all_expert_ids.append(expert_id)
             all_expert_weights.append(expert_weight)
+            if router_probs is not None:
+                all_router_probs.append(router_probs)
+            if dispatch_probs is not None:
+                all_dispatch_probs.append(dispatch_probs)
 
             if aux_loss is None:
                 aux_loss = 0
@@ -663,6 +684,10 @@ class SeqTransformerPolicy(nn.Module):
             "expert_assignments": stacked_expert_assign,
             "expert_weights": stacked_expert_weights,
         }
+        if all_router_probs:
+            aux_info["router_probs"] = jnp.stack(all_router_probs, axis=0)
+        if all_dispatch_probs:
+            aux_info["dispatch_probs"] = jnp.stack(all_dispatch_probs, axis=0)
 
         return policy_distribution, aux_info
 
@@ -834,7 +859,8 @@ class TaskEmbedder(nn.Module):
         # print(x.dtype)
         # 多层 Transformer 编码
         for layer in self.layers:
-            x, _, _, _ = layer(x) # output: (x, aux_loss, expert_assign, expert_weight)
+            layer_output = layer(x)
+            x = layer_output[0]
 
         # 轨迹池化
         x = jnp.mean(x, axis=1)  # (B, hidden_dim)

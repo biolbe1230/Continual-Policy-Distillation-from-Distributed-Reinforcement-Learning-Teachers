@@ -81,31 +81,31 @@ class SwitchGate(nn.Module):
         # Compute gate scores for each expert
         x = self.fc(x)
 
-        gate_scores = nn.softmax(x, axis=-1)
+        router_probs = nn.softmax(x, axis=-1)
 
         # find top-1
-        top_k_value, top_k_indices = jax.lax.top_k(gate_scores, k=2)
+        top_k_value, top_k_indices = jax.lax.top_k(router_probs, k=2)
 
         # Mask to enforce sparsity
-        mask = jax.nn.one_hot(top_k_indices, self.num_experts, dtype=gate_scores.dtype)
+        mask = jax.nn.one_hot(top_k_indices, self.num_experts, dtype=router_probs.dtype)
         mask = jnp.sum(mask, axis=-2)  # shape: (batch_size, seq_len, num_experts)
 
         # Combine gating scores with the mask
-        masked_gate_scores = gate_scores * mask
+        masked_gate_scores = router_probs * mask
 
         # Norm gate scores to sum to the capacity
         capacity = int(self.capacity_factor * (x.shape[0] * x.shape[1]) / self.num_experts)        
         denominators = (
             masked_gate_scores.sum(-1, keepdims=True) + 1e-6
         )
-        gate_scores = (masked_gate_scores / denominators)
+        dispatch_probs = masked_gate_scores / denominators
 
         if use_aux_loss:
             # jax.debug.print("here")
             aux_loss = self._compute_aux_loss(x, masked_gate_scores, top_k_indices)
-            return gate_scores, aux_loss, top_k_indices
+            return dispatch_probs, aux_loss, top_k_indices, router_probs
 
-        return gate_scores, None, top_k_indices
+        return dispatch_probs, None, top_k_indices, router_probs
 
 
     def _compute_aux_loss(self, gate_logits, masked_gate_scores, top_k_indices):
@@ -174,7 +174,10 @@ class SwitchMoE(nn.Module):
         """
         # x: (batch_size, seq_len, dim)
         # Get gate scores and auxiliary loss
-        gate_scores, loss, top_k_indices = self.gate(x, use_aux_loss=use_aux_loss) # (batch_size, seq_len, num_experts)
+        gate_scores, loss, top_k_indices, router_probs = self.gate(
+            x,
+            use_aux_loss=use_aux_loss,
+        ) # (batch_size, seq_len, num_experts)
         
         # Get all expert outputs
         expert_outputs = self.experts(x, deterministic)  # (batch_size, seq_len, num_experts, dim)
@@ -188,8 +191,15 @@ class SwitchMoE(nn.Module):
         moe_output = jnp.sum(gate_scores_expanded * expert_outputs, axis=-2) # (batch_size, seq_len, dim)
 
         top_k_probs = jnp.take_along_axis(gate_scores, top_k_indices, axis=-1)
+        aux_info = {
+            "aux_loss": loss,
+            "expert_assignments": top_k_indices,
+            "expert_weights": top_k_probs,
+            "router_probs": router_probs,
+            "dispatch_probs": gate_scores,
+        }
         
-        return moe_output, loss, top_k_indices, top_k_probs
+        return moe_output, aux_info
 
 
 class SwitchTransformerBlock(nn.Module):
@@ -237,13 +247,17 @@ class SwitchTransformerBlock(nn.Module):
         
         # Pre-Norm for MoE
         normed_x = self.norm2(x)
-        moe_output, aux_loss, expert_assignments, expert_probs = self.moe(normed_x, use_aux_loss=use_aux_loss, deterministic=deterministic)
+        moe_output, aux_info = self.moe(
+            normed_x,
+            use_aux_loss=use_aux_loss,
+            deterministic=deterministic,
+        )
         
         # Residual connection
         x = x + moe_output
         # jax.debug.print("shape{x}", x=expert_assignments.shape)
         # jax.debug.print("专家分配: {x}", x=expert_assignments)
-        return x, aux_loss, expert_assignments, expert_probs
+        return x, aux_info
 
 
 if __name__ == "__main__":
