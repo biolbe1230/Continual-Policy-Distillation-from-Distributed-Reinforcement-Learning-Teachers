@@ -11,6 +11,7 @@ stage data and ER samples. The effective policy parameters are:
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal, Self, override
 import time
 
@@ -712,13 +713,126 @@ class CKACPD(CPD):
                 "expert_assign": (expert_assign, expert_weight),
             }
 
+        def expert_assignment_counts_jax(expert_ids):
+            if expert_ids is None:
+                return None
+            ids = jnp.asarray(expert_ids, dtype=jnp.int32)
+            ids = ids.reshape((ids.shape[0], -1))
+
+            def count_block(block_ids):
+                valid = (block_ids >= 0) & (block_ids < int(self.num_experts))
+                safe_ids = jnp.where(valid, block_ids, int(self.num_experts))
+                counts = jnp.bincount(
+                    safe_ids,
+                    length=int(self.num_experts) + 1,
+                )[: int(self.num_experts)]
+                return counts.astype(jnp.float32)
+
+            return jax.vmap(count_block)(ids)
+
+        def expert_counts_from_aux(aux_info):
+            expert_ids, _ = aux_info["expert_assign"]
+            return expert_assignment_counts_jax(expert_ids)
+
+        def loss_only_aux(aux_info):
+            return {key: value for key, value in aux_info.items() if key != "expert_assign"}
+
         @jax.jit
         def update_step(state: TrainState, batch: dict):
             (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.params, batch)
             state = state.apply_gradients(grads=grads)
-            return state, loss, aux, aux["expert_assign"]
+            return state, loss, loss_only_aux(aux), expert_counts_from_aux(aux)
+
+        @jax.jit
+        def update_step_logged(state: TrainState, batch: dict):
+            (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.params, batch)
+            state = state.apply_gradients(grads=grads)
+            return state, loss, loss_only_aux(aux), aux["expert_assign"]
+
+        @partial(jax.pmap, axis_name="devices")
+        def update_step_pmap(state: TrainState, batch: dict):
+            (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.params, batch)
+            grads = jax.lax.pmean(grads, axis_name="devices")
+            state = state.apply_gradients(grads=grads)
+            loss = jax.lax.pmean(loss, axis_name="devices")
+            counts = expert_counts_from_aux(aux)
+            counts = None if counts is None else jax.lax.psum(counts, axis_name="devices")
+            return state, loss, loss_only_aux(aux), counts
+
+        @partial(jax.pmap, axis_name="devices")
+        def update_step_pmap_logged(state: TrainState, batch: dict):
+            (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.params, batch)
+            grads = jax.lax.pmean(grads, axis_name="devices")
+            state = state.apply_gradients(grads=grads)
+            loss = jax.lax.pmean(loss, axis_name="devices")
+            return state, loss, loss_only_aux(aux), aux["expert_assign"]
 
         total_size = observations.shape[0]
+        num_update_devices = min(jax.local_device_count(), 4)
+        use_parallel_update = num_update_devices > 1
+        update_devices = jax.local_devices()[:num_update_devices]
+        per_device_batch_size = batch_size
+        global_batch_size = batch_size * num_update_devices if use_parallel_update else batch_size
+        parallel_cka_state = None
+        if use_parallel_update:
+            parallel_cka_state = jax.device_put_replicated(
+                cka_state,
+                update_devices,
+            )
+            print(
+                f"[CKA-CPD] Using pmap on {num_update_devices} GPU(s): "
+                f"per_device_batch={per_device_batch_size}, global_batch={global_batch_size}"
+            )
+        else:
+            print(f"[CKA-CPD] Using single GPU/CPU jit update: batch_size={global_batch_size}")
+
+        def shard_batch(batch: dict) -> dict:
+            return {
+                key: (
+                    None
+                    if value is None
+                    else value.reshape(
+                        (num_update_devices, per_device_batch_size, *value.shape[1:])
+                    )
+                )
+                for key, value in batch.items()
+            }
+
+        def put_batch_on_devices(batch: dict) -> dict:
+            if use_parallel_update:
+                return {
+                    key: (
+                        None
+                        if value is None
+                        else jax.device_put_sharded(
+                            [value[i] for i in range(num_update_devices)],
+                            update_devices,
+                        )
+                    )
+                    for key, value in batch.items()
+                }
+            return {
+                key: None if value is None else jax.device_put(value, update_devices[0])
+                for key, value in batch.items()
+            }
+
+        def first_device_value(value):
+            try:
+                return value[0]
+            except (TypeError, IndexError):
+                return value
+
+        def unreplicate_tree(tree):
+            return jax.tree_util.tree_map(first_device_value, tree)
+
+        def state_for_eval() -> TrainState:
+            if parallel_cka_state is None:
+                return cka_state
+            return cka_state.replace(
+                params=unreplicate_tree(parallel_cka_state.params),
+                opt_state=unreplicate_tree(parallel_cka_state.opt_state),
+            )
+
         total_update_steps = max_update_steps if max_update_steps is not None else self.distill_epoch
         key = self.key
         rng = np.random.default_rng(int(jax.device_get(key[0])))
@@ -730,7 +844,9 @@ class CKACPD(CPD):
         update_steps_done = 0
         train_start = time.time()
         sample_seconds = 0.0
+        transfer_seconds = 0.0
         update_seconds = 0.0
+        stage_assignment_counts = None
 
         def composed_params_from_state(state: TrainState) -> FrozenDict:
             return _compose_params(
@@ -745,11 +861,12 @@ class CKACPD(CPD):
             nonlocal best_params, best_vector, best_beta
             if checkpoint_fn is None:
                 return
-            composed_params = composed_params_from_state(cka_state)
-            checkpoint_beta = jax.device_get(cka_state.params["beta"])
+            current_state = state_for_eval()
+            composed_params = composed_params_from_state(current_state)
+            checkpoint_beta = jax.device_get(current_state.params["beta"])
             checkpoint_alpha = np.asarray(jax.nn.softmax(checkpoint_beta), dtype=np.float32)
             checkpoint_vector = self._commit_vector_for_mode(
-                _to_frozen_dict(cka_state.params["vector"]),
+                _to_frozen_dict(current_state.params["vector"]),
                 pool_vectors,
                 checkpoint_beta,
             )
@@ -768,32 +885,100 @@ class CKACPD(CPD):
                 stats=checkpoint_stats,
             )
             best_params = composed_params
-            best_vector = _to_frozen_dict(cka_state.params["vector"])
+            best_vector = _to_frozen_dict(current_state.params["vector"])
             best_beta = checkpoint_beta
             checkpoint_fn(current_model, float("nan"))
 
         print(
-            f"[CKA-CPD] buffer_size={total_size}, batch_size={batch_size}, "
+            f"[CKA-CPD] buffer_size={total_size}, "
+            f"per_device_batch={per_device_batch_size}, global_batch={global_batch_size}, "
             f"pool_size={len(pool_vectors)}, "
             f"update_steps={total_update_steps}"
         )
         for _ in range(total_update_steps):
             sample_start = time.time()
-            indices = rng.choice(total_size, size=batch_size, replace=total_size < batch_size)
+            indices = rng.choice(total_size, size=global_batch_size, replace=total_size < global_batch_size)
             batch_task_ids = task_ids[indices] if task_ids is not None else None
             batch = {
-                "observations": jax.device_put(observations[indices]),
-                "action_means": jax.device_put(teacher_means[indices]),
-                "action_stds": jax.device_put(teacher_stds[indices]),
-                "task_ids": None if batch_task_ids is None else jax.device_put(batch_task_ids),
+                "observations": observations[indices],
+                "action_means": teacher_means[indices],
+                "action_stds": teacher_stds[indices],
+                "task_ids": None if batch_task_ids is None else batch_task_ids,
             }
+            if use_parallel_update:
+                batch = shard_batch(batch)
             sample_seconds += time.time() - sample_start
+
+            transfer_start = time.time()
+            batch = put_batch_on_devices(batch)
+            transfer_seconds += time.time() - transfer_start
+
             update_start = time.time()
-            cka_state, loss, aux_info, (expert_assign, expert_weight) = update_step(cka_state, batch)
-            loss = jax.block_until_ready(loss)
+            step_after_update = int(self.stats.get("step", 0)) + 1
+            needs_raw_expert_assign = (
+                wandb_enabled
+                and (
+                    step_after_update % max(1, log_frequency) == 0
+                    or (
+                        self.moe_vis
+                        and int(self.stats.get("step", 0)) % 100 == 0
+                    )
+                )
+            )
+            log_expert_assign = None
+            log_expert_weight = None
+            if use_parallel_update:
+                if needs_raw_expert_assign:
+                    parallel_cka_state, loss, aux_info, (expert_assign, expert_weight) = update_step_pmap_logged(
+                        parallel_cka_state,
+                        batch,
+                    )
+                    assignment_counts = None
+                else:
+                    parallel_cka_state, loss, aux_info, assignment_counts = update_step_pmap(
+                        parallel_cka_state,
+                        batch,
+                    )
+                    expert_assign = None
+                    expert_weight = None
+                loss = first_device_value(jax.block_until_ready(loss))
+                aux_info = jax.tree_util.tree_map(first_device_value, aux_info)
+                if needs_raw_expert_assign:
+                    log_expert_assign = expert_assign
+                    log_expert_weight = expert_weight
+                    expert_assign = first_device_value(expert_assign)
+                    expert_weight = first_device_value(expert_weight)
+                    assignment_counts = self._expert_assignment_counts(
+                        log_expert_assign,
+                        self.num_experts,
+                    )
+                elif assignment_counts is not None:
+                    assignment_counts = np.asarray(
+                        jax.device_get(first_device_value(assignment_counts))
+                    )
+            elif needs_raw_expert_assign:
+                cka_state, loss, aux_info, (expert_assign, expert_weight) = update_step_logged(cka_state, batch)
+                loss = jax.block_until_ready(loss)
+                log_expert_assign = expert_assign
+                log_expert_weight = expert_weight
+                assignment_counts = self._expert_assignment_counts(
+                    log_expert_assign,
+                    self.num_experts,
+                )
+            else:
+                cka_state, loss, aux_info, assignment_counts = update_step(cka_state, batch)
+                loss = jax.block_until_ready(loss)
+                if assignment_counts is not None:
+                    assignment_counts = np.asarray(jax.device_get(assignment_counts))
             update_seconds += time.time() - update_start
 
-            if self.moe_vis:
+            if assignment_counts is not None:
+                if stage_assignment_counts is None:
+                    stage_assignment_counts = assignment_counts
+                else:
+                    stage_assignment_counts += assignment_counts
+
+            if self.moe_vis and log_expert_assign is not None:
                 self.log_expert_usage(
                     expert_assign,
                     expert_weight,
@@ -812,24 +997,28 @@ class CKACPD(CPD):
                     k: v for k, v in aux_info.items() if k.startswith("losses/")
                 }
                 loss_logs["losses/mean_recent_loss"] = mean_loss
-                alpha = jax.nn.softmax(cka_state.params["beta"])
+                alpha = jax.nn.softmax(state_for_eval().params["beta"])
                 loss_logs["cka/pool_size"] = len(pool_vectors)
                 loss_logs["cka/alpha_entropy"] = float(
                     jax.device_get(-jnp.sum(alpha * jnp.log(alpha + 1e-8)))
                 )
                 loss_logs["cka/alpha_max"] = float(jax.device_get(jnp.max(alpha)))
                 loss_logs["time/sample_seconds"] = sample_seconds
+                loss_logs["time/transfer_seconds"] = transfer_seconds
                 loss_logs["time/update_seconds"] = update_seconds
                 loss_logs["charts/SPS"] = update_steps_done / max(time.time() - train_start, 1e-6)
+                loss_logs["charts/global_batch_size"] = global_batch_size
+                loss_logs["charts/num_update_devices"] = num_update_devices
                 logs["distill/loss"].append(mean_loss)
                 self.log_expert_assignment_heatmaps(
-                    expert_assign,
+                    log_expert_assign,
                     batch_task_ids,
                     step=self.stats["step"],
                     wandb_enabled=wandb_enabled,
                     prefix="experts/train_assignment",
                 )
                 sample_seconds = 0.0
+                transfer_seconds = 0.0
                 update_seconds = 0.0
                 print(
                     f"[CKA-CPD] update_step={update_steps_done}/{total_update_steps}, "
@@ -842,16 +1031,17 @@ class CKACPD(CPD):
                 run_checkpoint()
 
         run_checkpoint()
-        final_params = best_params or composed_params_from_state(cka_state)
+        final_state = state_for_eval()
+        final_params = best_params or composed_params_from_state(final_state)
         final_vector = (
             best_vector
             if best_vector is not None
-            else _to_frozen_dict(cka_state.params["vector"])
+            else _to_frozen_dict(final_state.params["vector"])
         )
         final_beta = (
             best_beta
             if best_beta is not None
-            else jax.device_get(cka_state.params["beta"])
+            else jax.device_get(final_state.params["beta"])
         )
         updated = self.replace(
             policy=self.policy.replace(params=final_params),
@@ -872,6 +1062,18 @@ class CKACPD(CPD):
         stage_alphas[stage_key] = final_alpha
         stats["cka_stage_vectors"] = stage_vectors
         stats["cka_stage_alphas"] = stage_alphas
+        if stage_assignment_counts is not None:
+            total_counts = stage_assignment_counts.sum(axis=0)
+            usage = total_counts / max(float(np.sum(total_counts)), 1.0)
+            block_totals = np.maximum(
+                stage_assignment_counts.sum(axis=1, keepdims=True),
+                1.0,
+            )
+            stats["router_stage_assignment_counts"] = stage_assignment_counts
+            stats["router_stage_usage"] = usage.astype(np.float32)
+            stats["router_stage_block_usage"] = (
+                stage_assignment_counts / block_totals
+            ).astype(np.float32)
         updated = updated.replace(
             policy=updated.policy.replace(
                 params=updated._embed_cka_state_in_params(final_params, stats)

@@ -27,6 +27,7 @@ from jaxtyping import Array
 from dataclasses import dataclass, fields, is_dataclass
 from typing import List, Optional
 from collections import defaultdict
+from collections.abc import Mapping
 
 from metaworld.policies import ENV_POLICY_MAP
 from metaworld_algorithms.config.envs import EnvConfig
@@ -130,6 +131,92 @@ def _init_eval_worker(context: dict) -> None:
         if process_identity and num_devices > 1
         else 0
     )
+
+
+def _config_num_experts(config: AlgorithmConfig) -> int:
+    network_config = getattr(getattr(config, "policy_config", None), "network_config", None)
+    return int(getattr(network_config, "num_experts", 1))
+
+
+def _stage_num_experts_from_meta(
+    num_experts_meta: Mapping | None,
+    stage_number: int,
+) -> int | None:
+    if not num_experts_meta:
+        return None
+    for key in (f"stage{stage_number}", str(stage_number), stage_number):
+        if key not in num_experts_meta:
+            continue
+        try:
+            return int(num_experts_meta[key])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _infer_num_experts_from_params(params) -> int | None:
+    candidates: list[int] = []
+
+    def visit(node, path: tuple[str, ...]) -> None:
+        if isinstance(node, Mapping):
+            for key, value in node.items():
+                visit(value, (*path, str(key).lower()))
+            return
+        shape = getattr(node, "shape", None)
+        if shape is None or len(shape) == 0:
+            return
+        key_text = "/".join(path)
+        is_router = (
+            ("moe" in key_text and "gate" in key_text)
+            or ("br_moe" in key_text and "expert_routers" in key_text)
+        )
+        is_expert_bank = (
+            ("moe" in key_text and "experts" in key_text)
+            or (
+                "br_moe" in key_text
+                and "experts" in key_text
+                and "shared_expert" not in key_text
+            )
+        )
+        if is_router:
+            candidates.append(int(shape[-1]))
+        elif is_expert_bank:
+            candidates.append(int(shape[0]))
+
+    visit(params, ())
+    return max(candidates) if candidates else None
+
+
+def _target_num_experts_for_eval(
+    *,
+    ckpt_stage: int,
+    central_algorithm_config: AlgorithmConfig,
+    loaded_params,
+    stage_num_experts: Mapping | None = None,
+    num_experts_to_add: list[int] | tuple[int, ...] | None = None,
+    job_target_num_experts: int | None = None,
+) -> int:
+    candidates: list[int] = []
+    if job_target_num_experts is not None:
+        try:
+            candidates.append(int(job_target_num_experts))
+        except (TypeError, ValueError):
+            pass
+    meta_target = _stage_num_experts_from_meta(stage_num_experts, ckpt_stage)
+    if meta_target is not None:
+        candidates.append(int(meta_target))
+    inferred = _infer_num_experts_from_params(loaded_params)
+    if inferred is not None:
+        candidates.append(int(inferred))
+    target = _config_num_experts(central_algorithm_config)
+    for value in list(num_experts_to_add or [])[: max(0, ckpt_stage - 1)]:
+        try:
+            target += int(value)
+        except (TypeError, ValueError):
+            continue
+    candidates.append(int(target))
+    return max(candidates)
+
 
 @dataclass
 class Run:
@@ -1400,19 +1487,28 @@ class Run:
                 current_experts = self.central_model.num_experts
                 remaining_capacity = max(0, self.max_experts - current_experts)
                 transition_idx = stage_idx - 1
+                router_previous_decision = {}
+                router_rebalance_this_stage = False
                 if router_saturation_expand:
                     if not router_target_experts_for_next_stage:
-                        previous_decision = stages_meta.get(
+                        router_previous_decision = stages_meta.get(
                             "router_expansion_decisions",
                             {},
                         ).get(f"stage{stage_idx}", {})
                         router_target_experts_for_next_stage = list(
-                            previous_decision.get("underused_experts", [])
+                            router_previous_decision.get("underused_experts", [])
                         )
                     requested_experts = (
                         int(add_experts_meta[transition_idx])
                         if transition_idx < len(add_experts_meta)
                         else 0
+                    )
+                    router_rebalance_this_stage = (
+                        requested_experts <= 0
+                        and (
+                            bool(router_target_experts_for_next_stage)
+                            or not bool(router_previous_decision.get("available", False))
+                        )
                     )
                 else:
                     requested_experts = self.num_experts_to_add
@@ -1454,11 +1550,28 @@ class Run:
                             self.router_gate_freeze_warmup_steps
                         )
                 elif current_experts >= self.max_experts:
+                    if (
+                        router_saturation_expand
+                        and router_target_experts_for_next_stage
+                    ):
+                        self.central_model = self.central_model.boost_router_targets(
+                            router_target_experts_for_next_stage,
+                            boost=self.router_target_bias_boost,
+                        )
                     if self.disable_param_freeze:
                         self.central_model = self.central_model.freeze_params(type='unfreeze')
                         print(
                             "\033[1;33m[Expert Freeze] Max experts reached, "
                             "but freeze is disabled.\033[0m"
+                        )
+                    elif router_rebalance_this_stage:
+                        self.central_model = self.central_model.freeze_params(
+                            type='router_rebalance'
+                        )
+                        print(
+                            "\033[1;33m[Router Rebalance] Max experts reached but "
+                            "some experts are still under-used; kept router/MoE "
+                            "trainable instead of freezing gates.\033[0m"
                         )
                     else:
                         self.central_model = self.central_model.freeze_params(type='gate_only')
@@ -1480,6 +1593,15 @@ class Run:
                         print(
                             "[Expert Freeze] No expansion requested; "
                             "freeze disabled."
+                        )
+                    elif router_rebalance_this_stage:
+                        self.central_model = self.central_model.freeze_params(
+                            type='router_rebalance'
+                        )
+                        print(
+                            "[Router Rebalance] No expansion requested because "
+                            "existing experts are not sufficiently used; kept "
+                            "router/MoE trainable and boosted under-used experts."
                         )
                     else:
                         self.central_model = self.central_model.freeze_params(type='gate_only')
@@ -1966,10 +2088,23 @@ class Run:
 
         def checkpoint_jobs() -> list[dict]:
             jobs = []
+            try:
+                with open(stage_json, "r") as f:
+                    current_stage_meta = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                current_stage_meta = stage_dict
+            current_num_experts_meta = current_stage_meta.get("num_experts", {})
+            current_num_experts_to_add = list(
+                current_stage_meta.get("num_experts_to_add", [])
+            )
             for stage_number in range(1, max_stage + 1):
                 checkpoint_dir = data_dir / f"stage_{stage_number}" / "checkpoints"
                 if not checkpoint_dir.exists():
                     continue
+                target_num_experts = _stage_num_experts_from_meta(
+                    current_num_experts_meta,
+                    stage_number,
+                )
                 for checkpoint_path in sorted(
                     checkpoint_dir.iterdir(), key=lambda path: int(path.name) if path.name.isdigit() else -1
                 ):
@@ -1989,6 +2124,8 @@ class Run:
                         "seed": self.seed,
                         "num_episodes": num_episodes,
                         "num_devices": max(1, min(jax.local_device_count(), 4)),
+                        "target_num_experts": target_num_experts,
+                        "num_experts_to_add": current_num_experts_to_add,
                     })
             return jobs
 
@@ -2088,6 +2225,7 @@ class Run:
             "central_algorithm_config": self.central_algorithm_config,
             "env_config": self.env,
             "eval_terminate_on_success": self.eval_terminate_on_success,
+            "num_experts": stage_dict.get("num_experts", {}),
             "num_experts_to_add": stage_dict.get("num_experts_to_add", []),
             "num_devices": max(1, min(jax.local_device_count(), 4)),
         })
@@ -2210,7 +2348,11 @@ def _evaluate_single_checkpoint_all_tasks(args: dict) -> tuple[int, list[float]]
     use_expand = _EVAL_CONTEXT["use_expand"]
     central_algorithm_config = _EVAL_CONTEXT["central_algorithm_config"]
     env_config_base = _EVAL_CONTEXT["env_config"]
-    num_experts_to_add = _EVAL_CONTEXT.get("num_experts_to_add", [])
+    num_experts_to_add = args.get(
+        "num_experts_to_add",
+        _EVAL_CONTEXT.get("num_experts_to_add", []),
+    )
+    stage_num_experts = _EVAL_CONTEXT.get("num_experts", {})
 
     device_context = (
         jax.default_device(device)
@@ -2218,19 +2360,37 @@ def _evaluate_single_checkpoint_all_tasks(args: dict) -> tuple[int, list[float]]
         else contextlib.nullcontext()
     )
     with device_context:
+        loaded_params = PyTreeCheckpointer().restore(ckpt_path.absolute())
         algorithm_cls = get_algorithm_for_config(central_algorithm_config)
         central_model = algorithm_cls.initialize(
             central_algorithm_config,
             env_config_base,
             seed=seed,
         )
-        if use_expand:
-            for expand_stage in range(2, ckpt_stage + 1):
-                add_idx = expand_stage - 2
-                if add_idx < len(num_experts_to_add):
-                    central_model = central_model.expand_experts(num_experts_to_add[add_idx])
+        initial_num_experts = int(getattr(central_model, "num_experts", 1))
+        target_num_experts = _target_num_experts_for_eval(
+            ckpt_stage=ckpt_stage,
+            central_algorithm_config=central_algorithm_config,
+            loaded_params=loaded_params,
+            stage_num_experts=stage_num_experts,
+            num_experts_to_add=num_experts_to_add,
+            job_target_num_experts=args.get("target_num_experts"),
+        )
+        experts_to_add = max(0, int(target_num_experts) - initial_num_experts)
+        if experts_to_add > 0:
+            if not use_expand:
+                print(
+                    f"\033[1;33m[SingleCkptEval] Checkpoint requires "
+                    f"{target_num_experts} experts although use_expand=False; "
+                    "expanding eval model to match checkpoint shape.\033[0m"
+                )
+            central_model = central_model.expand_experts(experts_to_add)
+            print(
+                f"\033[1;34m[SingleCkptEval] Expanded eval model "
+                f"{initial_num_experts}->{central_model.num_experts} experts "
+                f"for stage {ckpt_stage} checkpoint.\033[0m"
+            )
 
-        loaded_params = PyTreeCheckpointer().restore(ckpt_path.absolute())
         loaded_params = jax.device_put(loaded_params, device) if device is not None else loaded_params
         central_model = central_model.replace(
             policy=central_model.policy.replace(params=loaded_params)

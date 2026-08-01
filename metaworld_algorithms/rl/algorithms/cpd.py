@@ -1179,6 +1179,30 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 )
             return project_grads(grads, replay_grads, batch)
 
+        def expert_assignment_counts_jax(expert_ids):
+            if expert_ids is None:
+                return None
+            ids = jnp.asarray(expert_ids, dtype=jnp.int32)
+            ids = ids.reshape((ids.shape[0], -1))
+
+            def count_block(block_ids):
+                valid = (block_ids >= 0) & (block_ids < int(self.num_experts))
+                safe_ids = jnp.where(valid, block_ids, int(self.num_experts))
+                counts = jnp.bincount(
+                    safe_ids,
+                    length=int(self.num_experts) + 1,
+                )[: int(self.num_experts)]
+                return counts.astype(jnp.float32)
+
+            return jax.vmap(count_block)(ids)
+
+        def expert_counts_from_aux(aux_info):
+            expert_ids, _ = aux_info["expert_assign"]
+            return expert_assignment_counts_jax(expert_ids)
+
+        def loss_only_aux(aux_info):
+            return {key: value for key, value in aux_info.items() if key != "expert_assign"}
+
         @jax.jit
         def distill_update_step_masked(
             state: TrainState, batch: dict, mask: dict
@@ -1189,7 +1213,18 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             grads = jax.tree_util.tree_map(lambda g, m: g * m, grads, mask)
             grads = maybe_project_grads(grads, state.params, batch, mask)
             state = state.apply_gradients(grads=grads)
-            return state, loss, aux_info, aux_info["expert_assign"]
+            return state, loss, loss_only_aux(aux_info), expert_counts_from_aux(aux_info)
+
+        @jax.jit
+        def distill_update_step_masked_logged(
+            state: TrainState, batch: dict, mask: dict
+        ) -> tuple[TrainState, Float[Array, ""], dict]:
+            loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
+            (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
+            grads = jax.tree_util.tree_map(lambda g, m: g * m, grads, mask)
+            grads = maybe_project_grads(grads, state.params, batch, mask)
+            state = state.apply_gradients(grads=grads)
+            return state, loss, loss_only_aux(aux_info), aux_info["expert_assign"]
 
         @jax.jit
         def distill_update_step_unmasked(
@@ -1199,7 +1234,17 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
             grads = maybe_project_grads(grads, state.params, batch)
             state = state.apply_gradients(grads=grads)
-            return state, loss, aux_info, aux_info["expert_assign"]
+            return state, loss, loss_only_aux(aux_info), expert_counts_from_aux(aux_info)
+
+        @jax.jit
+        def distill_update_step_unmasked_logged(
+            state: TrainState, batch: dict
+        ) -> tuple[TrainState, Float[Array, ""], dict]:
+            loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
+            (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
+            grads = maybe_project_grads(grads, state.params, batch)
+            state = state.apply_gradients(grads=grads)
+            return state, loss, loss_only_aux(aux_info), aux_info["expert_assign"]
 
         @partial(jax.pmap, axis_name="devices")
         def distill_update_step_masked_pmap(
@@ -1234,7 +1279,44 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 grads = project_grads(grads, replay_grads, replay_batch)
             loss = jax.lax.pmean(loss, axis_name="devices")
             state = state.apply_gradients(grads=grads)
-            return state, loss, aux_info, aux_info["expert_assign"]
+            counts = expert_counts_from_aux(aux_info)
+            counts = None if counts is None else jax.lax.psum(counts, axis_name="devices")
+            return state, loss, loss_only_aux(aux_info), counts
+
+        @partial(jax.pmap, axis_name="devices")
+        def distill_update_step_masked_pmap_logged(
+            state: TrainState, batch: dict, mask: dict
+        ) -> tuple[TrainState, Float[Array, ""], dict]:
+            loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
+            (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
+            grads = jax.tree_util.tree_map(lambda g, m: g * m, grads, mask)
+            grads = jax.lax.pmean(grads, axis_name="devices")
+            if orthogonal_projection_enabled:
+                def global_replay_loss_fn(params):
+                    weighted_losses, sample_weights = replay_weighted_losses(params, batch)
+                    global_weight = jax.lax.psum(
+                        jnp.sum(sample_weights),
+                        axis_name="devices",
+                    )
+                    return (
+                        jnp.sum(weighted_losses)
+                        / jnp.maximum(global_weight, 1e-8)
+                    )
+
+                replay_grads = jax.grad(global_replay_loss_fn)(state.params)
+                replay_grads = jax.tree_util.tree_map(
+                    lambda g, m: g * m,
+                    replay_grads,
+                    mask,
+                )
+                replay_grads = jax.lax.psum(replay_grads, axis_name="devices")
+                replay_batch = {
+                    "is_replay": jax.lax.pmean(batch["is_replay"], axis_name="devices"),
+                }
+                grads = project_grads(grads, replay_grads, replay_batch)
+            loss = jax.lax.pmean(loss, axis_name="devices")
+            state = state.apply_gradients(grads=grads)
+            return state, loss, loss_only_aux(aux_info), aux_info["expert_assign"]
 
         @partial(jax.pmap, axis_name="devices")
         def distill_update_step_unmasked_pmap(
@@ -1263,7 +1345,38 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 grads = project_grads(grads, replay_grads, replay_batch)
             loss = jax.lax.pmean(loss, axis_name="devices")
             state = state.apply_gradients(grads=grads)
-            return state, loss, aux_info, aux_info["expert_assign"]
+            counts = expert_counts_from_aux(aux_info)
+            counts = None if counts is None else jax.lax.psum(counts, axis_name="devices")
+            return state, loss, loss_only_aux(aux_info), counts
+
+        @partial(jax.pmap, axis_name="devices")
+        def distill_update_step_unmasked_pmap_logged(
+            state: TrainState, batch: dict
+        ) -> tuple[TrainState, Float[Array, ""], dict]:
+            loss_and_grad_fn = jax.value_and_grad(distill_loss_fn, has_aux=True)
+            (loss, aux_info), grads = loss_and_grad_fn(state.params, batch)
+            grads = jax.lax.pmean(grads, axis_name="devices")
+            if orthogonal_projection_enabled:
+                def global_replay_loss_fn(params):
+                    weighted_losses, sample_weights = replay_weighted_losses(params, batch)
+                    global_weight = jax.lax.psum(
+                        jnp.sum(sample_weights),
+                        axis_name="devices",
+                    )
+                    return (
+                        jnp.sum(weighted_losses)
+                        / jnp.maximum(global_weight, 1e-8)
+                    )
+
+                replay_grads = jax.grad(global_replay_loss_fn)(state.params)
+                replay_grads = jax.lax.psum(replay_grads, axis_name="devices")
+                replay_batch = {
+                    "is_replay": jax.lax.pmean(batch["is_replay"], axis_name="devices"),
+                }
+                grads = project_grads(grads, replay_grads, replay_batch)
+            loss = jax.lax.pmean(loss, axis_name="devices")
+            state = state.apply_gradients(grads=grads)
+            return state, loss, loss_only_aux(aux_info), aux_info["expert_assign"]
 
         num_update_devices = min(jax.local_device_count(), 4)
         use_parallel_update = num_update_devices > 1
@@ -1477,52 +1590,124 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
 
             update_start_time = time.time()
             log_expert_assign = None
+            log_expert_weight = None
             log_batch_task_ids = batch_task_ids
+            step_after_update = int(self.stats.get("step", 0)) + 1
+            needs_raw_expert_assign = (
+                wandb_enabled
+                and (
+                    step_after_update % max(1, log_frequency) == 0
+                    or (
+                        self.moe_vis
+                        and int(self.stats.get("step", 0)) % 100 == 0
+                    )
+                )
+            )
             if use_parallel_update:
                 if parallel_param_mask is not None:
-                    parallel_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked_pmap(
-                        parallel_policy_state,
-                        batch,
-                        parallel_param_mask,
-                    )
+                    if needs_raw_expert_assign:
+                        parallel_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked_pmap_logged(
+                            parallel_policy_state,
+                            batch,
+                            parallel_param_mask,
+                        )
+                        assignment_counts = None
+                    else:
+                        parallel_policy_state, loss, aux_info, assignment_counts = distill_update_step_masked_pmap(
+                            parallel_policy_state,
+                            batch,
+                            parallel_param_mask,
+                        )
+                        expert_assign = None
+                        expert_weight = None
                 else:
-                    parallel_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_unmasked_pmap(
-                        parallel_policy_state,
-                        batch,
-                    )
-                log_expert_assign = expert_assign
+                    if needs_raw_expert_assign:
+                        parallel_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_unmasked_pmap_logged(
+                            parallel_policy_state,
+                            batch,
+                        )
+                        assignment_counts = None
+                    else:
+                        parallel_policy_state, loss, aux_info, assignment_counts = distill_update_step_unmasked_pmap(
+                            parallel_policy_state,
+                            batch,
+                        )
+                        expert_assign = None
+                        expert_weight = None
                 loss = first_device_value(jax.block_until_ready(loss))
                 aux_info = jax.tree_util.tree_map(first_device_value, aux_info)
-                expert_assign = first_device_value(expert_assign)
-                expert_weight = first_device_value(expert_weight)
+                if needs_raw_expert_assign:
+                    log_expert_assign = expert_assign
+                    log_expert_weight = expert_weight
+                    expert_assign = first_device_value(expert_assign)
+                    expert_weight = first_device_value(expert_weight)
+                    assignment_counts = self._expert_assignment_counts(
+                        log_expert_assign,
+                        self.num_experts,
+                    )
+                elif assignment_counts is not None:
+                    assignment_counts = np.asarray(
+                        jax.device_get(first_device_value(assignment_counts))
+                    )
             elif param_mask_for_update is not None:
-                distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked(
-                    distill_policy_state,
-                    batch,
-                    param_mask_for_update,
-                )
+                if needs_raw_expert_assign:
+                    distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_masked_logged(
+                        distill_policy_state,
+                        batch,
+                        param_mask_for_update,
+                    )
+                    assignment_counts = None
+                else:
+                    distill_policy_state, loss, aux_info, assignment_counts = distill_update_step_masked(
+                        distill_policy_state,
+                        batch,
+                        param_mask_for_update,
+                    )
+                    expert_assign = None
+                    expert_weight = None
                 loss = jax.block_until_ready(loss)
-                log_expert_assign = expert_assign
+                if needs_raw_expert_assign:
+                    log_expert_assign = expert_assign
+                    log_expert_weight = expert_weight
+                    assignment_counts = self._expert_assignment_counts(
+                        log_expert_assign,
+                        self.num_experts,
+                    )
+                elif assignment_counts is not None:
+                    assignment_counts = np.asarray(jax.device_get(assignment_counts))
             else:
-                distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_unmasked(
-                    distill_policy_state,
-                    batch,
-                )
+                if needs_raw_expert_assign:
+                    distill_policy_state, loss, aux_info, (expert_assign, expert_weight) = distill_update_step_unmasked_logged(
+                        distill_policy_state,
+                        batch,
+                    )
+                    assignment_counts = None
+                else:
+                    distill_policy_state, loss, aux_info, assignment_counts = distill_update_step_unmasked(
+                        distill_policy_state,
+                        batch,
+                    )
+                    expert_assign = None
+                    expert_weight = None
                 loss = jax.block_until_ready(loss)
-                log_expert_assign = expert_assign
+                if needs_raw_expert_assign:
+                    log_expert_assign = expert_assign
+                    log_expert_weight = expert_weight
+                    assignment_counts = self._expert_assignment_counts(
+                        log_expert_assign,
+                        self.num_experts,
+                    )
+                elif assignment_counts is not None:
+                    assignment_counts = np.asarray(jax.device_get(assignment_counts))
             update_time_accum += time.time() - update_start_time
 
-            assignment_counts = self._expert_assignment_counts(
-                log_expert_assign,
-                self.num_experts,
-            )
             if assignment_counts is not None:
                 if stage_assignment_counts is None:
                     stage_assignment_counts = assignment_counts
                 else:
                     stage_assignment_counts += assignment_counts
 
-            if self.moe_vis:
+            if self.moe_vis and log_expert_assign is not None:
                 self.log_expert_usage(
                     expert_assign,
                     expert_weight,
@@ -2132,7 +2317,16 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
 
     def freeze_params(
         self,
-        type: Literal['experts', 'gating', 'permanent', 'expand', 'plateau', 'gate_only', 'unfreeze'],
+        type: Literal[
+            'experts',
+            'gating',
+            'permanent',
+            'expand',
+            'plateau',
+            'gate_only',
+            'router_rebalance',
+            'unfreeze',
+        ],
         old_num_experts: int | None = None,
         freeze_all_gate: bool = False,
     ) -> "CPD":
@@ -2167,6 +2361,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             param_mask = self.build_mask_for_plateau(params=params, scale=0.1)
         elif type == 'gate_only':
             param_mask = self.build_mask_for_gate_only(params=params)
+        elif type == 'router_rebalance':
+            param_mask = self.build_mask_for_router_rebalance(
+                params=params,
+                shared_scale=0.1,
+            )
         elif type == 'unfreeze':
             param_mask = None
         else:
@@ -2240,6 +2439,29 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
             else:
                 mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
+            mask_flat[key] = mask_val
+
+        return freeze(unflatten_dict(mask_flat))
+
+    def build_mask_for_router_rebalance(
+        self,
+        params: FrozenDict,
+        shared_scale: float = 0.1,
+    ) -> FrozenDict:
+        """
+        Rebalance phase: keep router and experts trainable so under-used
+        experts can receive traffic before another expansion is allowed.
+        Shared trunk and policy heads are updated conservatively.
+        """
+        params_un = unfreeze(params) if isinstance(params, FrozenDict) else params
+        params_flat = flatten_dict(params_un)
+        mask_flat = {}
+        for key, leaf in params_flat.items():
+            is_moe_related = 'moe' in key or 'br_moe' in key
+            if is_moe_related:
+                mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
+            else:
+                mask_val = jnp.full_like(leaf, shared_scale, dtype=jnp.float32)
             mask_flat[key] = mask_val
 
         return freeze(unflatten_dict(mask_flat))

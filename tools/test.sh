@@ -17,5 +17,5 @@ python examples/long_cpd/test_central_model_v1.py \
     --wandb_entity CPD-VLA\
     --seed 42 \
     --data_dir ${root_dir} \
-    --run_name mt40_1 \
+    --run_name mt40_2 \
     --track \
