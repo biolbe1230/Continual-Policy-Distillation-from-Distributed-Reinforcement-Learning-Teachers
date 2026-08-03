@@ -16,18 +16,20 @@ from metaworld_algorithms.train_student_opd import OnPolicyDistillationRun
 try:
     from examples.long_cpd.teachers_config import worker_configs
     from examples.long_cpd.train_on_policy import (
-        CHECKPOINT_INTERVAL_STEPS,
-        DISTILL_BATCH_SIZE,
-        STAGE_ENV_STEPS,
+        BATCH_SIZE,
+        CKPT_INTERVAL,
+        LOG_FREQUENCY,
+        NUM_STEPS,
         _central_config,
         _worker_config,
     )
 except ModuleNotFoundError:
     from teachers_config import worker_configs
     from train_on_policy import (
-        CHECKPOINT_INTERVAL_STEPS,
-        DISTILL_BATCH_SIZE,
-        STAGE_ENV_STEPS,
+        BATCH_SIZE,
+        CKPT_INTERVAL,
+        LOG_FREQUENCY,
+        NUM_STEPS,
         _central_config,
         _worker_config,
     )
@@ -62,9 +64,10 @@ def main() -> None:
         central_algorithm_config=_central_config(data_parallel_devices=1),
         test_worker_config=_worker_config(),
         teacher_configs=worker_configs,
-        distill_batch_size=DISTILL_BATCH_SIZE,
-        save_frequency=CHECKPOINT_INTERVAL_STEPS,
-        num_steps=STAGE_ENV_STEPS,
+        distill_batch_size=BATCH_SIZE,
+        log_frequency=LOG_FREQUENCY,
+        save_frequency=CKPT_INTERVAL,
+        num_steps=NUM_STEPS,
         max_collect_devices=4,
         collect_workers_per_device=20,
         resume=False,

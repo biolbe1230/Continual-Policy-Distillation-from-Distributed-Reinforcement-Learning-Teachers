@@ -30,10 +30,10 @@ try:
 except ModuleNotFoundError:
     from teachers_config import worker_configs
 
-NUM_STEPS = 500 * 200
+NUM_STEPS = int(1e7)
 CKPT_INTERVAL = NUM_STEPS // 4
 BATCH_SIZE = 1024 * 10
-LOG_FREQUENCY = BATCH_SIZE
+LOG_FREQUENCY = BATCH_SIZE * 50
 
 @dataclass(frozen=True)
 class Args:
