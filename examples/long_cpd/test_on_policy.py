@@ -12,6 +12,7 @@ import tyro
 
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.train_student_opd import OnPolicyDistillationRun
+from metaworld_algorithms.rl.algorithms import CPDDAggerConfig, WorkerPPOConfig
 
 try:
     from examples.long_cpd.teachers_config import worker_configs
@@ -21,7 +22,6 @@ try:
         LOG_FREQUENCY,
         NUM_STEPS,
         _central_config,
-        _worker_config,
     )
 except ModuleNotFoundError:
     from teachers_config import worker_configs
@@ -31,7 +31,6 @@ except ModuleNotFoundError:
         LOG_FREQUENCY,
         NUM_STEPS,
         _central_config,
-        _worker_config,
     )
 
 
@@ -62,7 +61,7 @@ def main() -> None:
             use_one_hot=False,
         ),
         central_algorithm_config=_central_config(data_parallel_devices=1),
-        test_worker_config=_worker_config(),
+        test_worker_config=WorkerPPOConfig(num_tasks=1),
         teacher_configs=worker_configs,
         distill_batch_size=BATCH_SIZE,
         log_frequency=LOG_FREQUENCY,

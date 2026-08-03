@@ -20,7 +20,6 @@ from metaworld_algorithms.config.nn import (
     VanillaNetworkConfig,
 )
 from metaworld_algorithms.config.optim import OptimizerConfig
-from metaworld_algorithms.config.rl import KickstartConfig
 from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.rl.algorithms import CPDDAggerConfig, WorkerPPOConfig
 from metaworld_algorithms.train_student_opd import OnPolicyDistillationRun
@@ -32,8 +31,8 @@ except ModuleNotFoundError:
 
 NUM_STEPS = int(1e7)
 CKPT_INTERVAL = NUM_STEPS // 4
-BATCH_SIZE = 1024 * 10
-LOG_FREQUENCY = BATCH_SIZE * 50
+BATCH_SIZE = 1024 * 32
+LOG_FREQUENCY = NUM_STEPS // 50
 
 @dataclass(frozen=True)
 class Args:
@@ -50,36 +49,6 @@ class Args:
     collect_workers_per_device: int = 20
 
 
-def _worker_config() -> WorkerPPOConfig:
-    return WorkerPPOConfig(
-        num_tasks=1,
-        gamma=0.99,
-        policy_config=ContinuousActionPolicyConfig(
-            network_config=VanillaNetworkConfig(
-                optimizer=OptimizerConfig(lr=3e-4, max_grad_norm=1.0),
-            ),
-            squash_tanh=False,
-        ),
-        vf_config=None,
-        baseline_type="linear",
-        num_epochs=16,
-        num_gradient_steps=32,
-        gae_lambda=0.97,
-        target_kl=None,
-        clip_vf_loss=False,
-        normalize_advantages=False,
-        use_kickstart=False,
-        use_sync_wandb=True,
-        kickstart_config=KickstartConfig(
-            aneal_kl=False,
-            ks_steps=10000,
-            ks_weight=0.5,
-            ks_loss_method="KL",
-        ),
-        use_expert_policy=False,
-    )
-
-
 def _central_config(data_parallel_devices: int) -> CPDDAggerConfig:
     return CPDDAggerConfig(
         num_tasks=1,
@@ -94,8 +63,8 @@ def _central_config(data_parallel_devices: int) -> CPDDAggerConfig:
         sequence_length=1,
         use_task_one_hot=False,
         task_one_hot_dim=40,
-        reference_regularization=False,
-        reference_kl_coefficient=0.0,
+        reference_regularization=True,
+        reference_kl_coefficient=1e-2,
         parameter_l2_coefficient=0.0,
         data_parallel_devices=data_parallel_devices,
         policy_config=SeqTransformerPolicyConfig(
@@ -127,7 +96,7 @@ def main() -> None:
             use_one_hot=False,
         ),
         central_algorithm_config=_central_config(args.max_collect_devices),
-        test_worker_config=_worker_config(),
+        test_worker_config=WorkerPPOConfig(num_tasks=1),
         teacher_configs=worker_configs,
         distill_batch_size=BATCH_SIZE,
         log_frequency=LOG_FREQUENCY,
