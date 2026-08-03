@@ -187,6 +187,9 @@ class CPDConfig(AlgorithmConfig):
     orthogonal_grad_projection: bool = False
     orthogonal_grad_projection_scope: Literal["moe", "gate", "all"] = "moe"
     orthogonal_grad_projection_eps: float = 1e-8
+    router_replay_loss_coef: float = 0.0
+    router_current_target_loss_coef: float = 0.0
+    router_replay_experts_per_task: int = 2
     # TODO: other configs
 
 
@@ -372,6 +375,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         warmup_step: int = 0,
         post_warmup_freeze: Literal["gating", "unfreeze"] = "gating",
         old_num_experts: int | None = None,
+        current_target_experts: list[int] | tuple[int, ...] | None = None,
     ) -> Self:
         del envs, env_config, run_timestamp
         del checkpoint_manager, checkpoint_metadata, buffer_checkpoint
@@ -396,6 +400,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             warmup_step=warmup_step,
             post_warmup_freeze=post_warmup_freeze,
             old_num_experts=old_num_experts,
+            current_target_experts=current_target_experts,
         )[0]
 
     def reset(self, dones: np.ndarray):
@@ -881,8 +886,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         warmup_step: int = 0,
         post_warmup_freeze: Literal["gating", "unfreeze"] = "gating",
         old_num_experts: int | None = None,
+        current_target_experts: list[int] | tuple[int, ...] | None = None,
     ) -> tuple[Self, LogDict]:
-        observations = distillation_dataset["observations"]
+        raw_observations = jnp.asarray(distillation_dataset["observations"])
+        sample_prefix = raw_observations.shape[:-1]
+        observations = raw_observations
         teacher_means = distillation_dataset["action_means"]
         teacher_stds = distillation_dataset["action_stds"]
         task_ids = distillation_dataset.get(
@@ -890,9 +898,25 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             distillation_dataset.get("task_id", None),
         )
         is_replay = distillation_dataset.get("is_replay", None)
+        router_allowed_expert_mask = distillation_dataset.get(
+            "router_allowed_expert_mask",
+            None,
+        )
+        router_target_available = distillation_dataset.get(
+            "router_target_available",
+            None,
+        )
 
         def flatten_samples(array: Array) -> Array:
             array = jnp.asarray(array)
+            if (
+                len(sample_prefix) > 0
+                and array.shape[: len(sample_prefix)] == sample_prefix
+            ):
+                return jnp.reshape(
+                    array,
+                    (-1, *array.shape[len(sample_prefix):]),
+                )
             if array.ndim <= 2:
                 return array
             return jnp.reshape(array, (-1, array.shape[-1]))
@@ -906,6 +930,51 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             is_replay = jnp.zeros((observations.shape[0],), dtype=jnp.float32)
         else:
             is_replay = jnp.asarray(is_replay).reshape((-1,)).astype(jnp.float32)
+        num_router_blocks = int(
+            getattr(
+                getattr(self.CPD_config_copy, "policy_config", None),
+                "block_depth",
+                1,
+            )
+        )
+        if router_allowed_expert_mask is None:
+            router_allowed_expert_mask = jnp.zeros(
+                (observations.shape[0], num_router_blocks, int(self.num_experts)),
+                dtype=jnp.float32,
+            )
+        else:
+            router_allowed_expert_mask = flatten_samples(
+                router_allowed_expert_mask
+            ).astype(jnp.float32)
+        if router_target_available is None:
+            router_target_available = jnp.zeros(
+                (observations.shape[0],),
+                dtype=jnp.float32,
+            )
+        else:
+            router_target_available = flatten_samples(
+                router_target_available
+            ).reshape((-1,)).astype(jnp.float32)
+
+        current_target_mask_np = np.zeros(
+            (num_router_blocks, int(self.num_experts)),
+            dtype=np.float32,
+        )
+        for expert in current_target_experts or []:
+            expert = int(expert)
+            if 0 <= expert < int(self.num_experts):
+                current_target_mask_np[:, expert] = 1.0
+        current_target_mask = jnp.asarray(current_target_mask_np, dtype=jnp.float32)
+        current_target_available = jnp.asarray(
+            1.0 if np.any(current_target_mask_np) else 0.0,
+            dtype=jnp.float32,
+        )
+        router_replay_loss_coef = float(
+            getattr(self.CPD_config_copy, "router_replay_loss_coef", 0.0)
+        )
+        router_current_target_loss_coef = float(
+            getattr(self.CPD_config_copy, "router_current_target_loss_coef", 0.0)
+        )
 
         if 'dropout_key' not in self.stats:
             self.stats['dropout_key'] = jax.random.PRNGKey(42)
@@ -966,6 +1035,15 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             teacher_means_batch = batch["action_means"]
             teacher_stds_batch = batch["action_stds"]
             task_ids_batch = batch.get("task_ids")
+            is_replay_batch = jnp.asarray(batch["is_replay"], dtype=jnp.float32).reshape((-1,))
+            router_mask_batch = jnp.asarray(
+                batch["router_allowed_expert_mask"],
+                dtype=jnp.float32,
+            )
+            router_available_batch = jnp.asarray(
+                batch["router_target_available"],
+                dtype=jnp.float32,
+            ).reshape((-1,))
             sample_weights = batch.get("sample_weights")
             if sample_weights is None:
                 sample_weights = jnp.ones((obs_batch.shape[0],), dtype=jnp.float32)
@@ -998,6 +1076,62 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             expert_weight = aux_info.get("expert_weights", None)
             aux_loss_coefficient = jnp.maximum(0.002, self.stats['aux_loss_coef'] - (jnp.array(self.stats.get('round_step', 0)) * 0.05 / 1000))
             task_router_loss_term = self.task_router_loss_coef * task_router_loss
+            router_probs = aux_info.get("router_probs", None)
+
+            def router_mask_ce_loss(
+                mask: Array,
+                sample_selector: Array,
+            ) -> Array:
+                if router_probs is None:
+                    return jnp.asarray(0.0, dtype=jnp.float32)
+                probs = jnp.asarray(router_probs, dtype=jnp.float32)
+                probs = jnp.mean(probs, axis=2)
+                probs = jnp.transpose(probs, (1, 0, 2))
+                num_experts = probs.shape[-1]
+                mask = jnp.asarray(mask, dtype=jnp.float32)
+                mask = mask[..., :num_experts]
+                block_valid = (jnp.sum(mask, axis=-1) > 0.0).astype(jnp.float32)
+                mass = jnp.sum(probs * mask, axis=-1)
+                block_loss = -jnp.log(jnp.maximum(mass, 1e-8)) * block_valid
+                sample_loss = (
+                    jnp.sum(block_loss, axis=-1)
+                    / jnp.maximum(jnp.sum(block_valid, axis=-1), 1.0)
+                )
+                sample_selector = jnp.asarray(sample_selector, dtype=jnp.float32).reshape((-1,))
+                return (
+                    jnp.sum(sample_loss * sample_selector)
+                    / jnp.maximum(jnp.sum(sample_selector), 1.0)
+                )
+
+            replay_router_selector = (
+                is_replay_batch
+                * router_available_batch
+                * (jnp.sum(router_mask_batch, axis=(1, 2)) > 0.0).astype(jnp.float32)
+            )
+            router_replay_loss = router_mask_ce_loss(
+                router_mask_batch,
+                replay_router_selector,
+            )
+            current_mask_batch = jnp.broadcast_to(
+                current_target_mask[None, :, :],
+                (
+                    obs_batch.shape[0],
+                    current_target_mask.shape[0],
+                    current_target_mask.shape[1],
+                ),
+            )
+            current_router_selector = (
+                (1.0 - is_replay_batch)
+                * current_target_available
+            )
+            router_current_target_loss = router_mask_ce_loss(
+                current_mask_batch,
+                current_router_selector,
+            )
+            router_replay_loss_term = router_replay_loss_coef * router_replay_loss
+            router_current_target_loss_term = (
+                router_current_target_loss_coef * router_current_target_loss
+            )
 
             if self.distill_loss == "KL":
                 # print(f"[Sequpdate] teacher dist: {teacher_means_batch.shape}, student dist: {center_dist.mean().shape}")
@@ -1008,12 +1142,20 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 kl_loss = weighted_mean(
                     distrax.Distribution.kl_divergence(center_dist, teacher_dist)
                 )
-                loss = kl_loss + aux_loss * aux_loss_coefficient + task_router_loss_term
+                loss = (
+                    kl_loss
+                    + aux_loss * aux_loss_coefficient
+                    + task_router_loss_term
+                    + router_replay_loss_term
+                    + router_current_target_loss_term
+                )
 
                 return loss, {
                     "losses/distill_kl_loss": kl_loss, 
                     "losses/aux_loss": aux_loss * aux_loss_coefficient,
                     "losses/task_router_loss": task_router_loss_term,
+                    "losses/router_replay_loss": router_replay_loss_term,
+                    "losses/router_current_target_loss": router_current_target_loss_term,
                     "expert_assign": (expert_assign, expert_weight),
                 }
             elif self.distill_loss == "pureMSE":
@@ -1021,11 +1163,19 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 mse_loss = weighted_mean(
                     jnp.mean((student_means - teacher_means_batch) ** 2, axis=-1)
                 )
-                loss = mse_loss + aux_loss_coefficient * aux_loss + task_router_loss_term
+                loss = (
+                    mse_loss
+                    + aux_loss_coefficient * aux_loss
+                    + task_router_loss_term
+                    + router_replay_loss_term
+                    + router_current_target_loss_term
+                )
                 return loss, {
                     "losses/distill_mse_loss": loss, 
                     "losses/aux_loss": aux_loss * aux_loss_coefficient, 
                     "losses/task_router_loss": task_router_loss_term,
+                    "losses/router_replay_loss": router_replay_loss_term,
+                    "losses/router_current_target_loss": router_current_target_loss_term,
                     "expert_assign": (expert_assign, expert_weight)
                 }
             elif self.distill_loss == "MSE":
@@ -1034,7 +1184,13 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     jnp.mean((student_means - teacher_means_batch) ** 2, axis=-1)
                 )
                 tmp_loss = loss
-                loss = loss + aux_loss_coefficient * aux_loss + task_router_loss_term
+                loss = (
+                    loss
+                    + aux_loss_coefficient * aux_loss
+                    + task_router_loss_term
+                    + router_replay_loss_term
+                    + router_current_target_loss_term
+                )
                 # if ewc_params is not None:
                 #     jprint("Loss: {loss}; Aux loss: {aux_loss}; EWC penalty: {ewc_penalty}", 
                 #         loss=tmp_loss, aux_loss=aux_loss, ewc_penalty=ewc_penalty
@@ -1044,6 +1200,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     "losses/distill_mse_loss": tmp_loss,
                     "losses/aux_loss": aux_loss * aux_loss_coefficient,
                     "losses/task_router_loss": task_router_loss_term,
+                    "losses/router_replay_loss": router_replay_loss_term,
+                    "losses/router_current_target_loss": router_current_target_loss_term,
                     "expert_assign": (expert_assign, expert_weight),
                 }         
 
@@ -1513,6 +1671,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             batch_stds = teacher_stds[batch_indices]
             batch_task_ids = task_ids[batch_indices] if task_ids is not None else None
             batch_is_replay = is_replay[batch_indices]
+            batch_router_mask = router_allowed_expert_mask[batch_indices]
+            batch_router_available = router_target_available[batch_indices]
             dropout_key, new_dropout_key = jax.random.split(self.stats['dropout_key'])
 
             batch = {
@@ -1521,6 +1681,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 "action_stds": batch_stds,
                 "task_ids": batch_task_ids,
                 "is_replay": batch_is_replay,
+                "router_allowed_expert_mask": batch_router_mask,
+                "router_target_available": batch_router_available,
                 "sample_weights": jnp.ones_like(batch_is_replay, dtype=jnp.float32),
                 "gating_targets": None,
             }
@@ -1703,7 +1865,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
 
             if assignment_counts is not None:
                 if stage_assignment_counts is None:
-                    stage_assignment_counts = assignment_counts
+                    stage_assignment_counts = np.array(
+                        assignment_counts,
+                        dtype=np.float64,
+                        copy=True,
+                    )
                 else:
                     stage_assignment_counts += assignment_counts
 

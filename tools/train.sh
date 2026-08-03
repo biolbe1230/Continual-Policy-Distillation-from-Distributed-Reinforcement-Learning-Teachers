@@ -6,7 +6,7 @@ export CODEX_API_KEY=sk-c139d61ea59f45d8a03a1814cc43ca39
 root_dir=./run_results
 exec 2>&1
 
-CUDA_VISIBLE_DEVICES=2,3 PYTHONWARNINGS="ignore::UserWarning" \
+CUDA_VISIBLE_DEVICES=0,1 PYTHONWARNINGS="ignore::UserWarning" \
 python examples/long_cpd/train_central_model_v1.py \
     --wandb_project cpd_metaworld \
     --wandb_entity CPD-VLA\

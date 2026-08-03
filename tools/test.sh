@@ -11,7 +11,7 @@ exec 2>&1
 #     --data_dir ${root_dir} \
 #     --run_name "CKACPD_mt40_2" \
 
-CUDA_VISIBLE_DEVICES=1 SLCPD_EVAL_WORKERS_PER_DEVICE=16 PYTHONWARNINGS="ignore::UserWarning" \
+CUDA_VISIBLE_DEVICES=2 SLCPD_EVAL_WORKERS_PER_DEVICE=20 PYTHONWARNINGS="ignore::UserWarning" \
 python examples/long_cpd/test_central_model_v1.py \
     --wandb_project cpd_metaworld \
     --wandb_entity CPD-VLA\

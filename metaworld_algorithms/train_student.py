@@ -786,6 +786,170 @@ class Run:
             if key != "is_replay"
         }
 
+    def _router_replay_enabled(self) -> bool:
+        config = self.central_algorithm_config
+        return (
+            float(getattr(config, "router_replay_loss_coef", 0.0)) > 0.0
+            or float(getattr(config, "router_current_target_loss_coef", 0.0)) > 0.0
+        )
+
+    def _router_num_blocks(self) -> int:
+        return int(
+            getattr(
+                getattr(self.central_algorithm_config, "policy_config", None),
+                "block_depth",
+                1,
+            )
+        )
+
+    def _ensure_router_replay_fields(
+        self,
+        dataset: dict[str, Array],
+        *,
+        num_experts: int,
+        available_default: bool,
+    ) -> dict[str, Array]:
+        dataset = dict(dataset)
+        observations = np.asarray(jax.device_get(dataset["observations"]))
+        sample_prefix = observations.shape[:-1]
+        num_blocks = self._router_num_blocks()
+
+        mask = dataset.get("router_allowed_expert_mask", None)
+        if mask is None:
+            mask_array = np.zeros(
+                (*sample_prefix, num_blocks, int(num_experts)),
+                dtype=np.float32,
+            )
+        else:
+            mask_array = np.asarray(jax.device_get(mask), dtype=np.float32)
+            if mask_array.shape[: len(sample_prefix)] != sample_prefix:
+                mask_array = np.broadcast_to(
+                    mask_array,
+                    (*sample_prefix, *mask_array.shape[-2:]),
+                ).copy()
+            old_experts = int(mask_array.shape[-1])
+            if old_experts < int(num_experts):
+                pad_width = [(0, 0)] * mask_array.ndim
+                pad_width[-1] = (0, int(num_experts) - old_experts)
+                mask_array = np.pad(mask_array, pad_width)
+            elif old_experts > int(num_experts):
+                mask_array = mask_array[..., : int(num_experts)]
+        dataset["router_allowed_expert_mask"] = mask_array.astype(np.float32)
+
+        available = dataset.get("router_target_available", None)
+        if available is None:
+            fill = 1.0 if available_default and np.any(mask_array) else 0.0
+            available_array = np.full(sample_prefix, fill, dtype=np.float32)
+        else:
+            available_array = np.asarray(jax.device_get(available), dtype=np.float32)
+            if available_array.shape != sample_prefix:
+                available_array = np.broadcast_to(available_array, sample_prefix).copy()
+        if not np.any(mask_array):
+            available_array = np.zeros(sample_prefix, dtype=np.float32)
+        dataset["router_target_available"] = available_array.astype(np.float32)
+        return dataset
+
+    def _annotate_replay_router_targets(
+        self,
+        replay_buffer: dict[str, dict[str, Array]],
+    ) -> dict[str, dict[str, Array]]:
+        if not self._router_replay_enabled() or not replay_buffer:
+            return replay_buffer
+        if not hasattr(self.central_model, "policy"):
+            return replay_buffer
+
+        num_experts = int(getattr(self.central_model, "num_experts", 1))
+        experts_per_task = max(
+            1,
+            min(
+                num_experts,
+                int(
+                    getattr(
+                        self.central_algorithm_config,
+                        "router_replay_experts_per_task",
+                        2,
+                    )
+                ),
+            ),
+        )
+        annotated: dict[str, dict[str, Array]] = {}
+        batch_size = max(1, min(int(self.distill_batch_size), 8192))
+        for task_name, dataset in replay_buffer.items():
+            observations = np.asarray(jax.device_get(dataset["observations"]))
+            sample_prefix = observations.shape[:-1]
+            flat_obs = observations.reshape((-1, observations.shape[-1]))
+            counts = None
+            for start in range(0, flat_obs.shape[0], batch_size):
+                obs_batch = jnp.asarray(flat_obs[start : start + batch_size])
+                _, aux_info = self.central_model.policy.apply_fn(
+                    self.central_model.policy.params,
+                    obs_batch,
+                    deterministic=True,
+                    rngs={"dropout": jax.random.PRNGKey(0)},
+                )
+                expert_ids = aux_info.get("expert_assignments", None)
+                if expert_ids is None:
+                    continue
+                ids = np.asarray(jax.device_get(expert_ids), dtype=np.int32)
+                if ids.ndim != 4:
+                    continue
+                if counts is None:
+                    counts = np.zeros((ids.shape[0], num_experts), dtype=np.float64)
+                for block_idx in range(ids.shape[0]):
+                    block_ids = ids[block_idx].reshape(-1)
+                    block_ids = block_ids[
+                        (block_ids >= 0)
+                        & (block_ids < num_experts)
+                    ]
+                    if block_ids.size == 0:
+                        continue
+                    counts[block_idx] += np.bincount(
+                        block_ids,
+                        minlength=num_experts,
+                    )[:num_experts]
+
+            dataset = dict(dataset)
+            if counts is None or not np.any(counts):
+                annotated[task_name] = self._ensure_router_replay_fields(
+                    dataset,
+                    num_experts=num_experts,
+                    available_default=False,
+                )
+                print(f"[Router Replay] No router targets for {task_name}; saved plain ER.")
+                continue
+
+            mask = np.zeros_like(counts, dtype=np.float32)
+            for block_idx in range(counts.shape[0]):
+                order = np.argsort(-counts[block_idx])
+                selected = [
+                    expert
+                    for expert in order[:experts_per_task]
+                    if counts[block_idx, expert] > 0
+                ]
+                if not selected:
+                    continue
+                mask[block_idx, selected] = 1.0
+            full_mask = np.broadcast_to(
+                mask,
+                (*sample_prefix, *mask.shape),
+            ).copy()
+            dataset["router_allowed_expert_mask"] = full_mask.astype(np.float32)
+            dataset["router_target_available"] = np.full(
+                sample_prefix,
+                1.0 if np.any(mask) else 0.0,
+                dtype=np.float32,
+            )
+            annotated[task_name] = dataset
+            selected_by_block = [
+                np.where(mask[block_idx] > 0)[0].astype(int).tolist()
+                for block_idx in range(mask.shape[0])
+            ]
+            print(
+                f"[Router Replay] task={task_name}, "
+                f"allowed_experts={selected_by_block}"
+            )
+        return annotated
+
     def _merge_replay_before_update(
         self,
         current_dataset: dict[str, Array],
@@ -805,7 +969,11 @@ class Run:
         del previous_task_success
         if not previous_tasks:
             return self._flatten_dataset_to_steps(
-                self._mark_replay_dataset(current_dataset, False)
+                self._ensure_router_replay_fields(
+                    self._mark_replay_dataset(current_dataset, False),
+                    num_experts=int(getattr(self.central_model, "num_experts", 1)),
+                    available_default=False,
+                )
             )
         # if not 0.0 < self.replay_merge_ratio <= 1.0:
         #     raise ValueError("replay_merge_ratio must be in (0, 1]")
@@ -814,13 +982,21 @@ class Run:
         replay_budget = int(current_size * self.replay_merge_ratio)
         if replay_budget <= 0:
             return self._flatten_dataset_to_steps(
-                self._mark_replay_dataset(current_dataset, False)
+                self._ensure_router_replay_fields(
+                    self._mark_replay_dataset(current_dataset, False),
+                    num_experts=int(getattr(self.central_model, "num_experts", 1)),
+                    available_default=False,
+                )
             )
 
         replay_dir = self._get_replay_buffer_dir()
         if not replay_dir.exists():
             return self._flatten_dataset_to_steps(
-                self._mark_replay_dataset(current_dataset, False)
+                self._ensure_router_replay_fields(
+                    self._mark_replay_dataset(current_dataset, False),
+                    num_experts=int(getattr(self.central_model, "num_experts", 1)),
+                    available_default=False,
+                )
             )
 
         task_priority = list(previous_tasks)
@@ -877,16 +1053,30 @@ class Run:
                     for key, value in task_dataset.items()
                 }
             task_dataset = self._mark_replay_dataset(task_dataset, True)
+            task_dataset = self._ensure_router_replay_fields(
+                task_dataset,
+                num_experts=int(getattr(self.central_model, "num_experts", 1)),
+                available_default=True,
+            )
             replay_datasets.append(task_dataset)
             loaded_tasks.append((task_name, sample_size))
             remaining_budget -= sample_size
 
         if not replay_datasets:
             return self._flatten_dataset_to_steps(
-                self._mark_replay_dataset(current_dataset, False)
+                self._ensure_router_replay_fields(
+                    self._mark_replay_dataset(current_dataset, False),
+                    num_experts=int(getattr(self.central_model, "num_experts", 1)),
+                    available_default=False,
+                )
             )
 
         current_dataset = self._mark_replay_dataset(current_dataset, False)
+        current_dataset = self._ensure_router_replay_fields(
+            current_dataset,
+            num_experts=int(getattr(self.central_model, "num_experts", 1)),
+            available_default=False,
+        )
         merged = {
             key: np.concatenate(
                 [current_dataset[key]] + [dataset[key] for dataset in replay_datasets],
@@ -1131,10 +1321,16 @@ class Run:
         return paths[-1] if paths else None
 
     @staticmethod
-    def _get_policy_fc_params(params):
-        if "params" in params and "fc" in params["params"]:
-            return params["params"]["fc"]
-        raise KeyError("Expected policy params to contain 'params/fc'.")
+    def _get_policy_head_params(params):
+        head_names = ("fc", "log_head")
+        if "params" in params and all(name in params["params"] for name in head_names):
+            return {
+                name: params["params"][name]
+                for name in head_names
+            }
+        raise KeyError(
+            "Expected policy params to contain 'params/fc' and 'params/log_head'."
+        )
 
     def _save_cka_state(self, stage_number: int) -> None:
         if not isinstance(self.central_algorithm_config, CKACPDConfig):
@@ -1445,6 +1641,7 @@ class Run:
         router_saturation_expand = (
             str(self.expansion_decision).lower() == "router_saturation"
         )
+        router_replay_enabled = self._router_replay_enabled()
         router_target_experts_for_next_stage: list[int] = []
 
         # ====== Start Continual Policy Distillation ======
@@ -1477,6 +1674,7 @@ class Run:
             experts_added_this_stage = 0
             old_num_experts_for_warmup = None
             stage_gate_freeze_warmup = 0
+            current_target_experts_for_stage: list[int] = []
             if self.disable_param_freeze:
                 self.central_model = self.central_model.freeze_params(type='unfreeze')
                 print(
@@ -1519,6 +1717,9 @@ class Run:
                 new_experts = current_experts + experts_added_this_stage
 
                 if experts_added_this_stage > 0:
+                    current_target_experts_for_stage = list(
+                        range(current_experts, new_experts)
+                    )
                     print(
                         f"\033[1;33mExpanding experts from {current_experts} "
                         f"to {new_experts} (adding {experts_added_this_stage})...\033[0m"
@@ -1530,7 +1731,14 @@ class Run:
                         list(range(current_experts, new_experts)),
                         boost=self.router_target_bias_boost,
                     )
-                    if self.disable_param_freeze:
+                    if router_replay_enabled:
+                        self.central_model = self.central_model.freeze_params(type='unfreeze')
+                        print(
+                            "\033[1;33m[Router Replay] Expansion target loss is "
+                            "enabled; training gates instead of applying the "
+                            "expansion freeze mask.\033[0m"
+                        )
+                    elif self.disable_param_freeze:
                         self.central_model = self.central_model.freeze_params(type='unfreeze')
                         print(
                             "\033[1;33m[Expert Expand] Freeze disabled; "
@@ -1554,11 +1762,21 @@ class Run:
                         router_saturation_expand
                         and router_target_experts_for_next_stage
                     ):
+                        current_target_experts_for_stage = list(
+                            router_target_experts_for_next_stage
+                        )
                         self.central_model = self.central_model.boost_router_targets(
                             router_target_experts_for_next_stage,
                             boost=self.router_target_bias_boost,
                         )
-                    if self.disable_param_freeze:
+                    if router_replay_enabled:
+                        self.central_model = self.central_model.freeze_params(type='unfreeze')
+                        print(
+                            "\033[1;33m[Router Replay] Max experts reached; "
+                            "training gates with replay router targets instead "
+                            "of freezing them.\033[0m"
+                        )
+                    elif self.disable_param_freeze:
                         self.central_model = self.central_model.freeze_params(type='unfreeze')
                         print(
                             "\033[1;33m[Expert Freeze] Max experts reached, "
@@ -1584,11 +1802,21 @@ class Run:
                         router_saturation_expand
                         and router_target_experts_for_next_stage
                     ):
+                        current_target_experts_for_stage = list(
+                            router_target_experts_for_next_stage
+                        )
                         self.central_model = self.central_model.boost_router_targets(
                             router_target_experts_for_next_stage,
                             boost=self.router_target_bias_boost,
                         )
-                    if self.disable_param_freeze:
+                    if router_replay_enabled:
+                        self.central_model = self.central_model.freeze_params(type='unfreeze')
+                        print(
+                            "[Router Replay] No expansion requested; "
+                            "training gates and targeting under-used experts "
+                            "through the current-task router loss."
+                        )
+                    elif self.disable_param_freeze:
                         self.central_model = self.central_model.freeze_params(type='unfreeze')
                         print(
                             "[Expert Freeze] No expansion requested; "
@@ -1620,7 +1848,15 @@ class Run:
             if self._wandb_enabled:
                 wandb.log({
                     "data/num_experts": self.central_model.num_experts,
+                    "router/current_target_expert_count": len(
+                        current_target_experts_for_stage
+                    ),
                 }, step=self.central_model.stats['step'])
+            if current_target_experts_for_stage:
+                print(
+                    "[Router Target] Current-task target experts: "
+                    f"{current_target_experts_for_stage}"
+                )
             
             previous_trained_tasks = [
                 task
@@ -1685,9 +1921,12 @@ class Run:
                     else 0.1
                 ),
                 checkpoint_fn=save_stage_checkpoint,
-                warmup_step=stage_gate_freeze_warmup,
-                post_warmup_freeze="gating",
+                warmup_step=0 if router_replay_enabled else stage_gate_freeze_warmup,
+                post_warmup_freeze=(
+                    "unfreeze" if router_replay_enabled else "gating"
+                ),
                 old_num_experts=old_num_experts_for_warmup,
+                current_target_experts=current_target_experts_for_stage,
             )
             print(f"Update finished in {time.time() - start:.2f}s")
 
@@ -1698,6 +1937,9 @@ class Run:
             # Update accumulated replay buffer
             # NOTE: 使用累积重放缓冲区
             if self.use_replay:
+                replay_buffer_current_stage = self._annotate_replay_router_targets(
+                    replay_buffer_current_stage
+                )
                 self._save_replay_buffer(replay_buffer_current_stage)
             del merged_training_dataset, replay_buffer_current_stage
             gc.collect()
@@ -1724,7 +1966,7 @@ class Run:
                 stats["cka_base_params"] = self.central_model.policy.params
                 null_vector = jax.tree_util.tree_map(
                     jnp.zeros_like,
-                    self._get_policy_fc_params(self.central_model.policy.params),
+                    self._get_policy_head_params(self.central_model.policy.params),
                 )
                 stats["cka_pool"] = [null_vector]
                 stats["cka_stage_vectors"] = {"stage1": null_vector}

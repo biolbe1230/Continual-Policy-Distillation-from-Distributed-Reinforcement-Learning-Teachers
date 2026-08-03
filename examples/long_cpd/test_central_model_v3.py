@@ -26,7 +26,7 @@ except ModuleNotFoundError:
 @dataclass(frozen=True)
 class Args:
     seed: int = 42
-    run_name: str = "mt40_cka_cpd_mlp6"
+    run_name: str = "mt40_cka_cpd_mlp2"
     track: bool = False
     wandb_project: str | None = None
     wandb_entity: str | None = None
@@ -56,8 +56,8 @@ def main() -> None:
             distill_loss="MSE",
             policy_config=SeqMLPPolicyConfig(
                 network_config=VanillaNetworkConfig(
-                    width=512,
-                    depth=12,
+                    width=256,
+                    depth=2,
                     use_layer_norm=False,
                 ),
                 use_tanh=False,
@@ -65,7 +65,8 @@ def main() -> None:
             hidden_size=256,
             use_tanh=False,
             moe_vis=False,
-            # CKA config. Knowledge vectors are applied only to the policy fc head.
+            # CKA config. Mirrors CKA-RL Meta-World's 2-layer 256 MLP actor.
+            # Current CKACPD applies knowledge vectors to fc and log_head.
             cka_max_pool_size=25,
             cka_learning_rate=1e-5,
             cka_alpha_learning_rate=1e-5,
@@ -107,7 +108,7 @@ def main() -> None:
         eval_terminate_on_success=False,
         num_steps=500 * 200,
         # replay config
-        use_replay=True,
+        use_replay=False,
         replay_ratio=0.05,
         replay_merge_ratio=2.0,
         # expansion config

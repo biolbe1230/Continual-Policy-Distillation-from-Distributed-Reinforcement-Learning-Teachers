@@ -70,6 +70,9 @@ def main() -> None:
             moe_vis = True,
             orthogonal_grad_projection=True,
             orthogonal_grad_projection_scope="moe",
+            router_replay_loss_coef=0.5,
+            router_current_target_loss_coef=0.1,
+            router_replay_experts_per_task=2,
         ),
         test_worker_config = WorkerPPOConfig(
             num_tasks=1,
