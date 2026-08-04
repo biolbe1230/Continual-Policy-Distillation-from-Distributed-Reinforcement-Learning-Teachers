@@ -38,7 +38,7 @@ from metaworld_algorithms.types import ENCODERS,ENVLIST
 from sklearn.decomposition import PCA
 from sklearn.cluster import KMeans
 from sklearn.metrics.pairwise import rbf_kernel
-from .distribute_run import Worker, WorkerStatus
+from ..distribute_run import Worker, WorkerStatus
 from metaworld.policies import *
 
 @dataclass
