@@ -6,12 +6,12 @@ export CODEX_API_KEY=sk-c139d61ea59f45d8a03a1814cc43ca39
 root_dir=./run_results
 exec 2>&1
 
-CUDA_VISIBLE_DEVICES=0,1 PYTHONWARNINGS="ignore::UserWarning" \
+CUDA_VISIBLE_DEVICES=0 PYTHONWARNINGS="ignore::UserWarning" \
 python examples/long_cpd/train_central_model_v1.py \
     --wandb_project cpd_metaworld \
     --wandb_entity CPD-VLA\
     --seed 42 \
-    --run_name mt40_2 \
+    --run_name cpd-no-er1 \
     --data_dir ${root_dir} \
     --teacher_dir /data/models/hqj/metaworld/teachers \
     --track \

@@ -117,7 +117,7 @@ def main() -> None:
         replay_ratio=0.05,
         replay_merge_ratio=2.0,
         # expand params
-        use_expand=True,
+        use_expand=False,
         num_experts_to_add=1,
         max_experts=40,
         expansion_decision="router_saturation",
@@ -125,7 +125,7 @@ def main() -> None:
         router_target_bias_boost=0.0,
         router_gate_freeze_warmup_steps=1500,
         # freeze params
-        disable_param_freeze=False,
+        disable_param_freeze=True,
         plateau_threshold=0.0,
         plateau_patience=3,
         resume=args.resume,

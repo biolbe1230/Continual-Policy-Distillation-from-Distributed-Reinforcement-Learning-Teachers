@@ -14,24 +14,14 @@ from metaworld_algorithms.envs import MetaworldConfig
 from metaworld_algorithms.train_student_opd import OnPolicyDistillationRun
 from metaworld_algorithms.rl.algorithms import CPDDAggerConfig, WorkerPPOConfig
 
-try:
-    from examples.long_cpd.teachers_config import worker_configs
-    from examples.long_cpd.train_on_policy import (
-        BATCH_SIZE,
-        CKPT_INTERVAL,
-        LOG_FREQUENCY,
-        NUM_STEPS,
-        _central_config,
-    )
-except ModuleNotFoundError:
-    from teachers_config import worker_configs
-    from train_on_policy import (
-        BATCH_SIZE,
-        CKPT_INTERVAL,
-        LOG_FREQUENCY,
-        NUM_STEPS,
-        _central_config,
-    )
+from teachers_config import worker_configs
+from train_on_policy import (
+    BATCH_SIZE,
+    CKPT_INTERVAL,
+    LOG_FREQUENCY,
+    NUM_STEPS,
+    _central_config,
+)
 
 
 @dataclass(frozen=True)
