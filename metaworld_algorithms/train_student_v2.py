@@ -1,0 +1,460 @@
+"""
+CPD student training v2.
+
+This variant keeps the original CPD distillation pipeline intact, but changes
+the ER policy to a fixed-capacity episode buffer and drives distillation by
+epochs over the merged dataset instead of a fixed number of update steps.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+import jax
+import numpy as np
+import wandb
+from jaxtyping import Array
+
+from metaworld_algorithms.train_student import Run as RunV1
+
+
+@dataclass
+class Run(RunV1):
+    # Epoch-based distillation. The CPD update loop will traverse every sample
+    # once per epoch using shuffled, ordered mini-batches. The final partial
+    # mini-batch is still used for an update with zero-weight padding.
+    distill_num_epochs: int = 4
+
+    # In v2 epoch mode, save_frequency means "save once every N epochs".
+    # The original step-based meaning is kept for non-v2 CPD runs.
+    save_frequency: int = 1
+
+    # ER ratio used when adding the current stage into persistent replay.
+    # For 200 current episodes and replay_ratio=0.05, each stage contributes
+    # 10 complete episodes to replay before capacity replacement is applied.
+    replay_ratio: float = 0.05
+
+    # Maximum replay fraction in the merged training dataset. With 0.5, the
+    # replay budget is at most the current-stage sample count, so current data
+    # stays at least 50% of the training data whenever enough current data exists.
+    replay_threshold: float = 0.5
+
+    # Optional hard capacity in complete episodes. If None, capacity is inferred
+    # from replay_threshold and the current stage size. With replay_threshold=0.5,
+    # the buffer stores at most one current-stage worth of data, i.e. num_steps.
+    replay_buffer_capacity_episodes: Optional[int] = None
+
+    # Replacement policy after the fixed-capacity buffer is full:
+    # "balanced_reservoir" first gives every stored task an equal episode budget,
+    # then samples each task's episodes uniformly from old replay + new replay.
+    replay_buffer_replacement: str = "balanced_reservoir"
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.distill_num_epochs <= 0:
+            raise ValueError("distill_num_epochs must be positive.")
+        if not 0.0 <= self.replay_threshold < 1.0:
+            raise ValueError("replay_threshold must be in [0, 1).")
+        replacement = str(self.replay_buffer_replacement).lower()
+        if replacement in {"random", "sequence"}:
+            print(
+                "[Replay v2] replay_buffer_replacement is now task-balanced; "
+                f"mapping legacy value '{replacement}' to 'balanced_reservoir'."
+            )
+            replacement = "balanced_reservoir"
+        if replacement != "balanced_reservoir":
+            raise ValueError(
+                "replay_buffer_replacement must be 'balanced_reservoir'."
+            )
+        object.__setattr__(self, "replay_buffer_replacement", replacement)
+        self._resolved_replay_capacity_episodes = self.replay_buffer_capacity_episodes
+
+    def _get_replay_buffer_dir(self) -> pathlib.Path:
+        return self._get_data_dir() / "replay_buffer_v2"
+
+    def _get_replay_buffer_file(self) -> pathlib.Path:
+        return self._get_replay_buffer_dir() / "buffer.npz"
+
+    def _get_replay_buffer_meta_file(self) -> pathlib.Path:
+        return self._get_replay_buffer_dir() / "meta.json"
+
+    @staticmethod
+    def _episode_count(dataset: dict[str, Array]) -> int:
+        observations = dataset["observations"]
+        return int(observations.shape[0])
+
+    @staticmethod
+    def _episode_task_ids(
+        dataset: dict[str, Array],
+        fallback_task_id: int | None = None,
+    ) -> np.ndarray:
+        observations = np.asarray(jax.device_get(dataset["observations"]))
+        episode_count = int(observations.shape[0])
+        for key in ("replay_task_id", "task_id", "task_ids"):
+            if key not in dataset:
+                continue
+            task_ids = np.asarray(jax.device_get(dataset[key]))
+            if task_ids.shape[0] != episode_count:
+                continue
+            if task_ids.ndim == 1:
+                return task_ids.astype(np.int32)
+            return task_ids.reshape((episode_count, -1))[:, 0].astype(np.int32)
+        if fallback_task_id is None:
+            raise KeyError(
+                "Replay episodes need task_id/task_ids or replay_task_id for "
+                "task-balanced reservoir replacement."
+            )
+        return np.full((episode_count,), int(fallback_task_id), dtype=np.int32)
+
+    def _with_episode_task_ids(
+        self,
+        dataset: dict[str, Array],
+        fallback_task_id: int | None = None,
+    ) -> dict[str, Array]:
+        dataset = dict(dataset)
+        dataset["replay_task_id"] = self._episode_task_ids(
+            dataset,
+            fallback_task_id=fallback_task_id,
+        )
+        return dataset
+
+    def _capacity_from_current_dataset(self, current_dataset: dict[str, Array]) -> int:
+        if self.replay_buffer_capacity_episodes is not None:
+            return max(1, int(self.replay_buffer_capacity_episodes))
+        if self.replay_threshold <= 0.0:
+            return 0
+
+        observations = np.asarray(jax.device_get(current_dataset["observations"]))
+        current_samples = self._dataset_sample_count(current_dataset)
+        if observations.ndim >= 3:
+            episode_len = max(1, int(observations.shape[1]))
+            replay_samples = int(
+                np.floor(
+                    current_samples
+                    * self.replay_threshold
+                    / max(1e-8, 1.0 - self.replay_threshold)
+                )
+            )
+            return max(1, replay_samples // episode_len)
+        return max(
+            1,
+            int(
+                np.floor(
+                    current_samples
+                    * self.replay_threshold
+                    / max(1e-8, 1.0 - self.replay_threshold)
+                )
+            ),
+        )
+
+    def _normalize_replay_dataset(
+        self,
+        dataset: dict[str, Array],
+    ) -> dict[str, Array]:
+        normalized = {
+            key: np.asarray(jax.device_get(value))
+            for key, value in dataset.items()
+            if key != "is_replay"
+        }
+        normalized = self._with_episode_task_ids(normalized)
+        return self._ensure_router_replay_fields(
+            normalized,
+            num_experts=int(getattr(self.central_model, "num_experts", 1)),
+            available_default=False,
+        )
+
+    def _load_replay_buffer_dataset(self) -> dict[str, Array] | None:
+        replay_file = self._get_replay_buffer_file()
+        if not replay_file.exists():
+            return None
+        with np.load(replay_file) as data:
+            loaded = {key: np.asarray(data[key]) for key in data.files}
+        return self._normalize_replay_dataset(loaded)
+
+    def _sample_replay_for_training(
+        self,
+        replay_dataset: dict[str, Array],
+        replay_budget: int,
+    ) -> tuple[dict[str, Array], int]:
+        total_size = self._dataset_sample_count(replay_dataset)
+        if total_size <= replay_budget:
+            return replay_dataset, total_size
+
+        rng = np.random.default_rng(
+            self.seed + int(self.central_model.stats.get("step", 0))
+        )
+        observations = replay_dataset["observations"]
+        if observations.ndim >= 3:
+            episode_len = max(1, int(observations.shape[1]))
+            total_episodes = int(observations.shape[0])
+            sample_episodes = min(
+                total_episodes,
+                max(1, replay_budget // episode_len),
+            )
+            indices = np.sort(
+                rng.choice(total_episodes, size=sample_episodes, replace=False)
+            )
+            sampled = {key: value[indices] for key, value in replay_dataset.items()}
+            return sampled, sample_episodes * episode_len
+
+        sample_size = min(total_size, replay_budget)
+        indices = np.sort(rng.choice(total_size, size=sample_size, replace=False))
+        sampled = {key: value[indices] for key, value in replay_dataset.items()}
+        return sampled, sample_size
+
+    def _merge_replay_before_update(
+        self,
+        current_dataset: dict[str, Array],
+        previous_tasks: list[str],
+        previous_task_success: dict[str, float] | None = None,
+    ) -> dict[str, Array]:
+        del previous_tasks, previous_task_success
+
+        capacity = self._capacity_from_current_dataset(current_dataset)
+        self._resolved_replay_capacity_episodes = capacity
+
+        current_dataset = self._mark_replay_dataset(current_dataset, False)
+        current_dataset = self._ensure_router_replay_fields(
+            current_dataset,
+            num_experts=int(getattr(self.central_model, "num_experts", 1)),
+            available_default=False,
+        )
+        current_size = self._dataset_sample_count(current_dataset)
+        replay_budget = int(
+            np.floor(
+                current_size
+                * self.replay_threshold
+                / max(1e-8, 1.0 - self.replay_threshold)
+            )
+        )
+
+        replay_dataset = (
+            self._load_replay_buffer_dataset()
+            if self.use_replay and replay_budget > 0
+            else None
+        )
+        replay_size = 0
+        if replay_dataset is not None:
+            replay_dataset, replay_size = self._sample_replay_for_training(
+                replay_dataset,
+                replay_budget,
+            )
+            replay_dataset = self._mark_replay_dataset(replay_dataset, True)
+            replay_dataset = self._ensure_router_replay_fields(
+                replay_dataset,
+                num_experts=int(getattr(self.central_model, "num_experts", 1)),
+                available_default=True,
+            )
+
+        if replay_dataset is None or replay_size <= 0:
+            merged = current_dataset
+        else:
+            merged = {
+                key: np.concatenate([current_dataset[key], replay_dataset[key]], axis=0)
+                for key in current_dataset
+            }
+
+        flattened = self._flatten_dataset_to_steps(merged)
+        total_size = self._dataset_sample_count(flattened)
+        num_update_devices = min(jax.local_device_count(), 4)
+        if num_update_devices > 1:
+            per_device_batch_size = int(
+                np.ceil(self.distill_batch_size / num_update_devices)
+            )
+            effective_batch_size = per_device_batch_size * num_update_devices
+        else:
+            effective_batch_size = self.distill_batch_size
+        updates_per_epoch = int(np.ceil(total_size / max(1, effective_batch_size)))
+
+        stats = dict(self.central_model.stats)
+        stats["distill_epoch_ordered_batches"] = True
+        stats["distill_batch_size_is_global"] = True
+        stats["distill_num_epochs"] = int(self.distill_num_epochs)
+        stats["distill_updates_per_epoch"] = int(updates_per_epoch)
+        self.central_model = self.central_model.replace(stats=stats)
+
+        replay_fraction = replay_size / max(1, current_size + replay_size)
+        print(
+            f"[Replay v2] current={current_size}, replay={replay_size}, "
+            f"threshold={self.replay_threshold:.3f}, replay_fraction={replay_fraction:.3f}, "
+            f"capacity_episodes={capacity}, merged={total_size}, "
+            f"epochs={self.distill_num_epochs}, updates_per_epoch={updates_per_epoch}"
+        )
+        return flattened
+
+    @staticmethod
+    def _balanced_reservoir_indices(
+        task_ids: np.ndarray,
+        capacity: int,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        task_ids = np.asarray(task_ids, dtype=np.int32).reshape((-1,))
+        total_episodes = int(task_ids.shape[0])
+        capacity = min(max(0, int(capacity)), total_episodes)
+        if capacity <= 0:
+            return np.asarray([], dtype=np.int64)
+
+        unique_tasks = np.unique(task_ids)
+        if capacity < len(unique_tasks):
+            selected_tasks = rng.choice(unique_tasks, size=capacity, replace=False)
+            selected = [
+                int(rng.choice(np.flatnonzero(task_ids == task_id)))
+                for task_id in selected_tasks
+            ]
+            return np.sort(np.asarray(selected, dtype=np.int64))
+
+        shuffled_tasks = np.array(unique_tasks, copy=True)
+        rng.shuffle(shuffled_tasks)
+        base_quota = capacity // len(unique_tasks)
+        remainder = capacity % len(unique_tasks)
+        quotas = {
+            int(task_id): int(base_quota + (idx < remainder))
+            for idx, task_id in enumerate(shuffled_tasks)
+        }
+
+        selected: list[int] = []
+        selected_mask = np.zeros((total_episodes,), dtype=bool)
+        for task_id in shuffled_tasks:
+            candidate_indices = np.flatnonzero(task_ids == task_id)
+            quota = min(int(quotas[int(task_id)]), int(candidate_indices.shape[0]))
+            if quota <= 0:
+                continue
+            chosen = rng.choice(candidate_indices, size=quota, replace=False)
+            selected.extend(int(index) for index in chosen)
+            selected_mask[chosen] = True
+
+        leftover = capacity - len(selected)
+        if leftover > 0:
+            remaining_indices = np.flatnonzero(~selected_mask)
+            if remaining_indices.size > 0:
+                extra = rng.choice(
+                    remaining_indices,
+                    size=min(leftover, int(remaining_indices.size)),
+                    replace=False,
+                )
+                selected.extend(int(index) for index in extra)
+
+        return np.sort(np.asarray(selected[:capacity], dtype=np.int64))
+
+    @staticmethod
+    def _task_episode_counts(task_ids: np.ndarray) -> dict[str, int]:
+        unique, counts = np.unique(
+            np.asarray(task_ids, dtype=np.int32).reshape((-1,)),
+            return_counts=True,
+        )
+        return {
+            str(int(task_id)): int(count)
+            for task_id, count in zip(unique, counts)
+        }
+
+    def _save_replay_buffer(
+        self,
+        replay_buffer: dict[str, dict[str, Array]],
+    ) -> None:
+        buffer_update_start = time.time()
+        replay_dir = self._get_replay_buffer_dir()
+        replay_dir.mkdir(parents=True, exist_ok=True)
+        capacity = int(self._resolved_replay_capacity_episodes or 0)
+        if capacity <= 0 or not replay_buffer:
+            print("[Replay v2] Replay disabled or empty; nothing saved.")
+            return
+
+        new_datasets = []
+        for fallback_task_id, dataset in enumerate(replay_buffer.values()):
+            if self._episode_count(dataset) <= 0:
+                continue
+            dataset = self._with_episode_task_ids(
+                dataset,
+                fallback_task_id=fallback_task_id,
+            )
+            new_datasets.append(self._normalize_replay_dataset(dataset))
+        if not new_datasets:
+            print("[Replay v2] No new replay episodes to save.")
+            return
+
+        old_dataset = self._load_replay_buffer_dataset()
+        datasets = []
+        if old_dataset is not None and self._episode_count(old_dataset) > 0:
+            datasets.append(old_dataset)
+        datasets.extend(new_datasets)
+
+        common_keys = set(datasets[0].keys())
+        for dataset in datasets[1:]:
+            common_keys &= set(dataset.keys())
+        merged = {
+            key: np.concatenate([dataset[key] for dataset in datasets], axis=0)
+            for key in sorted(common_keys)
+        }
+
+        total_episodes = self._episode_count(merged)
+        if total_episodes > capacity:
+            rng = np.random.default_rng(
+                self.seed + int(self.central_model.stats.get("step", 0))
+            )
+            task_ids = self._episode_task_ids(merged)
+            keep_indices = self._balanced_reservoir_indices(
+                task_ids,
+                capacity,
+                rng,
+            )
+            merged = {key: value[keep_indices] for key, value in merged.items()}
+
+        np.savez_compressed(
+            self._get_replay_buffer_file(),
+            **{key: np.asarray(value) for key, value in merged.items()},
+        )
+        stored_task_ids = self._episode_task_ids(merged)
+        buffer_update_seconds = time.time() - buffer_update_start
+        meta = {
+            "capacity_episodes": int(capacity),
+            "stored_episodes": int(self._episode_count(merged)),
+            "stored_episode_capacity_samples": (
+                int(self._episode_count(merged))
+                * int(np.asarray(merged["observations"]).shape[1])
+                if np.asarray(merged["observations"]).ndim >= 3
+                else int(self._episode_count(merged))
+            ),
+            "replacement": self.replay_buffer_replacement,
+            "replay_ratio": float(self.replay_ratio),
+            "replay_threshold": float(self.replay_threshold),
+            "task_episode_counts": self._task_episode_counts(stored_task_ids),
+            "buffer_update_seconds": float(buffer_update_seconds),
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+        }
+        with open(self._get_replay_buffer_meta_file(), "w") as f:
+            json.dump(meta, f, indent=4)
+        print(
+            f"[Replay v2] Saved {meta['stored_episodes']}/{capacity} replay "
+            f"episodes to {self._get_replay_buffer_file()} "
+            f"with {len(meta['task_episode_counts'])} task(s), "
+            f"buffer_update={buffer_update_seconds:.2f}s"
+        )
+        if self._wandb_enabled:
+            total_replay_merge_seconds = (
+                float(getattr(self, "_last_replay_merge_seconds", 0.0))
+                + buffer_update_seconds
+            )
+            wandb.log(
+                {
+                    "time/replay_merge_seconds": total_replay_merge_seconds,
+                    "time/replay_buffer_update_seconds": buffer_update_seconds,
+                    "data/replay_buffer_episodes": meta["stored_episodes"],
+                    "data/replay_buffer_tasks": len(meta["task_episode_counts"]),
+                },
+                step=self.central_model.stats["step"],
+            )
+
+    def _infer_resume_stage(self, num_stages: int) -> int:
+        if self.resume_stage is not None:
+            return super()._infer_resume_stage(num_stages)
+        completed = 0
+        for stage_number in range(1, num_stages + 1):
+            if self._stage_checkpoint_paths(stage_number):
+                completed = stage_number
+            else:
+                break
+        return completed + 1

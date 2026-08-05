@@ -1889,6 +1889,7 @@ class Run:
                 None,
             )
             replay_merge_seconds = time.time() - replay_merge_start
+            self._last_replay_merge_seconds = replay_merge_seconds
             print(f"Replay merge finished in {replay_merge_seconds:.2f}s")
             del dataset_current_stage
             gc.collect()

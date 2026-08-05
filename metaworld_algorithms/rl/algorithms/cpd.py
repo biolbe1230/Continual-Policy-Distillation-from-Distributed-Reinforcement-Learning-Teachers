@@ -1097,7 +1097,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     jnp.sum(block_loss, axis=-1)
                     / jnp.maximum(jnp.sum(block_valid, axis=-1), 1.0)
                 )
-                sample_selector = jnp.asarray(sample_selector, dtype=jnp.float32).reshape((-1,))
+                sample_selector = (
+                    jnp.asarray(sample_selector, dtype=jnp.float32).reshape((-1,))
+                    * sample_weights
+                )
                 return (
                     jnp.sum(sample_loss * sample_selector)
                     / jnp.maximum(jnp.sum(sample_selector), 1.0)
@@ -1539,8 +1542,17 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         num_update_devices = min(jax.local_device_count(), 4)
         use_parallel_update = num_update_devices > 1
         update_devices = jax.local_devices()[:num_update_devices]
-        per_device_batch_size = batch_size
-        global_batch_size = batch_size * num_update_devices if use_parallel_update else batch_size
+        batch_size_is_global = bool(
+            self.stats.get("distill_batch_size_is_global", False)
+        )
+        if use_parallel_update and batch_size_is_global:
+            per_device_batch_size = int(np.ceil(batch_size / num_update_devices))
+            global_batch_size = per_device_batch_size * num_update_devices
+        else:
+            per_device_batch_size = batch_size
+            global_batch_size = (
+                batch_size * num_update_devices if use_parallel_update else batch_size
+            )
         parallel_policy_state = None
         parallel_param_mask = None
         if use_parallel_update:
@@ -1620,14 +1632,28 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
 
         total_size = observations.shape[0]
         sample_envs = 1
-        total_update_steps = (
-            max_update_steps // max(1, sample_envs)
-            if max_update_steps is not None
-            else self.distill_epoch
-        )
         key = self.key
         logs = defaultdict(list)
         rng = np.random.default_rng(int(jax.device_get(key[0])))
+
+        epoch_ordered_batches = bool(
+            self.stats.get("distill_epoch_ordered_batches", False)
+        )
+        distill_num_epochs = int(self.stats.get("distill_num_epochs", 1))
+        updates_per_epoch = int(np.ceil(total_size / max(1, global_batch_size)))
+        if epoch_ordered_batches:
+            total_update_steps = max(1, distill_num_epochs) * max(1, updates_per_epoch)
+            print(
+                f"[CPD train] Epoch mode enabled: epochs={distill_num_epochs}, "
+                f"updates_per_epoch={updates_per_epoch}, "
+                f"total_update_steps={total_update_steps}"
+            )
+        else:
+            total_update_steps = (
+                max_update_steps // max(1, sample_envs)
+                if max_update_steps is not None
+                else self.distill_epoch
+            )
 
 
         update_steps_done = 0
@@ -1640,8 +1666,13 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         sample_time_accum = 0.0
         transfer_time_accum = 0.0
         update_time_accum = 0.0
+        valid_samples_accum = 0
         log_window_updates = 0
         stage_assignment_counts = None
+        epoch_index = 0
+        epoch_cursor = 0
+        epoch_indices = rng.permutation(total_size)
+        epoch_start_time = time.time()
 
         def run_checkpoint(
             state: TrainState,
@@ -1662,15 +1693,55 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             f"update_steps={total_update_steps}"
         )
 
+        def next_batch_indices() -> tuple[np.ndarray, np.ndarray, bool]:
+            nonlocal epoch_index, epoch_cursor, epoch_indices
+            if not epoch_ordered_batches:
+                replace = total_size < global_batch_size
+                indices = rng.choice(
+                    total_size,
+                    size=global_batch_size,
+                    replace=replace,
+                )
+                weights = np.ones((global_batch_size,), dtype=np.float32)
+                return indices, weights, False
+
+            if epoch_cursor >= total_size:
+                epoch_index += 1
+                epoch_cursor = 0
+                epoch_indices = rng.permutation(total_size)
+
+            end = min(total_size, epoch_cursor + global_batch_size)
+            indices = epoch_indices[epoch_cursor:end]
+            valid_count = int(indices.shape[0])
+            epoch_cursor = end
+            epoch_finished = epoch_cursor >= total_size
+            if valid_count < global_batch_size:
+                pad_size = global_batch_size - valid_count
+                pad_value = int(indices[0]) if valid_count > 0 else 0
+                indices = np.concatenate(
+                    [
+                        indices,
+                        np.full((pad_size,), pad_value, dtype=indices.dtype),
+                    ],
+                    axis=0,
+                )
+            weights = np.zeros((global_batch_size,), dtype=np.float32)
+            weights[:valid_count] = 1.0
+            return indices, weights, epoch_finished
+
         for update_step in range(total_update_steps):
             sample_start_time = time.time()
-            replace = total_size < global_batch_size
-            batch_indices = rng.choice(total_size, size=global_batch_size, replace=replace)
+            batch_indices, batch_sample_weights, epoch_finished = next_batch_indices()
             batch_obs = observations[batch_indices]
             batch_means = teacher_means[batch_indices]
             batch_stds = teacher_stds[batch_indices]
             batch_task_ids = task_ids[batch_indices] if task_ids is not None else None
             batch_is_replay = is_replay[batch_indices]
+            batch_is_replay = jnp.where(
+                jnp.asarray(batch_sample_weights) > 0.0,
+                batch_is_replay,
+                0.0,
+            )
             batch_router_mask = router_allowed_expert_mask[batch_indices]
             batch_router_available = router_target_available[batch_indices]
             dropout_key, new_dropout_key = jax.random.split(self.stats['dropout_key'])
@@ -1683,7 +1754,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 "is_replay": batch_is_replay,
                 "router_allowed_expert_mask": batch_router_mask,
                 "router_target_available": batch_router_available,
-                "sample_weights": jnp.ones_like(batch_is_replay, dtype=jnp.float32),
+                "sample_weights": jnp.asarray(batch_sample_weights, dtype=jnp.float32),
                 "gating_targets": None,
             }
 
@@ -1700,6 +1771,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             if use_parallel_update:
                 batch = shard_batch(batch)
             sample_time_accum += time.time() - sample_start_time
+            valid_samples_accum += int(np.sum(batch_sample_weights))
 
             transfer_start_time = time.time()
             batch = put_batch_on_devices(batch)
@@ -1755,10 +1827,18 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             log_expert_weight = None
             log_batch_task_ids = batch_task_ids
             step_after_update = int(self.stats.get("step", 0)) + 1
+            local_step_after_update = update_steps_done + 1
             needs_raw_expert_assign = (
                 wandb_enabled
                 and (
-                    step_after_update % max(1, log_frequency) == 0
+                    (
+                        epoch_ordered_batches
+                        and local_step_after_update % max(1, updates_per_epoch) == 0
+                    )
+                    or (
+                        not epoch_ordered_batches
+                        and step_after_update % max(1, log_frequency) == 0
+                    )
                     or (
                         self.moe_vis
                         and int(self.stats.get("step", 0)) % 100 == 0
@@ -1888,17 +1968,25 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             log_window_updates += 1
             recent_losses.append(loss)
 
-            if self.stats['step'] % max(1, log_frequency) == 0:
+            should_log = (
+                epoch_finished
+                if epoch_ordered_batches
+                else self.stats['step'] % max(1, log_frequency) == 0
+            )
+            if should_log:
                 elapsed = time.time() - train_start_time
                 sps = update_steps_done / max(elapsed, 1e-6)
                 interval_sample_time = sample_time_accum
                 interval_transfer_time = transfer_time_accum
                 interval_update_time = update_time_accum
+                interval_valid_samples = max(1, valid_samples_accum)
+                epoch_seconds = time.time() - epoch_start_time
                 mean_recent_loss = float(jax.device_get(jnp.mean(jnp.asarray(recent_losses))))
                 recent_losses = []
                 sample_time_accum = 0.0
                 transfer_time_accum = 0.0
                 update_time_accum = 0.0
+                valid_samples_accum = 0
                 log_window_updates = 0
                 loss_logs = {
                     k: v for k, v in aux_info.items() if k.startswith("losses/")
@@ -1908,6 +1996,18 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 loss_logs["time/sample_seconds"] = interval_sample_time
                 loss_logs["time/transfer_seconds"] = interval_transfer_time
                 loss_logs["time/update_seconds"] = interval_update_time
+                loss_logs["time/sample_seconds_per_item"] = (
+                    interval_sample_time / interval_valid_samples
+                )
+                loss_logs["time/transfer_seconds_per_item"] = (
+                    interval_transfer_time / interval_valid_samples
+                )
+                loss_logs["time/update_seconds_per_item"] = (
+                    interval_update_time / interval_valid_samples
+                )
+                if epoch_ordered_batches:
+                    loss_logs["time/epoch_seconds"] = epoch_seconds
+                    loss_logs["charts/current_epoch"] = epoch_index + 1
                 loss_logs["charts/global_batch_size"] = global_batch_size
                 loss_logs["charts/num_update_devices"] = num_update_devices
                 logs["distill/loss"].append(mean_recent_loss)
@@ -1923,9 +2023,17 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     f"global_step={self.stats['step']}, loss={mean_recent_loss:.6f}, "
                     f"updates/s={sps:.2f}, sample={interval_sample_time:.3f}s, "
                     f"transfer={interval_transfer_time:.3f}s, update={interval_update_time:.3f}s"
+                    + (
+                        f", epoch={epoch_index + 1}/{distill_num_epochs}, "
+                        f"epoch_time={epoch_seconds:.3f}s"
+                        if epoch_ordered_batches
+                        else ""
+                    )
                 )
                 if wandb_enabled:
                     wandb.log(loss_logs, step=self.stats['step'])
+                if epoch_ordered_batches:
+                    epoch_start_time = time.time()
                 mse_loss = aux_info.get("losses/distill_mse_loss")
                 if (
                     mse_loss is not None
@@ -1964,11 +2072,22 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                             plateau_applied = True
                     last_logged_mse_loss = mse_loss_float
 
-            if (
+            should_save_checkpoint = (
                 checkpoint_fn is not None
                 and save_frequency > 0
-                and update_steps_done % save_frequency == 0
-            ):
+                and (
+                    (
+                        epoch_ordered_batches
+                        and epoch_finished
+                        and (epoch_index + 1) % save_frequency == 0
+                    )
+                    or (
+                        not epoch_ordered_batches
+                        and update_steps_done % save_frequency == 0
+                    )
+                )
+            )
+            if should_save_checkpoint:
                 run_checkpoint(state_for_eval(), param_mask)
 
             for k, v in aux_info.items():
