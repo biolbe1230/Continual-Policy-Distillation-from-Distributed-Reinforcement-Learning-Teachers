@@ -2661,9 +2661,12 @@ def _evaluate_single_checkpoint_all_tasks(args: dict) -> tuple[int, list[float]]
             envs_list=tasks,
         )
         env = eval_env_config.spawn(seed=seed + ckpt_stage * 100)
-        stats = dict(central_model.stats)
-        stats["current_test_envs"] = len(tasks)
-        eval_model = central_model.replace(stats=stats)
+        if hasattr(central_model, "stats"):
+            stats = dict(central_model.stats)
+            stats["current_test_envs"] = len(tasks)
+            eval_model = central_model.replace(stats=stats)
+        else:
+            eval_model = central_model
         mean_success_rate, _, mean_per_task = eval_env_config.evaluate(
             env,
             eval_model,
