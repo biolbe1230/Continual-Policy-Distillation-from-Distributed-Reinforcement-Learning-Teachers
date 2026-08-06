@@ -1079,7 +1079,16 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             else:
                 center_dist, aux_info = distill_policy_state.apply_fn(center_params, obs_batch, deterministic=True, rngs=rngs)
             aux_loss = aux_info.get("aux_loss", 0.0)
-            task_router_loss = aux_info.get("task_router_loss", 0.0)
+            task_router_loss_raw = aux_info.get("task_router_loss", None)
+            task_router_loss_enabled = (
+                task_router_loss_raw is not None
+                and float(self.task_router_loss_coef) != 0.0
+            )
+            task_router_loss = (
+                jnp.asarray(0.0, dtype=jnp.float32)
+                if task_router_loss_raw is None
+                else task_router_loss_raw
+            )
             expert_assign = aux_info.get("expert_assignments", None)
             expert_weight = aux_info.get("expert_weights", None)
             aux_loss_coefficient = jnp.maximum(
@@ -1221,35 +1230,60 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     / jnp.maximum(jnp.sum(sample_selector), 1.0)
                 )
 
-            replay_router_selector = (
-                is_replay_batch
-                * router_available_batch
-                * (jnp.sum(router_mask_batch, axis=(1, 2)) > 0.0).astype(jnp.float32)
-            )
-            router_replay_loss = router_mask_ce_loss(
-                router_mask_batch,
-                replay_router_selector,
-            )
-            current_mask_batch = jnp.broadcast_to(
-                current_target_mask[None, :, :],
-                (
-                    obs_batch.shape[0],
-                    current_target_mask.shape[0],
-                    current_target_mask.shape[1],
-                ),
-            )
-            current_router_selector = (
-                (1.0 - is_replay_batch)
-                * current_target_available
-            )
-            router_current_target_loss = router_mask_ce_loss(
-                current_mask_batch,
-                current_router_selector,
-            )
-            router_replay_loss_term = router_replay_loss_coef * router_replay_loss
-            router_current_target_loss_term = (
-                router_current_target_loss_coef * router_current_target_loss
-            )
+            if router_replay_loss_coef != 0.0:
+                replay_router_selector = (
+                    is_replay_batch
+                    * router_available_batch
+                    * (jnp.sum(router_mask_batch, axis=(1, 2)) > 0.0).astype(jnp.float32)
+                )
+                router_replay_loss = router_mask_ce_loss(
+                    router_mask_batch,
+                    replay_router_selector,
+                )
+                router_replay_loss_term = router_replay_loss_coef * router_replay_loss
+            else:
+                router_replay_loss_term = jnp.asarray(0.0, dtype=jnp.float32)
+
+            if router_current_target_loss_coef != 0.0:
+                current_mask_batch = jnp.broadcast_to(
+                    current_target_mask[None, :, :],
+                    (
+                        obs_batch.shape[0],
+                        current_target_mask.shape[0],
+                        current_target_mask.shape[1],
+                    ),
+                )
+                current_router_selector = (
+                    (1.0 - is_replay_batch)
+                    * current_target_available
+                )
+                router_current_target_loss = router_mask_ce_loss(
+                    current_mask_batch,
+                    current_router_selector,
+                )
+                router_current_target_loss_term = (
+                    router_current_target_loss_coef * router_current_target_loss
+                )
+            else:
+                router_current_target_loss_term = jnp.asarray(0.0, dtype=jnp.float32)
+
+            def add_router_logs(logs: dict) -> dict:
+                if task_router_loss_enabled:
+                    logs["losses/task_router_loss"] = task_router_loss_term
+                if router_full_balance_loss_coef != 0.0:
+                    logs["losses/router_full_balance_loss"] = router_full_balance_loss_term
+                if router_task_specialization_loss_coef != 0.0:
+                    logs["losses/router_task_specialization_loss"] = (
+                        router_task_specialization_loss_term
+                    )
+                if router_replay_loss_coef != 0.0:
+                    logs["losses/router_replay_loss"] = router_replay_loss_term
+                if router_current_target_loss_coef != 0.0:
+                    logs["losses/router_current_target_loss"] = (
+                        router_current_target_loss_term
+                    )
+                logs["expert_assign"] = (expert_assign, expert_weight)
+                return logs
 
             if self.distill_loss == "KL":
                 # print(f"[Sequpdate] teacher dist: {teacher_means_batch.shape}, student dist: {center_dist.mean().shape}")
@@ -1270,16 +1304,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     + router_current_target_loss_term
                 )
 
-                return loss, {
+                return loss, add_router_logs({
                     "losses/distill_kl_loss": kl_loss, 
                     "losses/aux_loss": aux_loss * aux_loss_coefficient,
-                    "losses/task_router_loss": task_router_loss_term,
-                    "losses/router_full_balance_loss": router_full_balance_loss_term,
-                    "losses/router_task_specialization_loss": router_task_specialization_loss_term,
-                    "losses/router_replay_loss": router_replay_loss_term,
-                    "losses/router_current_target_loss": router_current_target_loss_term,
-                    "expert_assign": (expert_assign, expert_weight),
-                }
+                })
             elif self.distill_loss == "pureMSE":
                 student_means = center_dist.mode()
                 mse_loss = weighted_mean(
@@ -1294,16 +1322,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     + router_replay_loss_term
                     + router_current_target_loss_term
                 )
-                return loss, {
+                return loss, add_router_logs({
                     "losses/distill_mse_loss": loss, 
                     "losses/aux_loss": aux_loss * aux_loss_coefficient, 
-                    "losses/task_router_loss": task_router_loss_term,
-                    "losses/router_full_balance_loss": router_full_balance_loss_term,
-                    "losses/router_task_specialization_loss": router_task_specialization_loss_term,
-                    "losses/router_replay_loss": router_replay_loss_term,
-                    "losses/router_current_target_loss": router_current_target_loss_term,
-                    "expert_assign": (expert_assign, expert_weight)
-                }
+                })
             elif self.distill_loss == "MSE":
                 student_means = center_dist.mode()
                 loss = weighted_mean(
@@ -1324,16 +1346,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 #         loss=tmp_loss, aux_loss=aux_loss, ewc_penalty=ewc_penalty
                 #     )
                 
-                return loss, {
+                return loss, add_router_logs({
                     "losses/distill_mse_loss": tmp_loss,
                     "losses/aux_loss": aux_loss * aux_loss_coefficient,
-                    "losses/task_router_loss": task_router_loss_term,
-                    "losses/router_full_balance_loss": router_full_balance_loss_term,
-                    "losses/router_task_specialization_loss": router_task_specialization_loss_term,
-                    "losses/router_replay_loss": router_replay_loss_term,
-                    "losses/router_current_target_loss": router_current_target_loss_term,
-                    "expert_assign": (expert_assign, expert_weight),
-                }         
+                })
 
         # 获取 param_mask（在 JIT 外部）
         param_mask = getattr(self, "_param_mask", None)
@@ -2179,8 +2195,9 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                                 "\033[1;33m[CPD train] Loss plateau reached; "
                                 "freezing gates and reducing expert/shared LR scale.\033[0m"
                             )
-                            param_mask = self.build_mask_for_plateau(
-                                state_for_eval().params,
+                            param_mask = self._build_freeze_mask(
+                                params=state_for_eval().params,
+                                freeze_type="plateau",
                                 scale=plateau_scale,
                             )
                             param_mask_for_update = _match_mask_to_params(
@@ -2743,322 +2760,112 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         freeze_all_gate: bool = False,
     ) -> "CPD":
         params = self.policy.params
-        if type == 'experts':
-            assert old_num_experts is not None, "old_num_experts must be provided when freezing experts"
-            param_mask = self.build_mask_for_frozen_experts(
-                params=params,
-                old_num_experts=old_num_experts
+        if type == 'unfreeze':
+            param_mask = None
+        elif type in {'experts', 'gating', 'permanent', 'expand'}:
+            assert old_num_experts is not None, (
+                f"old_num_experts must be provided when freeze type is {type}"
             )
-        elif type == 'gating':
-            assert old_num_experts is not None, "old_num_experts must be provided when freezing gating"
-            param_mask = self.build_mask_for_gating(
+            param_mask = self._build_freeze_mask(
                 params=params,
-                old_num_experts=old_num_experts
-            )
-        elif type == 'permanent':
-            assert old_num_experts is not None, "old_num_experts must be provided when permanent freezing"
-            param_mask = self.build_mask_for_permanent_freeze(
-                params=params,
-                frozen_experts=old_num_experts,
+                freeze_type=type,
+                old_num_experts=old_num_experts,
                 freeze_all_gate=freeze_all_gate,
             )
-        elif type == 'expand':
-            assert old_num_experts is not None, "old_num_experts must be provided when expansion freezing"
-            param_mask = self.build_mask_for_expand(
+        elif type in {'plateau', 'gate_only', 'router_rebalance'}:
+            param_mask = self._build_freeze_mask(
                 params=params,
-                old_num_experts=old_num_experts,
-                shared_scale=0.1,
+                freeze_type=type,
             )
-        elif type == 'plateau':
-            param_mask = self.build_mask_for_plateau(params=params, scale=0.1)
-        elif type == 'gate_only':
-            param_mask = self.build_mask_for_gate_only(params=params)
-        elif type == 'router_rebalance':
-            param_mask = self.build_mask_for_router_rebalance(
-                params=params,
-                shared_scale=0.1,
-            )
-        elif type == 'unfreeze':
-            param_mask = None
         else:
             raise ValueError(f"Unknown freeze type: {type}")
         return self.replace(_param_mask=param_mask)
 
-    def build_mask_for_expand(
-        self,
-        params: FrozenDict,
-        old_num_experts: int,
-        shared_scale: float = 0.1,
-    ) -> FrozenDict:
-        """
-        Expansion phase: keep all experts at the base learning rate, freeze
-        router parameters for old expert columns, and reduce shared/trunk LR.
-        """
+    @staticmethod
+    def _is_gate_param(key: tuple) -> bool:
+        return ("moe" in key and "gate" in key) or (
+            "br_moe" in key and "expert_routers" in key
+        )
+
+    @staticmethod
+    def _is_moe_param(key: tuple) -> bool:
+        return "moe" in key or "br_moe" in key
+
+    @staticmethod
+    def _is_expert_bank_param(key: tuple) -> bool:
+        return ("moe" in key and "experts" in key) or (
+            "br_moe" in key
+            and "experts" in key
+            and "shared_expert" not in key
+        )
+
+    @staticmethod
+    def _build_param_mask(params: FrozenDict, mask_fn) -> FrozenDict:
         params_un = unfreeze(params) if isinstance(params, FrozenDict) else params
         params_flat = flatten_dict(params_un)
-        mask_flat = {}
-        old_num_experts = max(0, min(old_num_experts, self.num_experts))
-        for key, leaf in params_flat.items():
-            mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
-            is_gate = ('moe' in key and 'gate' in key) or (
-                'br_moe' in key and 'expert_routers' in key
-            )
-            if is_gate and old_num_experts > 0:
-                mask_val = mask_val.at[..., :old_num_experts].set(0.0)
-            elif 'moe' not in key and 'br_moe' not in key:
-                mask_val = jnp.full_like(leaf, shared_scale, dtype=jnp.float32)
-            mask_flat[key] = mask_val
-
+        mask_flat = {
+            key: jnp.asarray(mask_fn(key, leaf), dtype=jnp.float32)
+            for key, leaf in params_flat.items()
+        }
         return freeze(unflatten_dict(mask_flat))
 
-    def build_mask_for_plateau(
+    def _build_freeze_mask(
         self,
         params: FrozenDict,
+        freeze_type: str,
+        old_num_experts: int | None = None,
+        freeze_all_gate: bool = False,
         scale: float = 0.1,
-    ) -> FrozenDict:
-        """
-        Plateau phase: freeze every router parameter and reduce expert/shared
-        learning-rate scale.
-        """
-        params_un = unfreeze(params) if isinstance(params, FrozenDict) else params
-        params_flat = flatten_dict(params_un)
-        mask_flat = {}
-        for key, leaf in params_flat.items():
-            is_gate = ('moe' in key and 'gate' in key) or (
-                'br_moe' in key and 'expert_routers' in key
-            )
-            if is_gate:
-                mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
-            else:
-                mask_val = jnp.full_like(leaf, scale, dtype=jnp.float32)
-            mask_flat[key] = mask_val
-
-        return freeze(unflatten_dict(mask_flat))
-
-    def build_mask_for_gate_only(self, params: FrozenDict) -> FrozenDict:
-        """
-        Capacity limit phase: freeze all router parameters while keeping expert
-        and shared parameters at the base learning rate.
-        """
-        params_un = unfreeze(params) if isinstance(params, FrozenDict) else params
-        params_flat = flatten_dict(params_un)
-        mask_flat = {}
-        for key, leaf in params_flat.items():
-            is_gate = ('moe' in key and 'gate' in key) or (
-                'br_moe' in key and 'expert_routers' in key
-            )
-            if is_gate:
-                mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
-            else:
-                mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
-            mask_flat[key] = mask_val
-
-        return freeze(unflatten_dict(mask_flat))
-
-    def build_mask_for_router_rebalance(
-        self,
-        params: FrozenDict,
         shared_scale: float = 0.1,
     ) -> FrozenDict:
-        """
-        Rebalance phase: keep router and experts trainable so under-used
-        experts can receive traffic before another expansion is allowed.
-        Shared trunk and policy heads are updated conservatively.
-        """
-        params_un = unfreeze(params) if isinstance(params, FrozenDict) else params
-        params_flat = flatten_dict(params_un)
-        mask_flat = {}
-        for key, leaf in params_flat.items():
-            is_moe_related = 'moe' in key or 'br_moe' in key
-            if is_moe_related:
-                mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
-            else:
-                mask_val = jnp.full_like(leaf, shared_scale, dtype=jnp.float32)
-            mask_flat[key] = mask_val
+        old_count = (
+            max(0, min(int(old_num_experts), self.num_experts))
+            if old_num_experts is not None
+            else 0
+        )
 
-        return freeze(unflatten_dict(mask_flat))
-
-    def build_mask_for_permanent_freeze(
-        self,
-        params: FrozenDict,
-        frozen_experts: int,
-        freeze_all_gate: bool,
-    ) -> FrozenDict:
-        """
-        Keep old experts permanently frozen. If freeze_all_gate is False, only
-        router parameters that point to frozen experts are frozen; otherwise
-        every router parameter is frozen.
-        """
-        params_flat = flatten_dict(unfreeze(params))
-        mask_flat = {}
-        frozen_experts = max(0, min(frozen_experts, self.num_experts))
-        for key, leaf in params_flat.items():
+        def mask_fn(key, leaf):
             mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
-            is_gate = ('moe' in key and 'gate' in key) or (
-                'br_moe' in key and 'expert_routers' in key
-            )
-            is_expert_bank = (
-                ('moe' in key and 'experts' in key)
-                or (
-                    'br_moe' in key
-                    and 'experts' in key
-                    and 'shared_expert' not in key
+            is_gate = self._is_gate_param(key)
+            is_moe = self._is_moe_param(key)
+            is_expert_bank = self._is_expert_bank_param(key)
+
+            if freeze_type == "expand":
+                if is_gate and old_count > 0:
+                    mask_val = mask_val.at[..., :old_count].set(0.0)
+                elif not is_moe:
+                    mask_val = jnp.full_like(leaf, shared_scale, dtype=jnp.float32)
+            elif freeze_type == "plateau":
+                mask_val = (
+                    jnp.zeros_like(leaf, dtype=jnp.float32)
+                    if is_gate
+                    else jnp.full_like(leaf, scale, dtype=jnp.float32)
                 )
-            )
-            if is_expert_bank and frozen_experts > 0:
-                mask_val = mask_val.at[:frozen_experts, ...].set(0.0)
-            elif is_gate:
-                if freeze_all_gate:
+            elif freeze_type in {"gate_only", "gating"}:
+                if is_gate:
                     mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
-                elif frozen_experts > 0:
-                    mask_val = mask_val.at[..., :frozen_experts].set(0.0)
-            mask_flat[key] = mask_val
-
-        return freeze(unflatten_dict(mask_flat))
-
-    def build_mask_for_frozen_experts(self, params: FrozenDict, old_num_experts: int) -> FrozenDict:
-        """
-        冻结除新专家和gating以外的全部参数
-        """
-        params_flat = flatten_dict(unfreeze(params))
-        mask_flat = {}
-        for key, leaf in params_flat.items():
-            # Expansion warm-up: train the router and newly added experts only.
-            mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
-            is_gate = ('moe' in key and 'gate' in key) or (
-                'br_moe' in key and 'expert_routers' in key
-            )
-            is_expert_bank = (
-                ('moe' in key and 'experts' in key)
-                or (
-                    'br_moe' in key
-                    and 'experts' in key
-                    and 'shared_expert' not in key
-                )
-            )
-            if is_expert_bank:
-                mask_val = mask_val.at[old_num_experts:, ...].set(1.0)
-            elif is_gate:
-                # Preserve all old router logits; train only columns/biases
-                # belonging to the newly appended experts.
-                mask_val = mask_val.at[..., old_num_experts:].set(1.0)
-
-            mask_flat[key] = jnp.asarray(mask_val)
-            
-        return freeze(unflatten_dict(mask_flat))
-
-    def build_mask_for_gating(self, params: FrozenDict, old_num_experts: int) -> FrozenDict:
-        """
-        Freeze only the router after expansion warm-up. Expert and shared
-        parameters stay trainable for the main distillation phase.
-        """
-        del old_num_experts
-        params_flat = flatten_dict(unfreeze(params))
-        mask_flat = {}
-        for key, leaf in params_flat.items():
-            mask_val = jnp.ones_like(leaf, dtype=jnp.float32)
-            is_gate = ('moe' in key and 'gate' in key) or (
-                'br_moe' in key and 'expert_routers' in key
-            )
-            if is_gate:
+            elif freeze_type == "router_rebalance":
+                if not is_moe:
+                    mask_val = jnp.full_like(leaf, shared_scale, dtype=jnp.float32)
+            elif freeze_type == "permanent":
+                if is_expert_bank and old_count > 0:
+                    mask_val = mask_val.at[:old_count, ...].set(0.0)
+                elif is_gate:
+                    if freeze_all_gate:
+                        mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
+                    elif old_count > 0:
+                        mask_val = mask_val.at[..., :old_count].set(0.0)
+            elif freeze_type == "experts":
                 mask_val = jnp.zeros_like(leaf, dtype=jnp.float32)
-            mask_flat[key] = mask_val
-
-        return freeze(unflatten_dict(mask_flat))
-
-    def align_ewc_to_new_params(
-        self,
-        estimated_fisher: FrozenDict,
-        old_params: FrozenDict,
-        old_num_experts: int,
-        eps: float = 1e-8,
-    ) -> tuple[FrozenDict, FrozenDict]:
-        """
-        扩展专家数量后更新 fisher 矩阵的形状并对新参数初始化。必须在expand_experts之后调用。
-        """
-        new_params_flat = flatten_dict(unfreeze(self.policy.params))
-        old_params_flat = flatten_dict(unfreeze(old_params))
-        fisher_flat = flatten_dict(unfreeze(estimated_fisher))
-
-        merged_fisher_flat = {}
-        merged_oldp_flat = {}
-
-        add_experts = self.num_experts - old_num_experts
-        assert add_experts >= 0
-
-        for key, new_val in new_params_flat.items():
-            # 如果老参数里有相应 key，尝试迁移 fisher/old_param
-            if key in old_params_flat:
-                old_val = old_params_flat[key]
-                # 如果 fisher 包含该 key，取旧 fisher，否则将视为未知（将填 eps）
-                old_fisher_val = fisher_flat.get(key, None)
-
-                # 情形 1: shapes 相等 -> 直接复制 fisher 与 old_param
-                if old_val.shape == new_val.shape:
-                    if old_fisher_val is not None:
-                        merged_fisher_flat[key] = jnp.array(old_fisher_val, dtype=jnp.float32)
-                    else:
-                        merged_fisher_flat[key] = jnp.full(new_val.shape, eps, dtype=jnp.float32)
-                    merged_oldp_flat[key] = jnp.array(old_val, dtype=jnp.float32)
-
-                else:
-                    # shapes 不同，尝试检测专家维度并做 padding/copy
-                    print(f"[Fisher Align] Key '{key}' shape changed: old {old_val.shape} -> new {new_val.shape}")
-                    oshape = old_val.shape
-                    nshape = new_val.shape
-                    handled = False
-
-                    # Case A: 专家在第0维： old (old_num_experts, ...) -> new (new_num_experts, ...)
-                    if len(oshape) >= 1 and oshape[0] == old_num_experts and nshape[0] == self.num_experts:
-                        # pad along axis 0
-                        # fisher: pad old fisher in [:old_num_experts,...], new entries = eps
-                        if old_fisher_val is not None:
-                            old_f = jnp.array(old_fisher_val, dtype=jnp.float32)
-                            pad_shape = (add_experts,) + old_f.shape[1:]
-                            new_f = jnp.concatenate([old_f, jnp.full(pad_shape, eps, dtype=jnp.float32)], axis=0)
-                        else:
-                            new_f = jnp.full(nshape, eps, dtype=jnp.float32)
-                        # old_params for new entries -> set to new_val slice so delta=0
-                        old_p_pad = jnp.concatenate([jnp.array(old_val, dtype=jnp.float32),
-                                                    jnp.array(new_val, dtype=jnp.float32)[old_num_experts:]], axis=0)
-                        merged_fisher_flat[key] = new_f
-                        merged_oldp_flat[key] = old_p_pad
-                        handled = True
-
-                    # Case B: 专家在最后一维： old (..., old_num_experts) -> new (..., new_num_experts)
-                    elif len(oshape) >= 1 and oshape[-1] == old_num_experts and nshape[-1] == self.num_experts:
-                        if old_fisher_val is not None:
-                            old_f = jnp.array(old_fisher_val, dtype=jnp.float32)
-                            pad_shape = old_f.shape[:-1] + (add_experts,)
-                            new_f = jnp.concatenate([old_f, jnp.full(pad_shape, eps, dtype=jnp.float32)], axis=-1)
-                        else:
-                            new_f = jnp.full(nshape, eps, dtype=jnp.float32)
-                        old_p_pad = jnp.concatenate([jnp.array(old_val, dtype=jnp.float32),
-                                                    jnp.array(new_val, dtype=jnp.float32)[..., old_num_experts:]], axis=-1)
-                        merged_fisher_flat[key] = new_f
-                        merged_oldp_flat[key] = old_p_pad
-                        handled = True
-
-                    # 其他不匹配情形：作为 fallback，尝试尽量复制重合维度的子块（保守策略），否则填 eps / new_val
-                    if not handled:
-                        try:
-                            # 若 old_val 可以 broadcast 到部分 new_val 的前缀维（极端情况），尝试填充前缀
-                            # 这里保守处理，若无法自动映射则不施加 EWC（即 fisher = eps, old_param=new_param)
-                            merged_fisher_flat[key] = jnp.full(nshape, eps, dtype=jnp.float32)
-                            merged_oldp_flat[key] = jnp.array(new_val, dtype=jnp.float32)
-                        except Exception:
-                            merged_fisher_flat[key] = jnp.full(nshape, eps, dtype=jnp.float32)
-                            merged_oldp_flat[key] = jnp.array(new_val, dtype=jnp.float32)
+                if is_expert_bank:
+                    mask_val = mask_val.at[old_count:, ...].set(1.0)
+                elif is_gate:
+                    mask_val = mask_val.at[..., old_count:].set(1.0)
             else:
-                # 旧模型没有该 key (新加入的参数) -> fisher=eps, old_param = new_param (使 delta=0)
-                merged_fisher_flat[key] = jnp.full(new_val.shape, eps, dtype=jnp.float32)
-                merged_oldp_flat[key] = jnp.array(new_val, dtype=jnp.float32)
+                raise ValueError(f"Unknown freeze mask type: {freeze_type}")
+            return mask_val
 
-        # 把平展 dict 变回 pytree
-        mapped_fisher = freeze(unflatten_dict(merged_fisher_flat))
-        mapped_old_params = freeze(unflatten_dict(merged_oldp_flat))
-
-        return mapped_fisher, mapped_old_params
+        return self._build_param_mask(params, mask_fn)
 
     def compute_expert_usage_from_dataset(
         self,

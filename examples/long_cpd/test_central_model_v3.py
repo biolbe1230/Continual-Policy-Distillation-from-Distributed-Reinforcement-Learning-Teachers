@@ -73,10 +73,10 @@ def main() -> None:
             # 当前样本梯度若与其冲突则做正交投影，降低灾难性遗忘。
             orthogonal_grad_projection=True,
             orthogonal_grad_projection_scope="moe",
-            # Router replay/current target loss 不需要显式 task-aware 输入；
-            # train_student_v2 会在 episode 进入统一 replay buffer 前保存 router target。
+            # Router replay loss 不需要显式 task-aware 输入；train_student_v2
+            # 会在 episode 进入统一 replay buffer 前记录该任务当时最常用的
+            # experts，后续 replay 样本倾向继续流经这些旧专家。
             router_replay_loss_coef=0.5,
-            router_current_target_loss_coef=0.1,
             router_replay_experts_per_task=2,
             # 与 train_central_model_v3.py 保持一致：epoch 模式下不让
             # router aux loss 因全局 round_step 跨 stage 过早衰减。

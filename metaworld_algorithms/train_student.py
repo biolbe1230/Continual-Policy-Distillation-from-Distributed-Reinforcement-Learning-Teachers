@@ -1857,12 +1857,14 @@ class Run:
                 router_target_experts_for_next_stage = []
 
             if self._wandb_enabled:
-                wandb.log({
+                router_log = {
                     "data/num_experts": self.central_model.num_experts,
-                    "router/current_target_expert_count": len(
+                }
+                if self.use_expand or current_target_experts_for_stage:
+                    router_log["router/current_target_expert_count"] = len(
                         current_target_experts_for_stage
-                    ),
-                }, step=self.central_model.stats['step'])
+                    )
+                wandb.log(router_log, step=self.central_model.stats['step'])
             if current_target_experts_for_stage:
                 print(
                     "[Router Target] Current-task target experts: "

@@ -75,23 +75,23 @@ def main() -> None:
             # 当前样本梯度若与其冲突则做正交投影，降低灾难性遗忘。
             orthogonal_grad_projection=True,
             orthogonal_grad_projection_scope="moe",
-            # Router replay/current target loss 不需要显式 task-aware 输入；
-            # train_student_v2 会在 episode 进入统一 replay buffer 前保存 router target。
-            router_replay_loss_coef=0.5,
-            router_current_target_loss_coef=0.1,
+            # Router replay loss 不需要显式 task-aware 输入；train_student_v2
+            # 会在 episode 进入统一 replay buffer 前记录该任务当时最常用的
+            # experts，后续 replay 样本倾向继续流经这些旧专家。
+            router_replay_loss_coef=0.1,
             router_replay_experts_per_task=2,
             # v3 的 epoch 训练每个 stage update 数更多；保持 aux loss 不随
             # 跨 stage 的 round_step 提前衰减，避免 router 很早塌缩到少数专家。
-            aux_loss_coef=0.1,
-            aux_loss_min_coef=0.1,
-            aux_loss_decay_per_1000_steps=0.0,
+            aux_loss_coef=0.2,
+            aux_loss_min_coef=0.01,
+            aux_loss_decay_per_1000_steps=0.01,
             # 原始 Switch aux loss 主要约束 top-k 后的 load/importance。
             # 这里额外对 top-k 前的完整 router_probs 做全专家均衡，使未被
             # 选中的专家也能获得梯度信号。
             router_full_balance_loss_coef=0.01,
             # 仅在 loss 统计中使用 task_id，不把 task_id 作为 policy 输入。
             # 该项鼓励同一任务的 router 分布更集中、不同任务之间更分散。
-            router_task_specialization_loss_coef=0.02,
+            router_task_specialization_loss_coef=0.05,
             router_task_specialization_num_tasks=40,
         ),
         test_worker_config=WorkerPPOConfig(
@@ -131,7 +131,7 @@ def main() -> None:
         # about 10000 updates on stage 1, matching train_central_model_v1's
         # initial optimization strength while still letting later stages grow
         # with dataset size.
-        distill_batch_size=1024*12,
+        distill_batch_size=1024*16,
         distill_num_epochs=1000,
         save_frequency=1000 // 4,
         eval_num_episodes=20,
@@ -145,7 +145,7 @@ def main() -> None:
         # 最高占比为 replay_threshold。0.5 表示 current 数据至少占 50%。
         use_replay=True,
         replay_ratio=0.05,
-        replay_threshold=0.5,
+        replay_threshold=0.6,
         replay_buffer_capacity_episodes=None, # None 表示按当前 stage 大小和 threshold 自动推断容量
         replay_buffer_replacement="balanced_reservoir", # 按任务均衡配额后在各任务内随机保留 episode
         # expansion config
