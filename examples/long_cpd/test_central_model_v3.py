@@ -78,6 +78,16 @@ def main() -> None:
             router_replay_loss_coef=0.5,
             router_current_target_loss_coef=0.1,
             router_replay_experts_per_task=2,
+            # 与 train_central_model_v3.py 保持一致：epoch 模式下不让
+            # router aux loss 因全局 round_step 跨 stage 过早衰减。
+            aux_loss_coef=0.1,
+            aux_loss_min_coef=0.1,
+            aux_loss_decay_per_1000_steps=0.0,
+            # 对完整 router_probs 做全专家均衡，并使用 task_id-only-in-loss
+            # 的任务分化项；task_id 不作为 policy 输入。
+            router_full_balance_loss_coef=0.01,
+            router_task_specialization_loss_coef=0.02,
+            router_task_specialization_num_tasks=40,
         ),
         test_worker_config=WorkerPPOConfig(
             num_tasks=1,
@@ -112,9 +122,11 @@ def main() -> None:
         # current+replay 数据集完整训练 distill_num_epochs 轮。CPD 内部会
         # 按数据集大小和有效 global batch 自动计算 update 步数，并在每个
         # epoch 结束时记录 loss/吞吐/epoch 时间。
+        # Keep this aligned with train_central_model_v3.py so checkpoint
+        # metadata/resume assumptions match the training run.
         distill_batch_size=1024*10,
-        distill_num_epochs=600,
-        save_frequency=600 // 4,    # v2 epoch 模式下表示每多少个 epoch 存一次 checkpoint
+        distill_num_epochs=1000,
+        save_frequency=1000 // 4,   # v2 epoch 模式下表示每多少个 epoch 存一次 checkpoint
         eval_num_episodes=20,
         eval_terminate_on_success=False,
         num_steps=500 * 200,
@@ -137,6 +149,7 @@ def main() -> None:
         router_gate_freeze_warmup_steps=1500,
         # freeze config
         disable_param_freeze=True,
+        reset_aux_loss_each_stage=True,
         plateau_threshold=0.0,
         plateau_patience=3,
         # NOTE: no need to include "resume" and "collect" config in testing

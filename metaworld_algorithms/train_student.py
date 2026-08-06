@@ -1655,6 +1655,17 @@ class Run:
             
             print(f"\n\n========== Stage {stage_idx + 1} / {len(stages)} ==========")
             print(f"Tasks: {current_tasks}")
+            if getattr(self, "reset_aux_loss_each_stage", False):
+                stats = dict(self.central_model.stats)
+                stats["round_step"] = 0
+                stats["aux_loss_coef"] = float(
+                    getattr(self.central_algorithm_config, "aux_loss_coef", 0.1)
+                )
+                self.central_model = self.central_model.replace(stats=stats)
+                print(
+                    "\033[1;33m[Aux Loss] Reset round_step and aux coefficient "
+                    f"for stage {stage_idx + 1}.\033[0m"
+                )
             
             current_workers = [w for w in self.workers if w.task_id in current_tasks]
             

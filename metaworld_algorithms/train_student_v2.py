@@ -53,6 +53,11 @@ class Run(RunV1):
     # then samples each task's episodes uniformly from old replay + new replay.
     replay_buffer_replacement: str = "balanced_reservoir"
 
+    # Epoch-mode v3 runs can perform many more updates per stage than the
+    # original step-based setup. Resetting the aux schedule keeps router
+    # balance/specialization pressure active for every new task.
+    reset_aux_loss_each_stage: bool = True
+
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.distill_num_epochs <= 0:

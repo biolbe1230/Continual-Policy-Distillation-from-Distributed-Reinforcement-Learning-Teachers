@@ -190,6 +190,12 @@ class CPDConfig(AlgorithmConfig):
     router_replay_loss_coef: float = 0.0
     router_current_target_loss_coef: float = 0.0
     router_replay_experts_per_task: int = 2
+    router_full_balance_loss_coef: float = 0.0
+    router_task_specialization_loss_coef: float = 0.0
+    router_task_specialization_num_tasks: int = 0
+    aux_loss_coef: float = 0.1
+    aux_loss_min_coef: float = 0.002
+    aux_loss_decay_per_1000_steps: float = 0.05
     # TODO: other configs
 
 
@@ -980,7 +986,9 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             self.stats['dropout_key'] = jax.random.PRNGKey(42)
 
         if 'aux_loss_coef' not in self.stats:
-            self.stats['aux_loss_coef'] = 0.1
+            self.stats['aux_loss_coef'] = float(
+                getattr(self.CPD_config_copy, "aux_loss_coef", 0.1)
+            )
 
         if 'reg_loss_coef' not in self.stats:
             self.stats['reg_loss_coef'] = 0.00001
@@ -1074,9 +1082,116 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             task_router_loss = aux_info.get("task_router_loss", 0.0)
             expert_assign = aux_info.get("expert_assignments", None)
             expert_weight = aux_info.get("expert_weights", None)
-            aux_loss_coefficient = jnp.maximum(0.002, self.stats['aux_loss_coef'] - (jnp.array(self.stats.get('round_step', 0)) * 0.05 / 1000))
+            aux_loss_coefficient = jnp.maximum(
+                float(getattr(self.CPD_config_copy, "aux_loss_min_coef", 0.002)),
+                self.stats['aux_loss_coef']
+                - (
+                    jnp.array(self.stats.get('round_step', 0))
+                    * float(
+                        getattr(
+                            self.CPD_config_copy,
+                            "aux_loss_decay_per_1000_steps",
+                            0.05,
+                        )
+                    )
+                    / 1000
+                ),
+            )
             task_router_loss_term = self.task_router_loss_coef * task_router_loss
             router_probs = aux_info.get("router_probs", None)
+            router_full_balance_loss_coef = float(
+                getattr(self.CPD_config_copy, "router_full_balance_loss_coef", 0.0)
+            )
+            router_task_specialization_loss_coef = float(
+                getattr(
+                    self.CPD_config_copy,
+                    "router_task_specialization_loss_coef",
+                    0.0,
+                )
+            )
+
+            def router_prob_samples() -> Array | None:
+                if router_probs is None:
+                    return None
+                probs = jnp.asarray(router_probs, dtype=jnp.float32)
+                probs = jnp.mean(probs, axis=2)
+                return jnp.transpose(probs, (1, 0, 2))
+
+            def router_full_balance_loss() -> Array:
+                probs = router_prob_samples()
+                if probs is None:
+                    return jnp.asarray(0.0, dtype=jnp.float32)
+                weights = sample_weights.reshape((-1, 1, 1))
+                mean_probs = jnp.sum(probs * weights, axis=0) / jnp.maximum(
+                    jnp.sum(sample_weights),
+                    1e-8,
+                )
+                num_experts = probs.shape[-1]
+                uniform = jnp.full_like(mean_probs, 1.0 / num_experts)
+                return jnp.mean(jnp.sum((mean_probs - uniform) ** 2, axis=-1) * num_experts)
+
+            def router_task_specialization_loss() -> Array:
+                probs = router_prob_samples()
+                if probs is None or task_ids_batch is None:
+                    return jnp.asarray(0.0, dtype=jnp.float32)
+                num_tasks = int(
+                    getattr(
+                        self.CPD_config_copy,
+                        "router_task_specialization_num_tasks",
+                        0,
+                    )
+                )
+                if num_tasks <= 1:
+                    num_tasks = max(1, int(self.num_tasks))
+                if num_tasks <= 1:
+                    return jnp.asarray(0.0, dtype=jnp.float32)
+                safe_task_ids = jnp.clip(
+                    jnp.asarray(task_ids_batch, dtype=jnp.int32).reshape((-1,)),
+                    0,
+                    num_tasks - 1,
+                )
+                task_one_hot = jax.nn.one_hot(
+                    safe_task_ids,
+                    num_tasks,
+                    dtype=jnp.float32,
+                )
+                task_weights = task_one_hot * sample_weights[:, None]
+                task_counts = jnp.sum(task_weights, axis=0)
+                task_means = jnp.einsum("bt,ble->tle", task_weights, probs)
+                task_means = task_means / jnp.maximum(task_counts[:, None, None], 1e-8)
+                present = (task_counts > 0).astype(jnp.float32)
+                present_count = jnp.maximum(jnp.sum(present), 1.0)
+
+                eps = 1e-8
+                task_entropy = -jnp.sum(
+                    task_means * jnp.log(jnp.maximum(task_means, eps)),
+                    axis=-1,
+                )
+                task_entropy = (
+                    jnp.sum(task_entropy * present[:, None])
+                    / jnp.maximum(present_count * task_entropy.shape[-1], 1.0)
+                )
+                weights = sample_weights.reshape((-1, 1, 1))
+                global_probs = jnp.sum(probs * weights, axis=0) / jnp.maximum(
+                    jnp.sum(sample_weights),
+                    eps,
+                )
+                global_entropy = -jnp.sum(
+                    global_probs * jnp.log(jnp.maximum(global_probs, eps)),
+                    axis=-1,
+                )
+                global_entropy = jnp.mean(global_entropy)
+                return task_entropy - global_entropy
+
+            router_full_balance_loss_value = router_full_balance_loss()
+            router_task_specialization_loss_value = router_task_specialization_loss()
+            router_full_balance_loss_term = (
+                router_full_balance_loss_coef * router_full_balance_loss_value
+            )
+            router_task_specialization_loss_term = (
+                router_task_specialization_loss_coef
+                * router_task_specialization_loss_value
+            )
 
             def router_mask_ce_loss(
                 mask: Array,
@@ -1149,6 +1264,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     kl_loss
                     + aux_loss * aux_loss_coefficient
                     + task_router_loss_term
+                    + router_full_balance_loss_term
+                    + router_task_specialization_loss_term
                     + router_replay_loss_term
                     + router_current_target_loss_term
                 )
@@ -1157,6 +1274,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     "losses/distill_kl_loss": kl_loss, 
                     "losses/aux_loss": aux_loss * aux_loss_coefficient,
                     "losses/task_router_loss": task_router_loss_term,
+                    "losses/router_full_balance_loss": router_full_balance_loss_term,
+                    "losses/router_task_specialization_loss": router_task_specialization_loss_term,
                     "losses/router_replay_loss": router_replay_loss_term,
                     "losses/router_current_target_loss": router_current_target_loss_term,
                     "expert_assign": (expert_assign, expert_weight),
@@ -1170,6 +1289,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     mse_loss
                     + aux_loss_coefficient * aux_loss
                     + task_router_loss_term
+                    + router_full_balance_loss_term
+                    + router_task_specialization_loss_term
                     + router_replay_loss_term
                     + router_current_target_loss_term
                 )
@@ -1177,6 +1298,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     "losses/distill_mse_loss": loss, 
                     "losses/aux_loss": aux_loss * aux_loss_coefficient, 
                     "losses/task_router_loss": task_router_loss_term,
+                    "losses/router_full_balance_loss": router_full_balance_loss_term,
+                    "losses/router_task_specialization_loss": router_task_specialization_loss_term,
                     "losses/router_replay_loss": router_replay_loss_term,
                     "losses/router_current_target_loss": router_current_target_loss_term,
                     "expert_assign": (expert_assign, expert_weight)
@@ -1191,6 +1314,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     loss
                     + aux_loss_coefficient * aux_loss
                     + task_router_loss_term
+                    + router_full_balance_loss_term
+                    + router_task_specialization_loss_term
                     + router_replay_loss_term
                     + router_current_target_loss_term
                 )
@@ -1203,6 +1328,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     "losses/distill_mse_loss": tmp_loss,
                     "losses/aux_loss": aux_loss * aux_loss_coefficient,
                     "losses/task_router_loss": task_router_loss_term,
+                    "losses/router_full_balance_loss": router_full_balance_loss_term,
+                    "losses/router_task_specialization_loss": router_task_specialization_loss_term,
                     "losses/router_replay_loss": router_replay_loss_term,
                     "losses/router_current_target_loss": router_current_target_loss_term,
                     "expert_assign": (expert_assign, expert_weight),

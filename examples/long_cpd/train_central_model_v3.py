@@ -80,6 +80,19 @@ def main() -> None:
             router_replay_loss_coef=0.5,
             router_current_target_loss_coef=0.1,
             router_replay_experts_per_task=2,
+            # v3 的 epoch 训练每个 stage update 数更多；保持 aux loss 不随
+            # 跨 stage 的 round_step 提前衰减，避免 router 很早塌缩到少数专家。
+            aux_loss_coef=0.1,
+            aux_loss_min_coef=0.1,
+            aux_loss_decay_per_1000_steps=0.0,
+            # 原始 Switch aux loss 主要约束 top-k 后的 load/importance。
+            # 这里额外对 top-k 前的完整 router_probs 做全专家均衡，使未被
+            # 选中的专家也能获得梯度信号。
+            router_full_balance_loss_coef=0.01,
+            # 仅在 loss 统计中使用 task_id，不把 task_id 作为 policy 输入。
+            # 该项鼓励同一任务的 router 分布更集中、不同任务之间更分散。
+            router_task_specialization_loss_coef=0.02,
+            router_task_specialization_num_tasks=40,
         ),
         test_worker_config=WorkerPPOConfig(
             num_tasks=1,
@@ -114,9 +127,13 @@ def main() -> None:
         # current+replay 数据集完整训练 distill_num_epochs 轮。CPD 内部会
         # 按数据集大小和有效 global batch 自动计算 update 步数，并在每个
         # epoch 结束时记录 loss/吞吐/epoch 时间。
-        distill_batch_size=1024*16,
-        distill_num_epochs=800,
-        save_frequency=800 // 4,
+        # 1000 epochs with 100k current samples and batch=1024*10 gives
+        # about 10000 updates on stage 1, matching train_central_model_v1's
+        # initial optimization strength while still letting later stages grow
+        # with dataset size.
+        distill_batch_size=1024*12,
+        distill_num_epochs=1000,
+        save_frequency=1000 // 4,
         eval_num_episodes=20,
         eval_terminate_on_success=False,
         num_steps=500 * 200,
@@ -141,6 +158,7 @@ def main() -> None:
         router_gate_freeze_warmup_steps=1500,
         # freeze config
         disable_param_freeze=True,
+        reset_aux_loss_each_stage=True,
         plateau_threshold=0.0,
         plateau_patience=3,
         # resume config
