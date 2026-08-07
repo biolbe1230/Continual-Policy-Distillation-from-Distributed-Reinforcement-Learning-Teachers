@@ -76,17 +76,17 @@ def main() -> None:
             # Router replay loss 不需要显式 task-aware 输入；train_student_v2
             # 会在 episode 进入统一 replay buffer 前记录该任务当时最常用的
             # experts，后续 replay 样本倾向继续流经这些旧专家。
-            router_replay_loss_coef=0.5,
+            router_replay_loss_coef=0.1,
             router_replay_experts_per_task=2,
-            # 与 train_central_model_v3.py 保持一致：epoch 模式下不让
-            # router aux loss 因全局 round_step 跨 stage 过早衰减。
-            aux_loss_coef=0.1,
-            aux_loss_min_coef=0.1,
+            # 与 train_central_model_v3.py 保持一致：原始 Switch aux loss
+            # 只保留很弱的 load-balance 信号，避免压过模仿 MSE。
+            aux_loss_coef=1e-3,
+            aux_loss_min_coef=0.0,
             aux_loss_decay_per_1000_steps=0.0,
             # 对完整 router_probs 做全专家均衡，并使用 task_id-only-in-loss
             # 的任务分化项；task_id 不作为 policy 输入。
             router_full_balance_loss_coef=0.01,
-            router_task_specialization_loss_coef=0.02,
+            router_task_specialization_loss_coef=0.05,
             router_task_specialization_num_tasks=40,
         ),
         test_worker_config=WorkerPPOConfig(
@@ -150,6 +150,7 @@ def main() -> None:
         # freeze config
         disable_param_freeze=True,
         reset_aux_loss_each_stage=True,
+        first_stage_aux_loss_coef=0.0,
         plateau_threshold=0.0,
         plateau_patience=3,
         # NOTE: no need to include "resume" and "collect" config in testing

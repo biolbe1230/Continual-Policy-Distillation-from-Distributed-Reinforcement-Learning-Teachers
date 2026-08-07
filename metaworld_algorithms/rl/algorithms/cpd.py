@@ -1307,6 +1307,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 return loss, add_router_logs({
                     "losses/distill_kl_loss": kl_loss, 
                     "losses/aux_loss": aux_loss * aux_loss_coefficient,
+                    "losses/aux_loss_raw": aux_loss,
+                    "charts/aux_loss_coef": aux_loss_coefficient,
                 })
             elif self.distill_loss == "pureMSE":
                 student_means = center_dist.mode()
@@ -1325,6 +1327,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 return loss, add_router_logs({
                     "losses/distill_mse_loss": loss, 
                     "losses/aux_loss": aux_loss * aux_loss_coefficient, 
+                    "losses/aux_loss_raw": aux_loss,
+                    "charts/aux_loss_coef": aux_loss_coefficient,
                 })
             elif self.distill_loss == "MSE":
                 student_means = center_dist.mode()
@@ -1349,6 +1353,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 return loss, add_router_logs({
                     "losses/distill_mse_loss": tmp_loss,
                     "losses/aux_loss": aux_loss * aux_loss_coefficient,
+                    "losses/aux_loss_raw": aux_loss,
+                    "charts/aux_loss_coef": aux_loss_coefficient,
                 })
 
         # 获取 param_mask（在 JIT 外部）

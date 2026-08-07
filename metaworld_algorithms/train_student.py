@@ -239,6 +239,7 @@ class Run:
     plateau_threshold: float = 1e-5
     plateau_patience: int = 3
     disable_param_freeze: bool = False
+    first_stage_aux_loss_coef: float | None = None
     max_collect_devices: int = 1
     collect_workers_per_device: int = 1
 
@@ -1658,13 +1659,16 @@ class Run:
             if getattr(self, "reset_aux_loss_each_stage", False):
                 stats = dict(self.central_model.stats)
                 stats["round_step"] = 0
-                stats["aux_loss_coef"] = float(
+                aux_loss_coef = float(
                     getattr(self.central_algorithm_config, "aux_loss_coef", 0.1)
                 )
+                if stage_idx == 0 and self.first_stage_aux_loss_coef is not None:
+                    aux_loss_coef = float(self.first_stage_aux_loss_coef)
+                stats["aux_loss_coef"] = aux_loss_coef
                 self.central_model = self.central_model.replace(stats=stats)
                 print(
                     "\033[1;33m[Aux Loss] Reset round_step and aux coefficient "
-                    f"for stage {stage_idx + 1}.\033[0m"
+                    f"to {aux_loss_coef:g} for stage {stage_idx + 1}.\033[0m"
                 )
             
             current_workers = [w for w in self.workers if w.task_id in current_tasks]

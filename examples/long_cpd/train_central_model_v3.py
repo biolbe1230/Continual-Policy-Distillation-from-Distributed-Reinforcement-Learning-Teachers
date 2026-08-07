@@ -37,6 +37,7 @@ class Args:
     resume_load_cka_state: bool = True
     max_collect_devices: int = 4
     collect_workers_per_device: int = 25
+    train: bool = False
 
 
 def main() -> None:
@@ -80,11 +81,12 @@ def main() -> None:
             # experts，后续 replay 样本倾向继续流经这些旧专家。
             router_replay_loss_coef=0.1,
             router_replay_experts_per_task=2,
-            # v3 的 epoch 训练每个 stage update 数更多；保持 aux loss 不随
-            # 跨 stage 的 round_step 提前衰减，避免 router 很早塌缩到少数专家。
-            aux_loss_coef=0.2,
-            aux_loss_min_coef=0.01,
-            aux_loss_decay_per_1000_steps=0.01,
+            # 原始 Switch aux loss 的数值远大于 MSE，过强时会主导优化；
+            # v3 只保留很弱的 load-balance 信号，主要依赖下面两个 router
+            # regularizer 来做专家均衡和任务分化。
+            aux_loss_coef=1e-3,
+            aux_loss_min_coef=0.0,
+            aux_loss_decay_per_1000_steps=0.0,
             # 原始 Switch aux loss 主要约束 top-k 后的 load/importance。
             # 这里额外对 top-k 前的完整 router_probs 做全专家均衡，使未被
             # 选中的专家也能获得梯度信号。
@@ -145,7 +147,7 @@ def main() -> None:
         # 最高占比为 replay_threshold。0.5 表示 current 数据至少占 50%。
         use_replay=True,
         replay_ratio=0.05,
-        replay_threshold=0.6,
+        replay_threshold=0.5,
         replay_buffer_capacity_episodes=None, # None 表示按当前 stage 大小和 threshold 自动推断容量
         replay_buffer_replacement="balanced_reservoir", # 按任务均衡配额后在各任务内随机保留 episode
         # expansion config
@@ -159,6 +161,7 @@ def main() -> None:
         # freeze config
         disable_param_freeze=True,
         reset_aux_loss_each_stage=True,
+        first_stage_aux_loss_coef=0.0,
         plateau_threshold=0.0,
         plateau_patience=3,
         # resume config
@@ -176,7 +179,14 @@ def main() -> None:
             resume="allow",
         )
 
-    run.start()
+    if not args.train:
+        run.test(
+            num_episodes=20,
+            poll_interval=30,
+            wait_for_training=True,
+        )
+    else:
+        run.start()
 
 
 if __name__ == "__main__":
