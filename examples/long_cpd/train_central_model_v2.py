@@ -37,6 +37,7 @@ class Args:
     resume_load_cka_state: bool = True
     max_collect_devices: int = 4
     collect_workers_per_device: int = 16
+    train: bool = False
 
 
 def main() -> None:
@@ -139,7 +140,14 @@ def main() -> None:
             resume="allow",
         )
 
-    run.start()
+    if not args.train:
+        run.test(
+            num_episodes=20,
+            poll_interval=30,
+            wait_for_training=True,
+        )
+    else:
+        run.start()
 
 
 if __name__ == "__main__":
