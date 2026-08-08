@@ -77,7 +77,12 @@ class SwitchGate(nn.Module):
     def setup(self):
         self.fc = nn.Dense(self.num_experts)
 
-    def __call__(self, x: jax.Array, use_aux_loss=False):
+    def __call__(
+        self,
+        x: jax.Array,
+        use_aux_loss=False,
+        sample_weights: jax.Array | None = None,
+    ):
         # Compute gate scores for each expert
         x = self.fc(x)
 
@@ -102,27 +107,57 @@ class SwitchGate(nn.Module):
 
         if use_aux_loss:
             # jax.debug.print("here")
-            aux_loss = self._compute_aux_loss(x, masked_gate_scores, top_k_indices)
+            aux_loss = self._compute_aux_loss(
+                x,
+                masked_gate_scores,
+                top_k_indices,
+                sample_weights=sample_weights,
+            )
             return dispatch_probs, aux_loss, top_k_indices, router_probs
 
         return dispatch_probs, None, top_k_indices, router_probs
 
 
-    def _compute_aux_loss(self, gate_logits, masked_gate_scores, top_k_indices):
+    def _compute_aux_loss(
+        self,
+        gate_logits,
+        masked_gate_scores,
+        top_k_indices,
+        sample_weights: jax.Array | None = None,
+    ):
         # print("compute_aux_loss",gate_logits.shape)
         B, L, E = gate_logits.shape
         topk = top_k_indices.shape[-1]
         
         gate_logits = gate_logits.reshape(B * L, E)
         masked_gate_scores = masked_gate_scores.reshape(B * L, E)
-        top_k_indices = top_k_indices.reshape(B * L * topk)
+        top_k_indices = top_k_indices.reshape(B * L, topk)
+
+        if sample_weights is None:
+            token_weights = jnp.ones((B, L), dtype=masked_gate_scores.dtype)
+        else:
+            token_weights = jnp.asarray(sample_weights, dtype=masked_gate_scores.dtype)
+            token_weights = token_weights.reshape((B,))
+            token_weights = jnp.broadcast_to(token_weights[:, None], (B, L))
+        token_weights = token_weights.reshape(B * L)
 
         
         # 计算每个专家接收到的 token 数量的分布 (Load)
-        tokens_per_expert = jnp.bincount(top_k_indices, length=self.num_experts)
+        topk_mask = jax.nn.one_hot(
+            top_k_indices,
+            self.num_experts,
+            dtype=masked_gate_scores.dtype,
+        )
+        tokens_per_expert = jnp.sum(
+            topk_mask * token_weights[:, None, None],
+            axis=(0, 1),
+        )
         
         # 计算每个专家接收到的门控权重之和的分布 (Importance)
-        importance_per_expert = jnp.sum(masked_gate_scores, axis=0)
+        importance_per_expert = jnp.sum(
+            masked_gate_scores * token_weights[:, None],
+            axis=0,
+        )
         
         load_loss = jnp.var(tokens_per_expert.astype(jnp.float32)) / (jnp.mean(tokens_per_expert.astype(jnp.float32))**2 + 1e-6)
             
@@ -168,7 +203,13 @@ class SwitchMoE(nn.Module):
             capacity_factor=self.capacity_factor
         )
     
-    def __call__(self, x: jax.Array, use_aux_loss: bool = False, deterministic: bool = True):
+    def __call__(
+        self,
+        x: jax.Array,
+        use_aux_loss: bool = False,
+        deterministic: bool = True,
+        sample_weights: jax.Array | None = None,
+    ):
         """
         Forward pass of the SwitchMoE module.
         """
@@ -177,6 +218,7 @@ class SwitchMoE(nn.Module):
         gate_scores, loss, top_k_indices, router_probs = self.gate(
             x,
             use_aux_loss=use_aux_loss,
+            sample_weights=sample_weights,
         ) # (batch_size, seq_len, num_experts)
         
         # Get all expert outputs
@@ -233,7 +275,13 @@ class SwitchTransformerBlock(nn.Module):
         self.norm1 = nn.LayerNorm()
         self.norm2 = nn.LayerNorm()
 
-    def __call__(self, x: jax.Array, deterministic: bool = True, use_aux_loss: bool = False):
+    def __call__(
+        self,
+        x: jax.Array,
+        deterministic: bool = True,
+        use_aux_loss: bool = False,
+        sample_weights: jax.Array | None = None,
+    ):
         # print("deterministic:", deterministic)
         normed_x = self.norm1(x)
         if self.config.causal:
@@ -251,6 +299,7 @@ class SwitchTransformerBlock(nn.Module):
             normed_x,
             use_aux_loss=use_aux_loss,
             deterministic=deterministic,
+            sample_weights=sample_weights,
         )
         
         # Residual connection

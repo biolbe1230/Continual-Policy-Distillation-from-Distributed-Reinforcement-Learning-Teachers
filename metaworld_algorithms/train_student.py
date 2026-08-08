@@ -239,7 +239,6 @@ class Run:
     plateau_threshold: float = 1e-5
     plateau_patience: int = 3
     disable_param_freeze: bool = False
-    first_stage_aux_loss_coef: float | None = None
     max_collect_devices: int = 1
     collect_workers_per_device: int = 1
 
@@ -1662,8 +1661,6 @@ class Run:
                 aux_loss_coef = float(
                     getattr(self.central_algorithm_config, "aux_loss_coef", 0.1)
                 )
-                if stage_idx == 0 and self.first_stage_aux_loss_coef is not None:
-                    aux_loss_coef = float(self.first_stage_aux_loss_coef)
                 stats["aux_loss_coef"] = aux_loss_coef
                 self.central_model = self.central_model.replace(stats=stats)
                 print(

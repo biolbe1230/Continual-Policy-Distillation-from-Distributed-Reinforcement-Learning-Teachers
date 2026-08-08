@@ -150,7 +150,6 @@ def main() -> None:
         # freeze config
         disable_param_freeze=True,
         reset_aux_loss_each_stage=True,
-        first_stage_aux_loss_coef=0.0,
         plateau_threshold=0.0,
         plateau_patience=3,
         # NOTE: no need to include "resume" and "collect" config in testing

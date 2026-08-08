@@ -599,7 +599,12 @@ class SeqTransformerPolicy(nn.Module):
         # self.dropout = nn.Dropout(rate=0.1)
 
     @nn.compact
-    def __call__(self, x: jax.Array, deterministic: bool = True) -> Tuple[distrax.Distribution, jax.Array]:
+    def __call__(
+        self,
+        x: jax.Array,
+        deterministic: bool = True,
+        sample_weights: jax.Array | None = None,
+    ) -> Tuple[distrax.Distribution, jax.Array]:
 
         """
         x: shape (batch, obs_dim) or (batch, seq_len, obs_dim)
@@ -627,6 +632,7 @@ class SeqTransformerPolicy(nn.Module):
                 x,
                 use_aux_loss=self.config.network_config.use_aux_loss,
                 deterministic=deterministic,
+                sample_weights=sample_weights,
             )
             if len(layer_output) == 2:
                 x, layer_aux = layer_output
