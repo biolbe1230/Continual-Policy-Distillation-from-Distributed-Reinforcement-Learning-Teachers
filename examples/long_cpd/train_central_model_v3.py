@@ -82,7 +82,7 @@ def main() -> None:
             # regularizer 来做专家均衡和任务分化。
             aux_loss_coef=0.01,
             aux_loss_min_coef=0.0,
-            aux_loss_decay_per_1000_steps=1e-3,
+            aux_loss_decay_per_1000_steps=2e-3,
             # 原始 Switch aux loss 主要约束 top-k 后的 load/importance。
             # 这里额外对 top-k 前的完整 router_probs 做全专家均衡，使未被
             # 选中的专家也能获得梯度信号。
@@ -145,7 +145,7 @@ def main() -> None:
         replay_ratio=0.05,
         replay_threshold=0.5,
         replay_buffer_capacity_episodes=None, # None 表示按当前 stage 大小和 threshold 自动推断容量
-        replay_buffer_replacement="balanced_k_center", # 按任务均衡配额后在各任务内保留轨迹 coreset
+        replay_buffer_replacement="dpp",  # ["random", "sequence", "balanced_reservoir", "dpp", "balanced_k_center"]
         # expansion config
         use_expand=False,
         num_experts_to_add=1,
