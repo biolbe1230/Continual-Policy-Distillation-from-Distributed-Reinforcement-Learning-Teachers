@@ -72,10 +72,6 @@ def main() -> None:
             hidden_size=256,
             use_tanh=False,
             moe_vis=True,
-            # CPD+ER 的关键保护项：replay 样本上的梯度作为旧知识方向，
-            # 当前样本梯度若与其冲突则做正交投影，降低灾难性遗忘。
-            orthogonal_grad_projection=True,
-            orthogonal_grad_projection_scope="moe",
             # Router replay loss 不需要显式 task-aware 输入；train_student_v2
             # 会在 episode 进入统一 replay buffer 前记录该任务当时最常用的
             # experts，后续 replay 样本倾向继续流经这些旧专家。
@@ -84,16 +80,16 @@ def main() -> None:
             # 原始 Switch aux loss 的数值远大于 MSE，过强时会主导优化；
             # v3 只保留很弱的 load-balance 信号，主要依赖下面两个 router
             # regularizer 来做专家均衡和任务分化。
-            aux_loss_coef=1e-3,
+            aux_loss_coef=0.01,
             aux_loss_min_coef=0.0,
-            aux_loss_decay_per_1000_steps=0.0,
+            aux_loss_decay_per_1000_steps=1e-3,
             # 原始 Switch aux loss 主要约束 top-k 后的 load/importance。
             # 这里额外对 top-k 前的完整 router_probs 做全专家均衡，使未被
             # 选中的专家也能获得梯度信号。
             router_full_balance_loss_coef=0.01,
             # 仅在 loss 统计中使用 task_id，不把 task_id 作为 policy 输入。
             # 该项鼓励同一任务的 router 分布更集中、不同任务之间更分散。
-            router_task_specialization_loss_coef=0.05,
+            router_task_specialization_loss_coef=0.1,
             router_task_specialization_num_tasks=40,
         ),
         test_worker_config=WorkerPPOConfig(
@@ -149,7 +145,7 @@ def main() -> None:
         replay_ratio=0.05,
         replay_threshold=0.5,
         replay_buffer_capacity_episodes=None, # None 表示按当前 stage 大小和 threshold 自动推断容量
-        replay_buffer_replacement="balanced_reservoir", # 按任务均衡配额后在各任务内随机保留 episode
+        replay_buffer_replacement="balanced_k_center", # 按任务均衡配额后在各任务内保留轨迹 coreset
         # expansion config
         use_expand=False,
         num_experts_to_add=1,
@@ -161,7 +157,6 @@ def main() -> None:
         # freeze config
         disable_param_freeze=True,
         reset_aux_loss_each_stage=True,
-        first_stage_aux_loss_coef=0.0,
         plateau_threshold=0.0,
         plateau_patience=3,
         # resume config

@@ -49,8 +49,10 @@ class Run(RunV1):
     replay_buffer_capacity_episodes: Optional[int] = None
 
     # Replacement policy after the fixed-capacity buffer is full:
-    # "balanced_reservoir" first gives every stored task an equal episode budget,
-    # then samples each task's episodes uniformly from old replay + new replay.
+    # "balanced_reservoir" gives every stored task an equal episode budget, then
+    # samples each task uniformly. "dpp" is a global diversity baseline.
+    # "balanced_k_center" keeps the same task budget but uses trajectory coreset
+    # selection inside each task.
     replay_buffer_replacement: str = "balanced_reservoir"
 
     # Epoch-mode v3 runs can perform many more updates per stage than the
@@ -71,9 +73,11 @@ class Run(RunV1):
                 f"mapping legacy value '{replacement}' to 'balanced_reservoir'."
             )
             replacement = "balanced_reservoir"
-        if replacement != "balanced_reservoir":
+        valid_replacements = {"balanced_reservoir", "dpp", "balanced_k_center"}
+        if replacement not in valid_replacements:
             raise ValueError(
-                "replay_buffer_replacement must be 'balanced_reservoir'."
+                "replay_buffer_replacement must be one of "
+                f"{sorted(valid_replacements)}."
             )
         object.__setattr__(self, "replay_buffer_replacement", replacement)
         self._resolved_replay_capacity_episodes = self.replay_buffer_capacity_episodes
@@ -346,6 +350,258 @@ class Run(RunV1):
         return np.sort(np.asarray(selected[:capacity], dtype=np.int64))
 
     @staticmethod
+    def _trajectory_features(dataset: dict[str, Array]) -> np.ndarray:
+        observations = np.asarray(
+            jax.device_get(dataset["observations"]),
+            dtype=np.float32,
+        )
+        if observations.ndim < 3:
+            observations = observations.reshape((observations.shape[0], 1, -1))
+        else:
+            observations = observations.reshape(
+                (observations.shape[0], observations.shape[1], -1)
+            )
+
+        actions = None
+        for key in ("action_means", "actions"):
+            if key in dataset:
+                actions = np.asarray(jax.device_get(dataset[key]), dtype=np.float32)
+                break
+        if actions is None:
+            actions = np.zeros((*observations.shape[:2], 0), dtype=np.float32)
+        elif actions.ndim < 3:
+            actions = actions.reshape((actions.shape[0], 1, -1))
+        else:
+            actions = actions.reshape((actions.shape[0], actions.shape[1], -1))
+        if actions.shape[:2] != observations.shape[:2]:
+            actions = np.zeros((*observations.shape[:2], 0), dtype=np.float32)
+
+        segment_count = min(4, int(observations.shape[1]))
+        obs_segments = np.array_split(observations, segment_count, axis=1)
+        action_segments = np.array_split(actions, segment_count, axis=1)
+        parts = []
+        for obs_segment, action_segment in zip(obs_segments, action_segments):
+            parts.append(np.mean(obs_segment, axis=1))
+            if action_segment.shape[-1] > 0:
+                parts.append(np.mean(action_segment, axis=1))
+
+        features = np.concatenate(parts, axis=1) if parts else observations[:, 0]
+        features = np.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+        mean = np.mean(features, axis=0, keepdims=True)
+        std = np.std(features, axis=0, keepdims=True)
+        features = (features - mean) / np.where(std < 1e-6, 1.0, std)
+        norm = np.linalg.norm(features, axis=1, keepdims=True)
+        return (features / np.maximum(norm, 1e-8)).astype(np.float32)
+
+    @staticmethod
+    def _greedy_k_center_indices(features: np.ndarray, k: int) -> np.ndarray:
+        total = int(features.shape[0])
+        k = min(max(0, int(k)), total)
+        if k <= 0:
+            return np.asarray([], dtype=np.int64)
+        if k >= total:
+            return np.arange(total, dtype=np.int64)
+
+        centroid = np.mean(features, axis=0, keepdims=True)
+        first = int(np.argmin(np.sum(np.square(features - centroid), axis=1)))
+        selected = [first]
+        min_distances = np.sum(np.square(features - features[first]), axis=1)
+        min_distances[first] = -np.inf
+
+        while len(selected) < k:
+            next_index = int(np.argmax(min_distances))
+            selected.append(next_index)
+            candidate_distances = np.sum(
+                np.square(features - features[next_index]),
+                axis=1,
+            )
+            min_distances = np.minimum(min_distances, candidate_distances)
+            min_distances[selected] = -np.inf
+        return np.asarray(selected, dtype=np.int64)
+
+    @staticmethod
+    def _greedy_dpp_indices(features: np.ndarray, k: int) -> np.ndarray:
+        total = int(features.shape[0])
+        k = min(max(0, int(k)), total)
+        if k <= 0:
+            return np.asarray([], dtype=np.int64)
+        if k >= total:
+            return np.arange(total, dtype=np.int64)
+
+        kernel = np.matmul(features, features.T).astype(np.float64)
+        kernel += np.eye(total, dtype=np.float64) * 1e-6
+        cis = np.zeros((k, total), dtype=np.float64)
+        di2 = np.maximum(np.diag(kernel).copy(), 1e-12)
+        selected: list[int] = []
+        selected_mask = np.zeros((total,), dtype=bool)
+
+        for item in range(k):
+            scores = np.where(selected_mask, -np.inf, di2)
+            selected_item = int(np.argmax(scores))
+            if not np.isfinite(scores[selected_item]):
+                break
+            selected.append(selected_item)
+            selected_mask[selected_item] = True
+            if item == k - 1:
+                break
+            denom = np.sqrt(max(di2[selected_item], 1e-12))
+            remaining = np.flatnonzero(~selected_mask)
+            if remaining.size == 0:
+                break
+            projection = np.matmul(cis[:item, selected_item], cis[:item, remaining])
+            cis[item, remaining] = (
+                kernel[selected_item, remaining] - projection
+            ) / denom
+            di2[remaining] = np.maximum(
+                di2[remaining] - np.square(cis[item, remaining]),
+                1e-12,
+            )
+            di2[selected_item] = -np.inf
+
+        return np.asarray(selected, dtype=np.int64)
+
+    def _select_stage_replay_indices(
+        self,
+        dataset: dict[str, Array],
+        replay_size: int,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        total = int(np.asarray(jax.device_get(dataset["observations"])).shape[0])
+        replay_size = min(max(0, int(replay_size)), total)
+        if replay_size <= 0:
+            return np.asarray([], dtype=np.int64)
+        if replay_size >= total:
+            return np.arange(total, dtype=np.int64)
+
+        replacement = str(self.replay_buffer_replacement).lower()
+        if replacement == "dpp":
+            indices = self._greedy_dpp_indices(
+                self._trajectory_features(dataset),
+                replay_size,
+            )
+        elif replacement == "balanced_k_center":
+            indices = self._greedy_k_center_indices(
+                self._trajectory_features(dataset),
+                replay_size,
+            )
+        else:
+            indices = rng.choice(total, size=replay_size, replace=False)
+        return np.sort(np.asarray(indices, dtype=np.int64))
+
+    def _build_replay_dataset(
+        self,
+        dataset: dict[str, Array],
+        replay_ratio: float,
+        seed: int,
+    ) -> dict[str, Array]:
+        if not 0.0 < replay_ratio <= 1.0:
+            raise ValueError("replay_ratio must be in (0, 1]")
+
+        observations = dataset["observations"]
+        total_size = int(observations.shape[0])
+        replay_size = max(1, int(np.ceil(total_size * replay_ratio)))
+        rng = np.random.default_rng(seed)
+        indices = self._select_stage_replay_indices(dataset, replay_size, rng)
+        return {
+            key: value[indices]
+            for key, value in dataset.items()
+            if key != "is_replay"
+        }
+
+    def _balanced_diversity_indices(
+        self,
+        dataset: dict[str, Array],
+        task_ids: np.ndarray,
+        capacity: int,
+        method: str,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        task_ids = np.asarray(task_ids, dtype=np.int32).reshape((-1,))
+        total = int(task_ids.shape[0])
+        capacity = min(max(0, int(capacity)), total)
+        if capacity <= 0:
+            return np.asarray([], dtype=np.int64)
+
+        features = self._trajectory_features(dataset)
+        unique_tasks = np.unique(task_ids)
+        if capacity < len(unique_tasks):
+            selected_tasks = rng.choice(unique_tasks, size=capacity, replace=False)
+            selected = []
+            for task_id in selected_tasks:
+                candidates = np.flatnonzero(task_ids == task_id)
+                local = (
+                    self._greedy_dpp_indices(features[candidates], 1)
+                    if method == "dpp"
+                    else self._greedy_k_center_indices(features[candidates], 1)
+                )
+                selected.append(int(candidates[int(local[0])]))
+            return np.sort(np.asarray(selected, dtype=np.int64))
+
+        shuffled_tasks = np.array(unique_tasks, copy=True)
+        rng.shuffle(shuffled_tasks)
+        base_quota = capacity // len(shuffled_tasks)
+        remainder = capacity % len(shuffled_tasks)
+        selected: list[int] = []
+        selected_mask = np.zeros((total,), dtype=bool)
+
+        for idx, task_id in enumerate(shuffled_tasks):
+            candidates = np.flatnonzero(task_ids == task_id)
+            quota = min(
+                int(base_quota + (idx < remainder)),
+                int(candidates.shape[0]),
+            )
+            if quota <= 0:
+                continue
+            local_features = features[candidates]
+            local = (
+                self._greedy_dpp_indices(local_features, quota)
+                if method == "dpp"
+                else self._greedy_k_center_indices(local_features, quota)
+            )
+            chosen = candidates[local]
+            selected.extend(int(index) for index in chosen)
+            selected_mask[chosen] = True
+
+        leftover = capacity - len(selected)
+        if leftover > 0:
+            remaining = np.flatnonzero(~selected_mask)
+            if remaining.size:
+                local = (
+                    self._greedy_dpp_indices(features[remaining], leftover)
+                    if method == "dpp"
+                    else self._greedy_k_center_indices(features[remaining], leftover)
+                )
+                selected.extend(int(index) for index in remaining[local])
+
+        return np.sort(np.asarray(selected[:capacity], dtype=np.int64))
+
+    def _fixed_capacity_replay_indices(
+        self,
+        merged: dict[str, Array],
+        capacity: int,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        replacement = str(self.replay_buffer_replacement).lower()
+        if replacement == "dpp":
+            return np.sort(
+                self._greedy_dpp_indices(
+                    self._trajectory_features(merged),
+                    capacity,
+                )
+            )
+
+        task_ids = self._episode_task_ids(merged)
+        if replacement == "balanced_k_center":
+            return self._balanced_diversity_indices(
+                merged,
+                task_ids,
+                capacity,
+                method="k_center",
+                rng=rng,
+            )
+        return self._balanced_reservoir_indices(task_ids, capacity, rng)
+
+    @staticmethod
     def _task_episode_counts(task_ids: np.ndarray) -> dict[str, int]:
         unique, counts = np.unique(
             np.asarray(task_ids, dtype=np.int32).reshape((-1,)),
@@ -400,9 +656,8 @@ class Run(RunV1):
             rng = np.random.default_rng(
                 self.seed + int(self.central_model.stats.get("step", 0))
             )
-            task_ids = self._episode_task_ids(merged)
-            keep_indices = self._balanced_reservoir_indices(
-                task_ids,
+            keep_indices = self._fixed_capacity_replay_indices(
+                merged,
                 capacity,
                 rng,
             )

@@ -71,8 +71,6 @@ def main() -> None:
             hidden_size=256,
             use_tanh = False,
             moe_vis = True,
-            orthogonal_grad_projection=True,
-            orthogonal_grad_projection_scope="moe",
             router_replay_loss_coef=0.5,
             router_current_target_loss_coef=0.1,
             router_replay_experts_per_task=2,

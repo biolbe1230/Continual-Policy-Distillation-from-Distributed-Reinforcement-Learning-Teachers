@@ -12,7 +12,7 @@ exec 2>&1
 #     --run_name "CKACPD_mt40_2" \
 
 CUDA_VISIBLE_DEVICES=0,1 SLCPD_EVAL_WORKERS_PER_DEVICE=10 PYTHONWARNINGS="ignore::UserWarning" \
-python examples/long_cpd/test_central_model_v3.py \
+python examples/long_cpd/train_central_model_v3.py \
     --wandb_project cpd_metaworld \
     --wandb_entity CPD-VLA \
     --seed 42 \

@@ -184,7 +184,7 @@ class CPDConfig(AlgorithmConfig):
     use_trac: bool = False
     use_task_id: bool = False
     task_router_loss_coef: float = 1.0
-    orthogonal_grad_projection: bool = False
+    orthogonal_grad_projection: bool = True
     orthogonal_grad_projection_scope: Literal["moe", "gate", "all"] = "moe"
     orthogonal_grad_projection_eps: float = 1e-8
     router_replay_loss_coef: float = 0.0
@@ -1074,6 +1074,14 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     obs_batch,
                     task_ids=task_ids_batch,
                     deterministic=True,
+                    rngs=rngs,
+                )
+            elif self.policy_kind == "SeqTransformerPolicy":
+                center_dist, aux_info = distill_policy_state.apply_fn(
+                    center_params,
+                    obs_batch,
+                    deterministic=True,
+                    sample_weights=sample_weights,
                     rngs=rngs,
                 )
             else:
