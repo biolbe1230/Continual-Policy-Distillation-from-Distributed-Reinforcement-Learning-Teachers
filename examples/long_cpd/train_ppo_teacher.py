@@ -36,7 +36,7 @@ def main() -> None:
         env_name = "push-v3"
 
     run = Run(
-        run_name=f"gsde_ppo_teachers_{env_name}",
+        run_name=f"ppo_teachers_{env_name}",
         seed=args.seed,
         data_dir=args.data_dir,
         env=MetaworldConfig(
@@ -51,7 +51,7 @@ def main() -> None:
         #     terminate_on_success=False,
         #     use_one_hot=False,
         # ),
-        algorithm=GsdePPOConfig(
+        algorithm=PPOConfig(
             num_tasks=1,
             gamma=0.99,
             policy_config=ContinuousActionPolicyConfig(

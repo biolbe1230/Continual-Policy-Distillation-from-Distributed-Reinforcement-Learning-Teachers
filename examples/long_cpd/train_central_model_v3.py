@@ -145,7 +145,7 @@ def main() -> None:
         replay_ratio=0.05,
         replay_threshold=0.5,
         replay_buffer_capacity_episodes=None, # None 表示按当前 stage 大小和 threshold 自动推断容量
-        replay_buffer_replacement="balanced_k_center",  # ["random", "sequence", "balanced_reservoir", "dpp", "balanced_k_center"]
+        replay_buffer_replacement="balanced_reservoir",  # ["random", "sequence", "balanced_reservoir", "dpp", "balanced_k_center"]
         # expansion config
         use_expand=False,
         num_experts_to_add=1,
