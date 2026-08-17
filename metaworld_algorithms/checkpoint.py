@@ -1,6 +1,7 @@
 # pyright: reportCallIssue=false, reportAttributeAccessIssue=false
 import random
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING, TypedDict
+from typing_extensions import NotRequired
 
 import numpy as np
 import orbax.checkpoint as ocp

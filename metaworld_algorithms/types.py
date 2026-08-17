@@ -13,10 +13,10 @@ Observation = Float[np.ndarray, "... obs_dim"]
 RNNState = Float[np.ndarray, "... rnn_state_dim"]
 LayerActivations = Float[Array, "batch_size layer_dim"]
 
-type LogDict = dict[str, float | Float[Array, ""] | Histogram]
-type AuxPolicyOutputs = dict[str, npt.NDArray]
-type LayerActivationsDict = dict[str, Float[Array, "batch_size layer_dim"]]
-type Intermediates = dict[str, tuple[LayerActivations, ...] | "Intermediates"]
+LogDict = dict[str, float | Float[Array, ""] | Histogram]
+AuxPolicyOutputs = dict[str, npt.NDArray]
+LayerActivationsDict = dict[str, Float[Array, "batch_size layer_dim"]]
+Intermediates = dict[str, Any]
 
 
 class ReplayBufferSamples(NamedTuple):
@@ -119,8 +119,8 @@ class ReplayBufferCheckpoint(TypedDict):
     rng_state: Any
 
 
-type GymVectorEnv = gym.vector.AsyncVectorEnv | gym.vector.SyncVectorEnv
-type EnvCheckpoint = list[tuple[str, dict[str, Any]]]
+GymVectorEnv = gym.vector.AsyncVectorEnv | gym.vector.SyncVectorEnv
+EnvCheckpoint = list[tuple[str, dict[str, Any]]]
 
 METAWORLD_ENV_NAMES = [
     "assembly-peg-v3",

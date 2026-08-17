@@ -12,7 +12,9 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
-from typing import Literal, Self, override
+from typing import Literal
+from typing_extensions import Self
+from typing_extensions import override
 import time
 
 import distrax

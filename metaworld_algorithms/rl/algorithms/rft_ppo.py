@@ -1,7 +1,8 @@
 from dataclasses import dataclass
 from functools import partial
 import time
-from typing import Callable, Literal, Self
+from typing import Callable, Literal
+from typing_extensions import Self
 
 import chex
 import distrax

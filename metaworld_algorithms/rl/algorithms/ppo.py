@@ -1,5 +1,7 @@
 from dataclasses import dataclass
-from typing import Literal, Self, override
+from typing import Literal
+from typing_extensions import Self
+from typing_extensions import override
 from functools import partial
 
 import chex
@@ -251,6 +253,7 @@ class PPO(OnPolicyAlgorithm[PPOConfig]):
     ) -> tuple[PyTree[Array], PyTree[Array] | None, PRNGKeyArray]:
         key, permutation_key = jax.random.split(key)
         rollout_size = data.observations.shape[0] * data.observations.shape[1]
+        batch_size = min(batch_size, rollout_size)
 
         indices = jax.random.choice(permutation_key, rollout_size, shape=(batch_size,), replace=False)
         flattened_data = jax.tree.map(

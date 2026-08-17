@@ -2,7 +2,8 @@
 
 import dataclasses
 from functools import partial
-from typing import Self, override
+from typing_extensions import Self
+from typing_extensions import override
 
 import distrax
 import flax.linen as nn

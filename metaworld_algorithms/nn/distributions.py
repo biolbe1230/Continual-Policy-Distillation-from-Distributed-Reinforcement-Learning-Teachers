@@ -1,6 +1,7 @@
 import distrax
 
-from typing import Sequence, override
+from typing import Sequence
+from typing_extensions import override
 
 from distrax._src.distributions.distribution import EventT, IntLike, PRNGKey
 import jax

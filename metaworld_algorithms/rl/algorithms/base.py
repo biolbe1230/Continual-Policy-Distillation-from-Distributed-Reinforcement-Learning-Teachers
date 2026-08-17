@@ -1,7 +1,11 @@
 import abc
+import os
+import shutil
 import time
 from collections import deque
-from typing import Deque, Generic, Self, TypeVar, override
+from typing import Deque, Generic, TypeVar
+from typing_extensions import Self
+from typing_extensions import override
 
 import numpy as np
 import numpy.typing as npt
@@ -733,10 +737,12 @@ class OnPolicyAlgorithm(
         env_config: EnvConfig,
         training_config: OnPolicyTrainingConfig,
         seed: int | None = None,
+        *,
+        num_envs: int | None = None,
     ) -> MultiTaskRolloutBuffer:
         return MultiTaskRolloutBuffer(
             training_config.rollout_steps,
-            self.num_tasks,
+            int(num_envs) if num_envs is not None else self.num_tasks,
             env_config.observation_space,
             env_config.action_space,
             seed=seed,
@@ -769,10 +775,26 @@ class OnPolicyAlgorithm(
             start_step = checkpoint_metadata["step"]
             episodes_ended = checkpoint_metadata["episodes_ended"]
 
-        rollout_buffer = self.spawn_rollout_buffer(env_config, config, seed)
+        next_evaluation_episode = None
+        if config.evaluation_frequency > 0:
+            next_evaluation_episode = (
+                (episodes_ended // config.evaluation_frequency) + 1
+            ) * config.evaluation_frequency
+
+        rollout_buffer = self.spawn_rollout_buffer(
+            env_config,
+            config,
+            seed,
+            num_envs=envs.num_envs,
+        )
         wandb_logdict: tuple[LogDict, int] = ()
 
         start_time = time.time()
+        progress_interval = max(
+            1,
+            int(os.environ.get("SLCPD_PROGRESS_INTERVAL_STEPS", "1000")),
+        )
+        next_progress_step = 0
 
         for global_step in range(start_step, config.total_steps // envs.num_envs):
             total_steps = global_step * envs.num_envs
@@ -811,9 +833,6 @@ class OnPolicyAlgorithm(
                     episodes_ended += 1
 
             if global_step % 500 == 0 and global_episodic_return:
-                # print(
-                #     f"global_step={total_steps}, mean_episodic_return={np.mean(list(global_episodic_return))}"
-                # )
                 if track:
                     log(
                         {
@@ -831,11 +850,33 @@ class OnPolicyAlgorithm(
             if global_step % 1_000 == 0:
                 sps_steps = (global_step - start_step) * envs.num_envs
                 sps = int(sps_steps / (time.time() - start_time))
-                # print("SPS:", sps)
 
                 if track:
                     log({"charts/SPS": sps}, step=total_steps)
                     # wandb_logdict += ({"charts/SPS": sps}, total_steps)
+
+            if total_steps >= next_progress_step:
+                elapsed = max(1e-6, time.time() - start_time)
+                sps = int(((global_step - start_step) * envs.num_envs) / elapsed)
+                mean_return = (
+                    float(np.mean(list(global_episodic_return)))
+                    if global_episodic_return
+                    else float("nan")
+                )
+                mean_length = (
+                    float(np.mean(list(global_episodic_length)))
+                    if global_episodic_length
+                    else float("nan")
+                )
+                print(
+                    f"total_steps={total_steps}/{config.total_steps}, "
+                    f"episodes={episodes_ended}, "
+                    f"mean_return={mean_return:.3f}, "
+                    f"mean_length={mean_length:.1f}, "
+                    f"SPS={sps}",
+                    flush=True,
+                )
+                next_progress_step = total_steps + progress_interval
 
             if rollout_buffer.ready:
                 rollouts = rollout_buffer.get()
@@ -858,9 +899,8 @@ class OnPolicyAlgorithm(
 
                 # Evaluation
                 if (
-                    config.evaluation_frequency > 0
-                    and episodes_ended % config.evaluation_frequency == 0
-                    and episode_started.any()
+                    next_evaluation_episode is not None
+                    and episodes_ended >= next_evaluation_episode
                     and global_step > 0
                 ):
                     mean_success_rate, mean_returns, mean_success_per_task = (
@@ -874,35 +914,43 @@ class OnPolicyAlgorithm(
                         for task_name, success_rate in mean_success_per_task.items()
                     }
                     print(
-                        f"total_steps={total_steps}, mean evaluation success rate: {mean_success_rate:.4f}"
-                        + f" return: {mean_returns:.4f}"
+                        f"total_steps={total_steps}, episodes={episodes_ended}, "
+                        f"mean evaluation success rate: {mean_success_rate:.4f}"
+                        + f" return: {mean_returns:.4f}",
+                        flush=True,
                     )
+                    while (
+                        next_evaluation_episode is not None
+                        and episodes_ended >= next_evaluation_episode
+                    ):
+                        next_evaluation_episode += config.evaluation_frequency
 
                     if track:
                         log(eval_metrics, step=total_steps)
                         # wandb_logdict += (eval_metrics, total_steps)
 
-                    # Checkpointing
                     if checkpoint_manager is not None:
-                        if not episode_started.all():
-                            raise NotImplementedError(
-                                "Checkpointing currently doesn't work for the case where evaluation is run before all envs have finished their episodes / are about to be reset."
+                        if episode_started.all():
+                            checkpoint_manager.save(
+                                total_steps,
+                                args=get_checkpoint_save_args(
+                                    self,
+                                    envs,
+                                    global_step,
+                                    episodes_ended,
+                                    run_timestamp,
+                                ),
+                                metrics={
+                                    k.removeprefix("charts/"): v
+                                    for k, v in eval_metrics.items()
+                                },
                             )
-
-                        checkpoint_manager.save(
-                            total_steps,
-                            args=get_checkpoint_save_args(
-                                self,
-                                envs,
-                                global_step,
-                                episodes_ended,
-                                run_timestamp,
-                            ),
-                            metrics={
-                                k.removeprefix("charts/"): v
-                                for k, v in eval_metrics.items()
-                            },
-                        )
+                        else:
+                            print(
+                                "Skipping full checkpoint because evaluation was "
+                                "triggered before all vector envs finished an episode.",
+                                flush=True,
+                            )
 
                         # FIXME: Only PPO can use now (perhaps)
                         if mean_success_rate > best_success_rate:
@@ -910,11 +958,19 @@ class OnPolicyAlgorithm(
                             best_success_rate = mean_success_rate
                             # 构造 best_model 路径：与 checkpoints 文件夹同级的 best_model 目录
                             best_model_dir = checkpoint_manager.directory.parent / "best_model"
-                            best_model_dir.mkdir(parents=True, exist_ok=True)
+                            tmp_best_model_dir = (
+                                checkpoint_manager.directory.parent
+                                / f".best_model.tmp.{os.getpid()}"
+                            )
+                            if tmp_best_model_dir.exists():
+                                shutil.rmtree(tmp_best_model_dir)
                             
                             # 创建 PyTreeCheckpointer 并保存模型参数（这里需要根据你的实际参数结构选取要保存的 pytree）
                             ckptr = ocp.PyTreeCheckpointer()
-                            ckptr.save(str(best_model_dir), self.policy.params, force=True)
+                            ckptr.save(str(tmp_best_model_dir), self.policy.params)
+                            if best_model_dir.exists():
+                                shutil.rmtree(best_model_dir)
+                            os.replace(str(tmp_best_model_dir), str(best_model_dir))
 
                     # Reset envs again to exit eval mode
                     obs, _ = envs.reset()

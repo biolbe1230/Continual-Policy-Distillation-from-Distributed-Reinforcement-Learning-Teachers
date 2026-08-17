@@ -1,7 +1,8 @@
 import dataclasses
 from collections import defaultdict
 from functools import partial
-from typing import Self, override
+from typing_extensions import Self
+from typing_extensions import override
 
 import distrax
 import gymnasium as gym

@@ -5,7 +5,9 @@ import dataclasses
 from dataclasses import dataclass, field
 from functools import partial
 import time
-from typing import Any, Literal, Self, override
+from typing import Any, Literal
+from typing_extensions import Self
+from typing_extensions import override
 
 import gymnasium as gym
 import jax

@@ -3,7 +3,9 @@ Distillation Transformer with Kickstarting Workers(CPD) Algorithm
 """
 from collections import defaultdict
 from dataclasses import dataclass,field
-from typing import Literal, Self, override, List
+from typing import Literal
+from typing_extensions import Self
+from typing_extensions import override, List
 import jax
 import jax.numpy as jnp
 import jax.flatten_util
@@ -171,6 +173,11 @@ class CPDConfig(AlgorithmConfig):
     target_kl: float | None = None
     learning_rate: float =  3e-4
     distill_loss: Literal["MSE", "pureMSE", "KL"] = "MSE" # MSE or KL
+    continual_regularization: Literal["none", "ewc", "kl"] = "none"
+    ewc_lambda: float = 0.0
+    ewc_fisher_samples: int = 4096
+    ewc_fisher_batch_size: int = 256
+    kl_lambda: float = 0.0
     distill_num_epochs: int = 64
     hidden_size: int = 128
     test_envs: int = 0
@@ -408,6 +415,221 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             old_num_experts=old_num_experts,
             current_target_experts=current_target_experts,
         )[0]
+
+    def _flatten_regularizer_dataset(
+        self,
+        distillation_dataset: dict[str, Array],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        raw_observations = jnp.asarray(distillation_dataset["observations"])
+        sample_prefix = raw_observations.shape[:-1]
+
+        def flatten_samples(array: Array) -> np.ndarray:
+            array = jnp.asarray(array)
+            if (
+                len(sample_prefix) > 0
+                and array.shape[: len(sample_prefix)] == sample_prefix
+            ):
+                array = jnp.reshape(
+                    array,
+                    (-1, *array.shape[len(sample_prefix):]),
+                )
+            elif array.ndim > 2:
+                array = jnp.reshape(array, (-1, array.shape[-1]))
+            return np.asarray(jax.device_get(array))
+
+        observations = flatten_samples(raw_observations).astype(np.float32)
+        teacher_means = flatten_samples(
+            distillation_dataset["action_means"]
+        ).astype(np.float32)
+        task_ids = distillation_dataset.get(
+            "task_ids",
+            distillation_dataset.get("task_id", None),
+        )
+        flat_task_ids = None
+        if task_ids is not None:
+            flat_task_ids = np.asarray(jax.device_get(jnp.asarray(task_ids))).reshape((-1,))
+            if flat_task_ids.shape[0] != observations.shape[0]:
+                repeat = max(
+                    1,
+                    int(np.ceil(observations.shape[0] / max(1, flat_task_ids.shape[0]))),
+                )
+                flat_task_ids = np.repeat(flat_task_ids, repeat)[: observations.shape[0]]
+            flat_task_ids = flat_task_ids.astype(np.int32)
+        return observations, teacher_means, flat_task_ids
+
+    def _estimate_ewc_fisher(
+        self,
+        distillation_dataset: dict[str, Array],
+        max_samples: int,
+        batch_size: int,
+        seed: int,
+    ):
+        observations, teacher_means, task_ids = self._flatten_regularizer_dataset(
+            distillation_dataset
+        )
+        total_size = int(observations.shape[0])
+        if total_size <= 0:
+            return jax.tree_util.tree_map(jnp.zeros_like, self.policy.params)
+
+        sample_count = min(max(1, int(max_samples)), total_size)
+        batch_size = max(1, int(batch_size))
+        rng = np.random.default_rng(seed)
+        selected = rng.choice(total_size, size=sample_count, replace=False)
+        params = self.policy.params
+        apply_fn = self.policy.apply_fn
+        policy_kind = self.policy_kind
+        dropout_key = self.stats.get("dropout_key", jax.random.PRNGKey(42))
+        fisher_sum = jax.tree_util.tree_map(jnp.zeros_like, params)
+        batches = 0
+
+        @jax.jit
+        def fisher_batch(
+            current_params: FrozenDict,
+            obs_batch: Array,
+            means_batch: Array,
+            task_ids_batch: Array,
+            sample_weights: Array,
+        ):
+            def loss_fn(loss_params: FrozenDict) -> Array:
+                rngs = {"dropout": dropout_key}
+                if policy_kind == "BRMoEPolicy":
+                    dist, _ = apply_fn(
+                        loss_params,
+                        obs_batch,
+                        task_ids=task_ids_batch,
+                        deterministic=True,
+                        rngs=rngs,
+                    )
+                elif policy_kind == "SeqTransformerPolicy":
+                    dist, _ = apply_fn(
+                        loss_params,
+                        obs_batch,
+                        deterministic=True,
+                        sample_weights=sample_weights,
+                        rngs=rngs,
+                    )
+                else:
+                    dist, _ = apply_fn(
+                        loss_params,
+                        obs_batch,
+                        deterministic=True,
+                        rngs=rngs,
+                    )
+                values = jnp.mean(jnp.square(dist.mode() - means_batch), axis=-1)
+                return (
+                    jnp.sum(values.reshape((-1,)) * sample_weights)
+                    / jnp.maximum(jnp.sum(sample_weights), 1e-8)
+                )
+
+            grads = jax.grad(loss_fn)(current_params)
+            return jax.tree_util.tree_map(
+                lambda grad: jnp.square(
+                    jnp.nan_to_num(grad, nan=0.0, posinf=0.0, neginf=0.0)
+                ),
+                grads,
+            )
+
+        for start in range(0, sample_count, batch_size):
+            batch_indices = selected[start:start + batch_size]
+            valid_count = int(batch_indices.shape[0])
+            if valid_count < batch_size:
+                pad_value = int(batch_indices[0])
+                batch_indices = np.concatenate(
+                    [
+                        batch_indices,
+                        np.full(
+                            (batch_size - valid_count,),
+                            pad_value,
+                            dtype=batch_indices.dtype,
+                        ),
+                    ]
+                )
+            batch_task_ids = (
+                task_ids[batch_indices]
+                if task_ids is not None
+                else np.zeros((batch_size,), dtype=np.int32)
+            )
+            weights = np.zeros((batch_size,), dtype=np.float32)
+            weights[:valid_count] = 1.0
+            batch_fisher = fisher_batch(
+                params,
+                jnp.asarray(observations[batch_indices]),
+                jnp.asarray(teacher_means[batch_indices]),
+                jnp.asarray(batch_task_ids),
+                jnp.asarray(weights),
+            )
+            fisher_sum = jax.tree_util.tree_map(
+                lambda total, value: total + value,
+                fisher_sum,
+                batch_fisher,
+            )
+            batches += 1
+
+        return jax.tree_util.tree_map(
+            lambda value: value / max(1, batches),
+            fisher_sum,
+        )
+
+    def update_continual_regularizer(
+        self,
+        distillation_dataset: dict[str, Array],
+        method: str | None = None,
+        max_samples: int | None = None,
+        batch_size: int | None = None,
+        seed: int = 1,
+    ) -> Self:
+        method = str(
+            method
+            or getattr(self.CPD_config_copy, "continual_regularization", "none")
+        ).lower()
+        if method == "none":
+            return self
+
+        stats = dict(self.stats)
+        if method == "kl":
+            stats["kl_reference_params"] = jax.tree_util.tree_map(
+                lambda value: jax.device_get(value),
+                self.policy.params,
+            )
+            print("[CPD regularizer] Saved KL reference model for the next stage.")
+            return self.replace(stats=stats)
+
+        if method != "ewc":
+            raise ValueError(f"Unsupported continual regularization method: {method}")
+
+        max_samples = (
+            int(getattr(self.CPD_config_copy, "ewc_fisher_samples", 4096))
+            if max_samples is None
+            else int(max_samples)
+        )
+        batch_size = (
+            int(getattr(self.CPD_config_copy, "ewc_fisher_batch_size", 256))
+            if batch_size is None
+            else int(batch_size)
+        )
+        print(
+            "[CPD regularizer] Estimating diagonal Fisher for EWC: "
+            f"samples={max_samples}, batch_size={batch_size}"
+        )
+        fisher = self._estimate_ewc_fisher(
+            distillation_dataset,
+            max_samples=max_samples,
+            batch_size=batch_size,
+            seed=seed,
+        )
+        if "ewc_fisher" in stats:
+            fisher = jax.tree_util.tree_map(
+                lambda old, new: jnp.asarray(old) + jnp.asarray(new),
+                stats["ewc_fisher"],
+                fisher,
+            )
+        stats["ewc_fisher"] = jax.tree_util.tree_map(jax.device_get, fisher)
+        stats["ewc_reference_params"] = jax.tree_util.tree_map(
+            lambda value: jax.device_get(value),
+            self.policy.params,
+        )
+        print("[CPD regularizer] Updated EWC Fisher and reference parameters.")
+        return self.replace(stats=stats)
 
     def reset(self, dones: np.ndarray):
         return None
@@ -1037,6 +1259,74 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 f"matched_param_leaves={matched}."
             )
 
+        continual_regularization_method = str(
+            getattr(self.CPD_config_copy, "continual_regularization", "none")
+        ).lower()
+        ewc_lambda = float(getattr(self.CPD_config_copy, "ewc_lambda", 0.0))
+        kl_lambda = float(getattr(self.CPD_config_copy, "kl_lambda", 0.0))
+        ewc_reference_params = self.stats.get("ewc_reference_params")
+        ewc_fisher = self.stats.get("ewc_fisher")
+        kl_reference_params = self.stats.get("kl_reference_params")
+        use_ewc_regularization = (
+            continual_regularization_method == "ewc"
+            and ewc_lambda != 0.0
+            and ewc_reference_params is not None
+            and ewc_fisher is not None
+        )
+        use_kl_regularization = (
+            continual_regularization_method == "kl"
+            and kl_lambda != 0.0
+            and kl_reference_params is not None
+        )
+        if use_ewc_regularization:
+            print(f"[CPD train] EWC regularization enabled: lambda={ewc_lambda:g}")
+        if use_kl_regularization:
+            print(f"[CPD train] KL regularization enabled: lambda={kl_lambda:g}")
+
+        def apply_policy_distribution(
+            params: FrozenDict,
+            obs_batch: Array,
+            task_ids_batch: Array | None,
+            sample_weights: Array | None,
+        ) -> tuple[distrax.Distribution, dict]:
+            rngs = {'dropout': self.stats['dropout_key']}
+            if self.policy_kind == "BRMoEPolicy":
+                return distill_policy_state.apply_fn(
+                    params,
+                    obs_batch,
+                    task_ids=task_ids_batch,
+                    deterministic=True,
+                    rngs=rngs,
+                )
+            if self.policy_kind == "SeqTransformerPolicy":
+                return distill_policy_state.apply_fn(
+                    params,
+                    obs_batch,
+                    deterministic=True,
+                    sample_weights=sample_weights,
+                    rngs=rngs,
+                )
+            return distill_policy_state.apply_fn(
+                params,
+                obs_batch,
+                deterministic=True,
+                rngs=rngs,
+            )
+
+        def ewc_penalty(center_params: FrozenDict) -> Array:
+            if not use_ewc_regularization:
+                return jnp.asarray(0.0, dtype=jnp.float32)
+            per_leaf = jax.tree_util.tree_map(
+                lambda param, reference, fisher: jnp.sum(
+                    jnp.asarray(fisher, dtype=jnp.float32)
+                    * jnp.square(jnp.asarray(param) - jnp.asarray(reference))
+                ),
+                center_params,
+                ewc_reference_params,
+                ewc_fisher,
+            )
+            return 0.5 * ewc_lambda * sum(jax.tree_util.tree_leaves(per_leaf))
+
         @jax.jit
         def distill_loss_fn(center_params: FrozenDict, batch: dict) -> tuple[Float[Array, ""], dict]:
             obs_batch = batch["observations"]
@@ -1066,26 +1356,12 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 )
 
             # print("Shape of obs_batch entering the model: ", obs_batch.shape)
-            rngs = {'dropout': self.stats['dropout_key']}
-
-            if self.policy_kind == "BRMoEPolicy":
-                center_dist, aux_info = distill_policy_state.apply_fn(
-                    center_params,
-                    obs_batch,
-                    task_ids=task_ids_batch,
-                    deterministic=True,
-                    rngs=rngs,
-                )
-            elif self.policy_kind == "SeqTransformerPolicy":
-                center_dist, aux_info = distill_policy_state.apply_fn(
-                    center_params,
-                    obs_batch,
-                    deterministic=True,
-                    sample_weights=sample_weights,
-                    rngs=rngs,
-                )
-            else:
-                center_dist, aux_info = distill_policy_state.apply_fn(center_params, obs_batch, deterministic=True, rngs=rngs)
+            center_dist, aux_info = apply_policy_distribution(
+                center_params,
+                obs_batch,
+                task_ids_batch,
+                sample_weights,
+            )
             aux_loss = aux_info.get("aux_loss", 0.0)
             task_router_loss_raw = aux_info.get("task_router_loss", None)
             task_router_loss_enabled = (
@@ -1275,6 +1551,19 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             else:
                 router_current_target_loss_term = jnp.asarray(0.0, dtype=jnp.float32)
 
+            continual_regularization_loss = ewc_penalty(center_params)
+            if use_kl_regularization:
+                reference_dist, _ = apply_policy_distribution(
+                    kl_reference_params,
+                    obs_batch,
+                    task_ids_batch,
+                    sample_weights,
+                )
+                kl_reg_raw = weighted_mean(
+                    distrax.Distribution.kl_divergence(reference_dist, center_dist)
+                )
+                continual_regularization_loss = kl_lambda * kl_reg_raw
+
             def add_router_logs(logs: dict) -> dict:
                 if task_router_loss_enabled:
                     logs["losses/task_router_loss"] = task_router_loss_term
@@ -1289,6 +1578,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 if router_current_target_loss_coef != 0.0:
                     logs["losses/router_current_target_loss"] = (
                         router_current_target_loss_term
+                    )
+                if use_ewc_regularization or use_kl_regularization:
+                    logs["losses/continual_regularization_loss"] = (
+                        continual_regularization_loss
                     )
                 logs["expert_assign"] = (expert_assign, expert_weight)
                 return logs
@@ -1310,6 +1603,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     + router_task_specialization_loss_term
                     + router_replay_loss_term
                     + router_current_target_loss_term
+                    + continual_regularization_loss
                 )
 
                 return loss, add_router_logs({
@@ -1331,6 +1625,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     + router_task_specialization_loss_term
                     + router_replay_loss_term
                     + router_current_target_loss_term
+                    + continual_regularization_loss
                 )
                 return loss, add_router_logs({
                     "losses/distill_mse_loss": loss, 
@@ -1352,6 +1647,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     + router_task_specialization_loss_term
                     + router_replay_loss_term
                     + router_current_target_loss_term
+                    + continual_regularization_loss
                 )
                 # if ewc_params is not None:
                 #     jprint("Loss: {loss}; Aux loss: {aux_loss}; EWC penalty: {ewc_penalty}", 

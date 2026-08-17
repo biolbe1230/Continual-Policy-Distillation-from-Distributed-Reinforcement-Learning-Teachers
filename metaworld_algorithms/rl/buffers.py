@@ -1,5 +1,5 @@
 import abc
-from typing import override
+from typing_extensions import override
 
 import gymnasium as gym
 import numpy as np

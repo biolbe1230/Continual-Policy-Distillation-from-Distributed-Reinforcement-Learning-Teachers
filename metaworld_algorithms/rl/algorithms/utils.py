@@ -1,4 +1,5 @@
-from typing import Any, Generator, Never
+from typing import Any, Generator
+from typing_extensions import Never
 from functools import partial
 
 import jax
