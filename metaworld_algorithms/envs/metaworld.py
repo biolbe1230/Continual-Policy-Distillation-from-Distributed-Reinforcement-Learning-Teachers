@@ -1,15 +1,163 @@
 # pyright: reportAttributeAccessIssue=false, reportIncompatibleMethodOverride=false, reportOptionalMemberAccess=false
 from dataclasses import dataclass
 from functools import cached_property
-from typing import override
+from typing_extensions import override
 import metaworld
 import gymnasium as gym
 import numpy as np
+from gymnasium.vector import AutoresetMode
 
 from metaworld_algorithms.types import Agent, MetaLearningAgent, GymVectorEnv
 
 from metaworld_algorithms.config.envs import EnvConfig, MetaLearningEnvConfig
-from metaworld.evaluation import evaluation, metalearning_evaluation
+from metaworld_algorithms.cw_v1.tasks import CW_TASK_SEQS
+try:
+    from metaworld.evaluation import evaluation, metalearning_evaluation
+except ModuleNotFoundError:
+    evaluation = None
+    metalearning_evaluation = None
+
+
+class _OldMetaWorldEnv(gym.Env):
+    metadata = {"render_modes": []}
+
+    def __init__(
+        self,
+        env,
+        task_name: str,
+        terminate_on_success: bool,
+        max_episode_steps: int,
+        seed: int,
+        task_index: int,
+        tasks: list | None = None,
+        task_variant_strategy: str = "fixed",
+        observation_space: gym.Space | None = None,
+    ) -> None:
+        self.env = env
+        self.task_name = task_name
+        self.terminate_on_success = bool(terminate_on_success)
+        self.max_episode_steps = int(max_episode_steps)
+        self.seed_value = int(seed)
+        self.task_index = int(task_index)
+        self.tasks = list(tasks or [])
+        self.task_variant_strategy = str(task_variant_strategy)
+        self._rng = np.random.default_rng(self.seed_value)
+        self._next_task_index = self.task_index
+        self.observation_space = observation_space or gym.spaces.Box(
+            low=np.asarray(env.observation_space.low, dtype=np.float32),
+            high=np.asarray(env.observation_space.high, dtype=np.float32),
+            dtype=np.float32,
+        )
+        self.action_space = gym.spaces.Box(
+            low=np.asarray(env.action_space.low, dtype=np.float32),
+            high=np.asarray(env.action_space.high, dtype=np.float32),
+            dtype=np.float32,
+        )
+        self._episode_return = 0.0
+        self._episode_length = 0
+
+    def toggle_terminate_on_success(self, value: bool) -> None:
+        self.terminate_on_success = bool(value)
+
+    def get_checkpoint(self) -> tuple[str, dict]:
+        return (
+            self.task_name,
+            {
+                "seed": self.seed_value,
+                "task_index": self.task_index,
+                "next_task_index": self._next_task_index,
+                "task_variant_strategy": self.task_variant_strategy,
+                "terminate_on_success": self.terminate_on_success,
+                "episode_return": float(self._episode_return),
+                "episode_length": int(self._episode_length),
+            },
+        )
+
+    def load_checkpoint(self, ckpt: tuple[str, dict] | dict) -> None:
+        if isinstance(ckpt, (list, tuple)) and len(ckpt) == 2:
+            task_name, state = ckpt
+        else:
+            task_name, state = self.task_name, ckpt
+        state = dict(state)
+        self.task_name = str(task_name)
+        self.seed_value = int(state.get("seed", self.seed_value))
+        self.task_index = int(state.get("task_index", self.task_index))
+        self._next_task_index = int(state.get("next_task_index", self.task_index))
+        self.task_variant_strategy = str(
+            state.get("task_variant_strategy", self.task_variant_strategy)
+        )
+        self.terminate_on_success = bool(
+            state.get("terminate_on_success", self.terminate_on_success)
+        )
+        if hasattr(self.env, "seed"):
+            self.env.seed(self.seed_value)
+        benchmark = metaworld.MT50()
+        self.tasks = [
+            task for task in benchmark.train_tasks if task.env_name == self.task_name
+        ]
+        if self.tasks and hasattr(self.env, "set_task"):
+            self.env.set_task(self.tasks[self.task_index % len(self.tasks)])
+        self._episode_return = float(state.get("episode_return", 0.0))
+        self._episode_length = int(state.get("episode_length", 0))
+
+    def _set_next_task_variant(self) -> None:
+        if not self.tasks or not hasattr(self.env, "set_task"):
+            return
+        strategy = self.task_variant_strategy.lower()
+        if strategy == "fixed":
+            index = self.task_index
+        elif strategy == "cycle":
+            index = self._next_task_index
+            self._next_task_index = (self._next_task_index + 1) % len(self.tasks)
+        elif strategy == "random":
+            index = int(self._rng.integers(0, len(self.tasks)))
+            self._next_task_index = index
+        else:
+            raise ValueError(
+                f"Unknown old MetaWorld task_variant_strategy: "
+                f"{self.task_variant_strategy}"
+            )
+        self.task_index = int(index)
+        self.env.set_task(self.tasks[self.task_index % len(self.tasks)])
+
+    def reset(self, *, seed: int | None = None, options: dict | None = None):
+        del options
+        if seed is not None and hasattr(self.env, "seed"):
+            self.env.seed(seed)
+            self._rng = np.random.default_rng(int(seed))
+        self._set_next_task_variant()
+        self._episode_return = 0.0
+        self._episode_length = 0
+        obs = self.env.reset()
+        if isinstance(obs, tuple):
+            obs = obs[0]
+        return np.asarray(obs, dtype=np.float32), {}
+
+    def step(self, action):
+        obs, reward, done, info = self.env.step(np.asarray(action, dtype=np.float32))
+        success = bool(info.get("success", False))
+        done = bool(done or (self.terminate_on_success and success))
+        self._episode_return += float(reward)
+        self._episode_length += 1
+        truncated = self._episode_length >= self.max_episode_steps
+
+        info = {"success": success}
+        if done or truncated:
+            info["episode"] = {
+                "r": float(self._episode_return),
+                "l": int(self._episode_length),
+            }
+        return (
+            np.asarray(obs, dtype=np.float32),
+            float(reward),
+            done,
+            truncated,
+            info,
+        )
+
+    def close(self) -> None:
+        if hasattr(self.env, "close"):
+            self.env.close()
 
 
 @dataclass(frozen=True)
@@ -21,6 +169,69 @@ class MetaworldConfig(EnvConfig):
     env_name: str | None = None
     evaluation_num_episodes: int = 3
     envs_list: list[str] | None = None
+    observation_dim: int | None = None
+    vector_strategy: str | None = None
+    task_variant_seed: int | None = None
+    task_variant_strategy: str = "fixed"
+    num_envs: int | None = None
+
+    @property
+    def task_sequence(self) -> list[str]:
+        if self.envs_list is not None:
+            return list(self.envs_list)
+        if self.env_name is not None:
+            return [self.env_name]
+        if self.env_id in CW_TASK_SEQS:
+            return list(CW_TASK_SEQS[self.env_id])
+        return []
+
+    def make_single_task_config(
+        self,
+        task_name: str,
+        *,
+        terminate_on_success: bool,
+    ) -> "MetaworldConfig":
+        return MetaworldConfig(
+            env_id="MT1",
+            reward_func_version=self.reward_func_version,
+            num_goals=self.num_goals,
+            reward_normalization_method=self.reward_normalization_method,
+            normalize_observations=self.normalize_observations,
+            env_name=task_name,
+            evaluation_num_episodes=self.evaluation_num_episodes,
+            observation_dim=self.observation_dim,
+            vector_strategy=self.vector_strategy,
+            task_variant_seed=self.task_variant_seed,
+            task_variant_strategy=self.task_variant_strategy,
+            num_envs=self.num_envs,
+            max_episode_steps=self.max_episode_steps,
+            terminate_on_success=terminate_on_success,
+            use_one_hot=False,
+        )
+
+    def make_task_list_config(
+        self,
+        tasks: list[str],
+        *,
+        terminate_on_success: bool,
+    ) -> "MetaworldConfig":
+        return MetaworldConfig(
+            env_id="custom-mt-envs",
+            reward_func_version=self.reward_func_version,
+            num_goals=self.num_goals,
+            reward_normalization_method=self.reward_normalization_method,
+            normalize_observations=self.normalize_observations,
+            evaluation_num_episodes=self.evaluation_num_episodes,
+            envs_list=list(tasks),
+            observation_dim=self.observation_dim,
+            vector_strategy=self.vector_strategy,
+            task_variant_seed=self.task_variant_seed,
+            task_variant_strategy=self.task_variant_strategy,
+            num_envs=self.num_envs,
+            max_episode_steps=self.max_episode_steps,
+            terminate_on_success=terminate_on_success,
+            use_one_hot=self.use_one_hot,
+        )
 
     @cached_property
     @override
@@ -33,6 +244,13 @@ class MetaworldConfig(EnvConfig):
     @cached_property
     @override
     def observation_space(self) -> gym.Space:
+        if self.observation_dim is not None:
+            return gym.spaces.Box(
+                low=np.full((int(self.observation_dim),), -np.inf, dtype=np.float32),
+                high=np.full((int(self.observation_dim),), np.inf, dtype=np.float32),
+                dtype=np.float32,
+            )
+
         _HAND_SPACE = gym.spaces.Box(
             np.array([-0.525, 0.348, -0.0525]),
             np.array([+0.525, 1.025, 0.7]),
@@ -108,7 +326,95 @@ class MetaworldConfig(EnvConfig):
     def evaluate(
         self, envs: GymVectorEnv, agent: Agent,num_episodes: int = 100
     ) -> tuple[float, float, dict[str, float]]:
+        if evaluation is None:
+            return self._evaluate_old_metaworld(envs, agent, num_episodes)
         return evaluation(agent, envs, num_episodes=num_episodes)[:3]
+
+    def _evaluate_old_metaworld(
+        self,
+        envs: GymVectorEnv,
+        agent: Agent,
+        num_episodes: int,
+    ) -> tuple[float, float, dict[str, float]]:
+        terminate_on_success = np.all(envs.get_attr("terminate_on_success")).item()
+        envs.call("toggle_terminate_on_success", True)
+
+        obs, _ = envs.reset()
+        agent.reset(np.ones(envs.num_envs, dtype=np.bool_))
+
+        task_names = list(envs.get_attr("task_name"))
+        successes = {task_name: 0 for task_name in set(task_names)}
+        episodic_returns: dict[str, list[float]] = {
+            task_name: [] for task_name in set(task_names)
+        }
+
+        while any(len(values) < num_episodes for values in episodic_returns.values()):
+            actions = agent.eval_action(obs)
+            obs, _, terminations, truncations, infos = envs.step(actions)
+            dones = np.logical_or(terminations, truncations)
+            agent.reset(dones)
+
+            final_info = infos.get("final_info", {})
+            for env_idx, done in enumerate(dones):
+                if not done:
+                    continue
+                task_name = task_names[env_idx]
+                episode_info = final_info.get("episode", {})
+                returns = episode_info.get("r", np.zeros((envs.num_envs,)))
+                success = final_info.get(
+                    "success",
+                    np.zeros((envs.num_envs,), dtype=bool),
+                )
+                episodic_returns[task_name].append(float(returns[env_idx]))
+                if len(episodic_returns[task_name]) <= num_episodes:
+                    successes[task_name] += int(success[env_idx])
+
+        success_rate_per_task = {
+            task_name: task_successes / num_episodes
+            for task_name, task_successes in successes.items()
+        }
+        mean_success_rate = float(np.mean(list(success_rate_per_task.values())))
+        mean_returns = float(
+            np.mean(
+                [
+                    value
+                    for returns in episodic_returns.values()
+                    for value in returns[:num_episodes]
+                ]
+            )
+        )
+        envs.call("toggle_terminate_on_success", terminate_on_success)
+        return mean_success_rate, mean_returns, success_rate_per_task
+
+    def _make_old_metaworld_env(self, task_name: str, seed: int):
+        benchmark = metaworld.MT50()
+        if task_name not in benchmark.train_classes:
+            raise ValueError(f"Unknown MetaWorld v1 task: {task_name}")
+        env = benchmark.train_classes[task_name]()
+        tasks = [task for task in benchmark.train_tasks if task.env_name == task_name]
+        if not tasks:
+            raise ValueError(f"No task definition found for MetaWorld v1 task: {task_name}")
+        if hasattr(env, "seed"):
+            env.seed(seed)
+        variant_seed = seed if self.task_variant_seed is None else int(self.task_variant_seed)
+        task_index = variant_seed % len(tasks)
+        task = tasks[task_index]
+        env.set_task(task)
+        return _OldMetaWorldEnv(
+            env,
+            task_name=task_name,
+            terminate_on_success=self.terminate_on_success,
+            max_episode_steps=self.max_episode_steps,
+            seed=seed,
+            task_index=task_index,
+            tasks=tasks,
+            task_variant_strategy=self.task_variant_strategy,
+            observation_space=(
+                self.observation_space
+                if self.observation_dim is not None
+                else None
+            ),
+        )
 
     @override
     def spawn(
@@ -119,6 +425,44 @@ class MetaworldConfig(EnvConfig):
         camera_name: str | None = None,
         num_envs: int | None = None,
     ) -> GymVectorEnv:
+        if evaluation is None:
+            if render_mode is not None or camera_name is not None:
+                raise ValueError("Old MetaWorld v1 fallback does not support rendering.")
+            tasks = self.task_sequence
+            if self.env_name:
+                env_count = (
+                    int(num_envs)
+                    if num_envs is not None
+                    else int(self.num_envs or 1)
+                )
+                tasks = [
+                    self.env_name
+                    for _ in range(env_count)
+                ]
+            if not tasks:
+                raise ValueError(
+                    "Old MetaWorld v1 fallback needs env_name, envs_list, "
+                    "or an env_id present in CW_TASK_SEQS."
+                )
+            strategy = self.vector_strategy or vector_strategy or "sync"
+            if strategy == "async":
+                print(
+                    "[MetaWorld-v1] Overriding vector_strategy='async' to 'sync' "
+                    "to avoid fork deadlocks with JAX."
+                )
+            envs = gym.vector.SyncVectorEnv(
+                [
+                    (
+                        lambda task_name=task_name, env_seed=seed + idx: (
+                            self._make_old_metaworld_env(task_name, env_seed)
+                        )
+                    )
+                    for idx, task_name in enumerate(tasks)
+                ],
+                autoreset_mode=AutoresetMode.SAME_STEP,
+            )
+            envs.reset(seed=seed)
+            return envs
 
         kwargs = dict(
             seed=seed,
@@ -217,6 +561,8 @@ class MetaworldMetaLearningConfig(MetaworldConfig, MetaLearningEnvConfig):
         # I kind of don't want to rely on `from metaworld` imports outside this file.
 
         if self.env_id == "ML10" or self.env_id == "ML45" or self.env_id == "ML25":
+            if metalearning_evaluation is None:
+                raise RuntimeError("Meta-learning evaluation requires metaworld.evaluation.")
             num_classes = 5
         elif self.env_id == "ML1":
             num_classes = 1

@@ -26,7 +26,10 @@ from metaworld_algorithms.config.rl import (
     OffPolicyTrainingConfig,
     TrainingConfig,
 )
-from metaworld_algorithms.envs.metaworld import MetaworldConfig
+try:
+    from metaworld_algorithms.envs.metaworld import MetaworldConfig
+except Exception:
+    MetaworldConfig = None
 from metaworld_algorithms.rl.algorithms import (
     Algorithm,
     OffPolicyAlgorithm,

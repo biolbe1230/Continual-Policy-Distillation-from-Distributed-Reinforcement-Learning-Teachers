@@ -10,6 +10,7 @@ import json
 import enum
 import importlib
 import contextlib
+import pickle
 import matplotlib.pyplot as plt
 import seaborn as sns
 import jax.numpy as jnp
@@ -29,9 +30,15 @@ from typing import List, Optional
 from collections import defaultdict
 from collections.abc import Mapping
 
-from metaworld.policies import ENV_POLICY_MAP
+try:
+    from metaworld.policies import ENV_POLICY_MAP
+except ImportError:
+    ENV_POLICY_MAP = {}
 from metaworld_algorithms.config.envs import EnvConfig
-from metaworld_algorithms.envs import MetaworldConfig
+try:
+    from metaworld_algorithms.envs import MetaworldConfig
+except Exception:
+    MetaworldConfig = None
 from gymnasium.vector.vector_env import AutoresetMode
 from metaworld_algorithms.config.rl import AlgorithmConfig, OffPolicyTrainingConfig
 from metaworld_algorithms.types import GymVectorEnv
@@ -241,6 +248,8 @@ class Run:
     disable_param_freeze: bool = False
     max_collect_devices: int = 1
     collect_workers_per_device: int = 1
+    curriculum_tasks: list[str] | None = None
+    stage_group_size: int = 1
 
     # Resume params
     resume: bool = False
@@ -345,6 +354,38 @@ class Run:
             self.teacher_configs.get("DEFAULT", self.test_worker_config),
         )
 
+    def _get_curriculum_tasks(self) -> list[str]:
+        if self.curriculum_tasks is not None:
+            return list(self.curriculum_tasks)
+        task_sequence = getattr(self.env, "task_sequence", None)
+        if task_sequence is not None:
+            return list(task_sequence)
+        return list(TRAIN_ENV_LIST_40)
+
+    def _make_single_task_env_config(
+        self,
+        task_name: str,
+        *,
+        terminate_on_success: bool,
+    ) -> EnvConfig:
+        make_single = getattr(self.env, "make_single_task_config", None)
+        if callable(make_single):
+            return make_single(
+                task_name,
+                terminate_on_success=terminate_on_success,
+            )
+        if MetaworldConfig is None:
+            raise RuntimeError(
+                "MetaworldConfig is unavailable in this environment and the "
+                "active EnvConfig does not provide make_single_task_config()."
+            )
+        return MetaworldConfig(
+            env_id="MT1",
+            env_name=task_name,
+            terminate_on_success=terminate_on_success,
+            use_one_hot=False,
+        )
+
     def _init_central_model(self) -> Algorithm:
         algorithm_cls = get_algorithm_for_config(self.central_algorithm_config)
         central_model = algorithm_cls.initialize(
@@ -360,11 +401,9 @@ class Run:
         for worker_id, task_name in enumerate(sample_env):
             teacher_config = self._get_teacher_config(task_name)
             algorithm_cls = get_algorithm_for_config(teacher_config)
-            worker_env = MetaworldConfig(
-                env_id="MT1",
-                env_name=task_name,
+            worker_env = self._make_single_task_env_config(
+                task_name,
                 terminate_on_success=True,
-                use_one_hot=False,
             )
             worker_algorithm = algorithm_cls.initialize(
                 teacher_config, worker_env, seed=self.seed + worker_id
@@ -616,11 +655,9 @@ class Run:
             print(f"=== Processing Worker {worker_id} with env {env_name} ===")
             
             # === 1. 生成环境 & 采样数据 ===
-            env_config = MetaworldConfig(
-                env_id="MT1",
-                env_name=env_name,
+            env_config = self._make_single_task_env_config(
+                env_name,
                 terminate_on_success=False,
-                use_one_hot=False,
             )
             worker_env = env_config.spawn(seed=self.seed + worker_id)
             if worker_env.autoreset_mode != AutoresetMode.SAME_STEP:
@@ -703,16 +740,18 @@ class Run:
                     for k in accumulated_dataset.keys()
                 }
 
-            # Accumulate replay buffer
-            replay_buffer[env_name] = self._build_replay_dataset(
-                distillation_dataset,
-                replay_ratio=self.replay_ratio,
-                seed=self.seed + worker_id,
-            )
-            print(
-                "[Collect Workers] Replay dataset shape: "
-                f"{replay_buffer[env_name]['observations'].shape}"
-            )
+            if self.use_replay:
+                replay_buffer[env_name] = self._build_replay_dataset(
+                    distillation_dataset,
+                    replay_ratio=self.replay_ratio,
+                    seed=self.seed + worker_id,
+                )
+                print(
+                    "[Collect Workers] Replay dataset shape: "
+                    f"{replay_buffer[env_name]['observations'].shape}"
+                )
+            else:
+                print("[Collect Workers] Replay disabled; skipping replay dataset.")
             # print(f"[Collect Workers] Add {len(best_traj)} trajs to replay buffer.")
 
             # Clean up
@@ -1185,11 +1224,9 @@ class Run:
         for worker_id, task_name in enumerate(task_names):
             teacher_config = self._get_teacher_config(task_name)
             algorithm_cls = get_algorithm_for_config(teacher_config)
-            teacher_env_config = MetaworldConfig(
-                env_id="MT1",
-                env_name=task_name,
+            teacher_env_config = self._make_single_task_env_config(
+                task_name,
                 terminate_on_success=True,
-                use_one_hot=False,
             )
             teacher_algorithm = algorithm_cls.initialize(
                 teacher_config,
@@ -1201,11 +1238,9 @@ class Run:
                 policy=teacher_algorithm.policy.replace(params=teacher_params)
             )
 
-            eval_env_config = MetaworldConfig(
-                env_id="MT1",
-                env_name=task_name,
+            eval_env_config = self._make_single_task_env_config(
+                task_name,
                 terminate_on_success=self.eval_terminate_on_success,
-                use_one_hot=False,
             )
             env = eval_env_config.spawn(seed=self.seed + 10_000 + worker_id)
             if env.autoreset_mode != AutoresetMode.SAME_STEP:
@@ -1302,6 +1337,51 @@ class Run:
             policy=self.central_model.policy.replace(params=loaded_params)
         )
         print(f"\033[1;34m[Checkpoint] Loaded model from {save_name}\033[0m")
+
+    def _regularizer_state_path(self, stage_number: int) -> pathlib.Path:
+        return (
+            self._get_data_dir()
+            / "regularizer_state"
+            / f"stage_{int(stage_number)}.pkl"
+        )
+
+    def _save_continual_regularizer_state(self, stage_number: int) -> None:
+        keys = ("ewc_fisher", "ewc_reference_params", "kl_reference_params")
+        payload = {
+            key: self.central_model.stats[key]
+            for key in keys
+            if key in self.central_model.stats
+        }
+        if not payload:
+            return
+        output_path = self._regularizer_state_path(stage_number)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = output_path.with_suffix(".tmp")
+        with open(tmp_path, "wb") as f:
+            pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, output_path)
+        print(
+            f"[Regularizer] Saved continual state for stage {stage_number} "
+            f"to {output_path}"
+        )
+
+    def _load_continual_regularizer_state(self, stage_number: int) -> None:
+        state_path = self._regularizer_state_path(stage_number)
+        if not state_path.exists():
+            print(
+                f"[Regularizer] No saved continual state for stage {stage_number} "
+                f"at {state_path}; continuing without it."
+            )
+            return
+        with open(state_path, "rb") as f:
+            payload = pickle.load(f)
+        stats = dict(self.central_model.stats)
+        stats.update(payload)
+        self.central_model = self.central_model.replace(stats=stats)
+        print(
+            f"[Regularizer] Loaded continual state for stage {stage_number} "
+            f"from {state_path}"
+        )
 
     def _stage_checkpoint_paths(self, stage_number: int) -> list[pathlib.Path]:
         checkpoint_dir = self._get_data_dir() / f"stage_{stage_number}" / "checkpoints"
@@ -1504,10 +1584,9 @@ class Run:
         print(f"\033[1;32mInitializing central model with learning rate {self.central_algorithm_config.learning_rate}\033[0m")
         self.central_model = self._init_central_model()
         
-        # Get environment names
-        # This experiment distils the first 40 tasks in the explicit
-        # curriculum below and leaves the final five MT50 tasks held out.
-        sample_env_names = list(TRAIN_ENV_LIST_40)
+        # Get environment names. Defaults to the long MetaWorld-v3 curriculum,
+        # but CW-v1 and other benchmarks can provide an explicit sequence.
+        sample_env_names = self._get_curriculum_tasks()
 
         # Initialize workers
         print(f"\033[1;32mInitializing workers...\033[0m")
@@ -1553,8 +1632,9 @@ class Run:
                 "baselines": baseline_success,
             }, allow_val_change=True)
 
-        # Define 40 stages (1 tasks each)
-        group_size = 1
+        # Define continual stages. The default is one task per stage; the
+        # independent baseline passes all tasks as a single multitask stage.
+        group_size = max(1, int(getattr(self, "stage_group_size", 1)))
         stages = [
             sample_env_names[i:i + group_size]
             for i in range(0, len(sample_env_names), group_size)
@@ -1637,6 +1717,14 @@ class Run:
                 self.central_model = self.central_model.replace(stats=stats)
                 if self.resume_load_cka_state:
                     self._load_cka_state(previous_stage)
+                if str(
+                    getattr(
+                        self.central_algorithm_config,
+                        "continual_regularization",
+                        "none",
+                    )
+                ).lower() != "none":
+                    self._load_continual_regularizer_state(previous_stage)
         
         router_saturation_expand = (
             str(self.expansion_decision).lower() == "router_saturation"
@@ -1897,6 +1985,18 @@ class Run:
             )
             print(f"\n--- CPD replay merge ---")
             replay_merge_start = time.time()
+            continual_regularization_method = str(
+                getattr(
+                    self.central_algorithm_config,
+                    "continual_regularization",
+                    "none",
+                )
+            ).lower()
+            regularizer_dataset_current_stage = (
+                dataset_current_stage
+                if continual_regularization_method != "none"
+                else None
+            )
             merged_training_dataset = self._merge_replay_before_update(
                 dataset_current_stage,
                 previous_trained_tasks if self.use_replay else [],
@@ -1905,7 +2005,8 @@ class Run:
             replay_merge_seconds = time.time() - replay_merge_start
             self._last_replay_merge_seconds = replay_merge_seconds
             print(f"Replay merge finished in {replay_merge_seconds:.2f}s")
-            del dataset_current_stage
+            if regularizer_dataset_current_stage is None:
+                del dataset_current_stage
             gc.collect()
             if self._wandb_enabled:
                 wandb.log(
@@ -1988,6 +2089,23 @@ class Run:
                 stats["cka_stage_alphas"] = {"stage1": np.asarray([1.0], dtype=np.float32)}
                 self.central_model = self.central_model.replace(stats=stats)
                 print("[CKA] Synced stage 1 best checkpoint as CKA base params.")
+            if (
+                regularizer_dataset_current_stage is not None
+                and hasattr(self.central_model, "update_continual_regularizer")
+            ):
+                self.central_model = self.central_model.update_continual_regularizer(
+                    regularizer_dataset_current_stage,
+                    method=continual_regularization_method,
+                    seed=self.seed + stage_idx,
+                )
+                self._save_continual_regularizer_state(stage_idx + 1)
+                del regularizer_dataset_current_stage, dataset_current_stage
+                gc.collect()
+                if hasattr(jax, "clear_caches"):
+                    jax.clear_caches()
+            elif regularizer_dataset_current_stage is not None:
+                del regularizer_dataset_current_stage, dataset_current_stage
+                gc.collect()
             if self.use_expand and router_saturation_expand:
                 next_add, underused, router_decision = self._router_saturation_decision(
                     stage_idx + 1
@@ -2100,12 +2218,18 @@ class Run:
         with open(stage_json, "r") as f:
             stage_dict = json.load(f)
 
-        task_names = list(TRAIN_ENV_LIST_40)
         stage_tasks = {
             int(key.replace("stage", "")): list(value)
             for key, value in stage_dict.get("stage_tasks", {}).items()
             if key.startswith("stage")
         }
+        task_names = [
+            task
+            for stage_number in sorted(stage_tasks)
+            for task in stage_tasks[stage_number]
+        ]
+        if not task_names:
+            task_names = self._get_curriculum_tasks()
         max_stage = min(len(task_names), max(stage_tasks, default=0))
         results_path = data_dir / "checkpoint_eval_success.npy"
         meta_path = data_dir / "checkpoint_eval_meta.json"
@@ -2655,12 +2779,31 @@ def _evaluate_single_checkpoint_all_tasks(args: dict) -> tuple[int, list[float]]
 
         local_time = time.localtime()
         formatted_start_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
-        eval_env_config = MetaworldConfig(
-            env_id="custom-mt-envs",
-            terminate_on_success=_EVAL_CONTEXT.get("eval_terminate_on_success", False),
-            use_one_hot=env_config_base.use_one_hot,
-            envs_list=tasks,
+        make_task_list_config = getattr(
+            env_config_base,
+            "make_task_list_config",
+            None,
         )
+        if callable(make_task_list_config):
+            eval_env_config = make_task_list_config(
+                tasks,
+                terminate_on_success=_EVAL_CONTEXT.get(
+                    "eval_terminate_on_success",
+                    False,
+                ),
+            )
+        else:
+            if MetaworldConfig is None:
+                raise RuntimeError(
+                    "MetaworldConfig is unavailable in this environment and "
+                    "the active EnvConfig does not provide make_task_list_config()."
+                )
+            eval_env_config = MetaworldConfig(
+                env_id="custom-mt-envs",
+                terminate_on_success=_EVAL_CONTEXT.get("eval_terminate_on_success", False),
+                use_one_hot=env_config_base.use_one_hot,
+                envs_list=tasks,
+            )
         env = eval_env_config.spawn(seed=seed + ckpt_stage * 100)
         if hasattr(central_model, "stats"):
             stats = dict(central_model.stats)
