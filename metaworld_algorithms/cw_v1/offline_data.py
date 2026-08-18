@@ -40,9 +40,9 @@ class OfflineDataRunMixin:
     def _get_offline_data_file(self, task_name: str) -> pathlib.Path:
         offline_dir = self._get_offline_data_dir()
         candidates = [
-            offline_dir / f"{task_name}.npz",
             offline_dir / task_name / "offline_data.npz",
             offline_dir / task_name / f"{task_name}.npz",
+            offline_dir / f"{task_name}.npz",
         ]
         for candidate in candidates:
             if candidate.exists():
