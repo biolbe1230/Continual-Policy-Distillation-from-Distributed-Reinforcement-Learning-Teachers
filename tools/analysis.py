@@ -20,8 +20,8 @@ def analyze_data(metrics):
         avg_ratios.append(min(stage_metrics.get("avg_ratio", 0.0), 1.0))
         avg_currents.append(stage_metrics.get("avg_current", 0.0))
 
-    avg_fwt = sum(fwts) / (len(fwts) - 1) if fwts else 0.0
-    avg_bwt = sum(bwts) / (len(bwts) - 1) if bwts else 0.0
+    avg_fwt = sum(fwts) / (len(fwts) - 1) if fwts and len(fwts) > 1 else 0.0
+    avg_bwt = sum(bwts) / (len(bwts) - 1) if bwts and len(bwts) > 1 else 0.0
     avg_ratio = sum(avg_ratios) / len(avg_ratios) if avg_ratios else 0.0
     avg_current = sum(avg_currents) / len(avg_currents) if avg_currents else 0.0
 

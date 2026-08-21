@@ -270,18 +270,12 @@ class Run(RunV1):
         flattened = self._flatten_dataset_to_steps(merged)
         total_size = self._dataset_sample_count(flattened)
         num_update_devices = min(jax.local_device_count(), 4)
-        if num_update_devices > 1:
-            per_device_batch_size = int(
-                np.ceil(self.distill_batch_size / num_update_devices)
-            )
-            effective_batch_size = per_device_batch_size * num_update_devices
-        else:
-            effective_batch_size = self.distill_batch_size
+        effective_batch_size = int(self.distill_batch_size) * max(1, num_update_devices)
         updates_per_epoch = int(np.ceil(total_size / max(1, effective_batch_size)))
 
         stats = dict(self.central_model.stats)
         stats["distill_epoch_ordered_batches"] = True
-        stats["distill_batch_size_is_global"] = True
+        stats["distill_batch_size_is_global"] = False
         stats["distill_num_epochs"] = int(self.distill_num_epochs)
         stats["distill_updates_per_epoch"] = int(updates_per_epoch)
         self.central_model = self.central_model.replace(stats=stats)
@@ -376,7 +370,7 @@ class Run(RunV1):
         if actions.shape[:2] != observations.shape[:2]:
             actions = np.zeros((*observations.shape[:2], 0), dtype=np.float32)
 
-        segment_count = min(4, int(observations.shape[1]))
+        segment_count = min(8, int(observations.shape[1]))
         obs_segments = np.array_split(observations, segment_count, axis=1)
         action_segments = np.array_split(actions, segment_count, axis=1)
         parts = []
