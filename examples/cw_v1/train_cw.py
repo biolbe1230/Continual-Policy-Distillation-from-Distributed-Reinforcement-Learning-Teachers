@@ -69,16 +69,17 @@ class Args:
     resume_stage: int | None = None
     max_collect_devices: int = 4
     collect_workers_per_device: int = 16
-    num_steps: int = 200 * 200
+    num_steps: int = 200 * 500
     distill_batch_size: int = 1024 * 8
     distill_num_epochs: int = 1000
     replay_ratio: float = 0.05
     replay_threshold: float = 0.5
-    replay_buffer_capacity_episodes: int = 200
-    ewc_lambda: float = 1e-4
-    ewc_fisher_samples: int = 4096
-    ewc_fisher_batch_size: int = 256
-    kl_lambda: float = 1e-2
+    replay_buffer_capacity_episodes: int = 500
+    ewc_lambda: float = 1e3
+    ewc_fisher_samples: int = 1024
+    ewc_fisher_batch_size: int = 64
+    kl_lambda: float = 0.1
+    use_trac: bool = False
 
 
 def _test_worker_config() -> WorkerPPOConfig:
@@ -123,6 +124,7 @@ def _central_algorithm_config(args: Args, experiment: str) -> CPDConfig:
         num_tasks=1,
         learning_rate=1e-5,
         distill_loss="MSE",
+        use_trac=args.use_trac,
         policy_config=SeqTransformerPolicyConfig(
             network_config=SwitchTransformerBlockConfig(
                 dim=256,
@@ -168,7 +170,7 @@ def build_run(args: Args) -> FixedERRun | BaselineRun | IndependentRun:
     teacher_success_path = (
         args.teacher_success_path
         if args.teacher_success_path is not None
-        else args.data_dir.absolute() / run_name / "cw_v1_teacher_eval.json"
+        else args.data_dir.absolute() / run_name / "teacher_eval_meta.json"
     )
     run_cls: type[FixedERRun] | type[BaselineRun] | type[IndependentRun]
     if experiment == "cpd_er":
@@ -226,7 +228,7 @@ def build_run(args: Args) -> FixedERRun | BaselineRun | IndependentRun:
             if experiment == "cpd_er"
             else None
         ),
-        replay_buffer_replacement="balanced_reservoir",
+        replay_buffer_replacement="dpp",  # ["balanced_reservoir", "dpp", "balanced_k_center"]
         use_expand=False,
         num_experts_to_add=1,
         max_experts=16,

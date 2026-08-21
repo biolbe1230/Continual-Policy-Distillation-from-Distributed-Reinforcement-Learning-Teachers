@@ -15,6 +15,7 @@ dependencies = [
     "tyro>=0.8.11",
     "wandb<=0.19.9",
     "scipy>=1.15.2",
+    "trac-optimizer>=0.0.2",
 ]
 
 [project.optional-dependencies]

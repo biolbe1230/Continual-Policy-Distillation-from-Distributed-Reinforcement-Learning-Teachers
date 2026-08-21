@@ -35,6 +35,7 @@ class Args:
     num_episodes: int | None = None
     poll_interval: int = 30
     wait_for_training: bool = True
+    use_trac: bool = False
 
 
 def main() -> None:
@@ -54,6 +55,7 @@ def main() -> None:
             num_tasks=1,
             learning_rate=1e-5,
             distill_loss="MSE",
+            use_trac=args.use_trac,
             policy_config=SeqTransformerPolicyConfig(
                 network_config=SwitchTransformerBlockConfig(
                     dim=256,           # 需要与 central_algorithm 的 hidden_size 保持一致

@@ -38,7 +38,9 @@ def _load_teacher_success_rates(
 ) -> dict[str, float]:
     """Load teacher baselines, preferring the current student-test metadata."""
     rates = {key: float(value) for key, value in (meta_rates or {}).items()}
-    teacher_eval_path = data_dir / "cw_v1_teacher_eval.json"
+    teacher_eval_path = data_dir / "teacher_eval_meta.json"
+    if not teacher_eval_path.exists():
+        teacher_eval_path = data_dir / "cw_v1_teacher_eval.json"
     if not teacher_eval_path.exists():
         return rates
     try:
@@ -61,22 +63,34 @@ def _load_eval_inputs(
 ) -> tuple[np.ndarray, dict[int, list[str]], list[str], dict[str, float], dict[str, Any]]:
     data_dir = Path(data_dir)
     results_path = data_dir / "checkpoint_eval_success.npy"
-    eval_meta_path = data_dir / "eval_stages_meta.json"
+    eval_meta_path = data_dir / "student_eval_meta.json"
+    legacy_eval_meta_path = data_dir / "eval_stages_meta.json"
     stage_meta_path = data_dir / "stages_meta.json"
-    if not results_path.exists():
-        raise FileNotFoundError(f"Missing success matrix: {results_path}")
     if eval_meta_path.exists():
         with open(eval_meta_path, "r") as f:
+            meta = json.load(f)
+    elif legacy_eval_meta_path.exists():
+        with open(legacy_eval_meta_path, "r") as f:
             meta = json.load(f)
     elif stage_meta_path.exists():
         with open(stage_meta_path, "r") as f:
             meta = json.load(f)
     else:
         raise FileNotFoundError(
-            f"Missing eval metadata: {eval_meta_path} or {stage_meta_path}"
+            f"Missing eval metadata: {eval_meta_path}, "
+            f"{legacy_eval_meta_path}, or {stage_meta_path}"
         )
 
-    matrix = np.load(results_path)
+    matrix_values = meta.get("checkpoint_eval_success")
+    if matrix_values is not None:
+        matrix = np.asarray(matrix_values, dtype=np.float32)
+    elif results_path.exists():
+        matrix = np.load(results_path)
+    else:
+        raise FileNotFoundError(
+            "Missing success matrix in student_eval_meta.json and missing "
+            f"legacy matrix file: {results_path}"
+        )
     stage_tasks = {
         int(str(key).replace("stage", "")): list(value)
         for key, value in meta.get("stage_tasks", {}).items()
@@ -102,8 +116,8 @@ def _assert_has_student_eval(matrix: np.ndarray, data_dir: Path) -> None:
     raise ValueError(
         "Student checkpoint evaluation matrix has no finite entries. "
         f"Run student testing first, e.g. tools/cw_v1_test_teacher_and_student.sh "
-        f"--run-name {data_dir.name}; current matrix: "
-        f"{data_dir / 'checkpoint_eval_success.npy'}"
+        f"--run-name {data_dir.name}; current metadata: "
+        f"{data_dir / 'student_eval_meta.json'}"
     )
 
 
@@ -219,15 +233,9 @@ def write_cw_metrics_from_run(data_dir: Path) -> Path:
         task_names=task_names,
         teacher_success_rates=teacher_success_rates,
     )
-    output_path = data_dir / "cw_metrics.json"
+    _write_heatmap_plot(data_dir, matrix, task_names)
+    output_path = data_dir / "summary.json"
     _json_dump(output_path, metrics)
-    write_all_cw_v1_outputs_from_run(
-        data_dir,
-        matrix=matrix,
-        stage_tasks=stage_tasks,
-        task_names=task_names,
-        teacher_success_rates=teacher_success_rates,
-    )
     return output_path
 
 
@@ -590,8 +598,9 @@ def _write_heatmap_plot(data_dir: Path, matrix: np.ndarray, task_names: list[str
     ax.set_title("Best Checkpoint Success by Stage and Task")
     ax.set_xticks(np.arange(len(task_names)))
     ax.set_xticklabels(
-        [str(index + 1) for index in range(len(task_names))],
-        rotation=0,
+        task_names,
+        rotation=45,
+        ha="right",
         fontsize=8,
     )
     ax.set_yticks(np.arange(matrix.shape[0]))

@@ -25,13 +25,28 @@ class _OldGymToGymnasium(gym.Env):
 
     metadata = {"render_modes": []}
 
-    def __init__(self, env: Any, task_name: str, terminate_on_success: bool) -> None:
+    def __init__(
+        self,
+        env: Any,
+        task_name: str,
+        terminate_on_success: bool,
+        target_observation_dim: int | None = None,
+    ) -> None:
         self.env = env
         self.task_name = task_name
         self.terminate_on_success = bool(terminate_on_success)
+        self.target_observation_dim = target_observation_dim
+        obs_low = np.asarray(env.observation_space.low, dtype=np.float32)
+        obs_high = np.asarray(env.observation_space.high, dtype=np.float32)
+        if (
+            self.target_observation_dim is not None
+            and obs_low.shape[-1] > self.target_observation_dim
+        ):
+            obs_low = obs_low[..., : self.target_observation_dim]
+            obs_high = obs_high[..., : self.target_observation_dim]
         self.observation_space = gym.spaces.Box(
-            low=np.asarray(env.observation_space.low, dtype=np.float32),
-            high=np.asarray(env.observation_space.high, dtype=np.float32),
+            low=obs_low,
+            high=obs_high,
             dtype=np.float32,
         )
         self.action_space = gym.spaces.Box(
@@ -41,6 +56,15 @@ class _OldGymToGymnasium(gym.Env):
         )
         self._episode_return = 0.0
         self._episode_length = 0
+
+    def _format_obs(self, obs: Any) -> np.ndarray:
+        obs = np.asarray(obs, dtype=np.float32)
+        if (
+            self.target_observation_dim is not None
+            and obs.shape[-1] > self.target_observation_dim
+        ):
+            obs = obs[..., : self.target_observation_dim]
+        return obs
 
     def toggle_terminate_on_success(self, value: bool) -> None:
         self.terminate_on_success = bool(value)
@@ -54,7 +78,7 @@ class _OldGymToGymnasium(gym.Env):
         obs = self.env.reset()
         if isinstance(obs, tuple):
             obs = obs[0]
-        return np.asarray(obs, dtype=np.float32), {}
+        return self._format_obs(obs), {}
 
     def step(self, action):
         obs, reward, done, info = self.env.step(np.asarray(action, dtype=np.float32))
@@ -70,7 +94,7 @@ class _OldGymToGymnasium(gym.Env):
                 "l": int(self._episode_length),
             }
         return (
-            np.asarray(obs, dtype=np.float32),
+            self._format_obs(obs),
             float(reward),
             done,
             False,
@@ -191,7 +215,13 @@ class ContinualWorldV1Config(EnvConfig):
             ) from exc
         return get_single_env
 
-    def _make_env_fn(self, task_name: str, one_hot_idx: int, one_hot_len: int) -> Callable:
+    def _make_env_fn(
+        self,
+        task_name: str,
+        one_hot_idx: int,
+        one_hot_len: int,
+        target_observation_dim: int,
+    ) -> Callable:
         def make_env():
             get_single_env = self._import_cw_envs()
             old_env = get_single_env(
@@ -204,6 +234,7 @@ class ContinualWorldV1Config(EnvConfig):
                 old_env,
                 task_name=task_name,
                 terminate_on_success=self.terminate_on_success,
+                target_observation_dim=target_observation_dim,
             )
 
         return make_env
@@ -219,20 +250,22 @@ class ContinualWorldV1Config(EnvConfig):
         if self.task_name is not None and num_envs is not None:
             tasks = [self.task_name for _ in range(max(1, int(num_envs)))]
         one_hot_len = len(tasks) if self.use_one_hot else 1
+        target_observation_dim = int(self.observation_space.shape[-1])
         env_fns = [
             self._make_env_fn(
                 task_name,
                 one_hot_idx=(idx if self.use_one_hot else 0),
                 one_hot_len=one_hot_len,
+                target_observation_dim=target_observation_dim,
             )
             for idx, task_name in enumerate(tasks)
         ]
         strategy = vector_strategy or self.vector_strategy
         vector_cls = gym.vector.AsyncVectorEnv if strategy == "async" else gym.vector.SyncVectorEnv
-        envs = vector_cls(
-            env_fns,
-            autoreset_mode=AutoresetMode.SAME_STEP,
-        )
+        vector_kwargs = {"autoreset_mode": AutoresetMode.SAME_STEP}
+        if len(set(tasks)) > 1:
+            vector_kwargs["observation_mode"] = "different"
+        envs = vector_cls(env_fns, **vector_kwargs)
         envs.reset(seed=seed)
         return envs
 

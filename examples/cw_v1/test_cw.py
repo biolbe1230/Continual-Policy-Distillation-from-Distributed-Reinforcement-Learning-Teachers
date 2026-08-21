@@ -8,7 +8,7 @@ import tyro
 
 mp.set_start_method("spawn", force=True)
 
-from metaworld_algorithms.cw_v1.metrics import write_all_cw_v1_outputs_from_run
+from metaworld_algorithms.cw_v1.metrics import write_cw_metrics_from_run
 from examples.cw_v1.train_cw import Args as TrainArgs
 from examples.cw_v1.train_cw import build_run
 
@@ -36,10 +36,8 @@ def main() -> None:
         poll_interval=args.poll_interval,
         wait_for_training=args.wait_for_training,
     )
-    outputs = write_all_cw_v1_outputs_from_run(args.data_dir.absolute() / run.run_name)
-    print("[CW-v1 Test] wrote metrics/artifacts:")
-    for name, path in sorted(outputs.items()):
-        print(f"  {name}: {path}")
+    summary_path = write_cw_metrics_from_run(args.data_dir.absolute() / run.run_name)
+    print(f"[CW-v1 Test] wrote summary: {summary_path}")
 
 
 if __name__ == "__main__":

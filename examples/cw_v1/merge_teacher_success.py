@@ -25,6 +25,46 @@ def _extract_task_results(payload: dict) -> dict[str, dict]:
     return task_results
 
 
+def _compact_task_result(task_name: str, value: dict) -> dict:
+    metadata = value.get("teacher_metadata")
+    if not isinstance(metadata, dict):
+        metadata = value.get("export_metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    modes = value.get("modes")
+    compact = {
+        "task": value.get("task", task_name),
+        "mean_success": value.get("mean_success"),
+        "mean_final_success": value.get("mean_final_success"),
+        "mean_return": value.get("mean_return"),
+        "num_episodes": value.get("num_episodes"),
+        "primary_mode": value.get("primary_mode"),
+        "deterministic": value.get("deterministic"),
+        "checkpoint_kind": value.get("checkpoint_kind"),
+        "teacher_path": value.get("teacher_path") or value.get("teacher_weights"),
+        "per_task_success": value.get("per_task_success"),
+        "modes": modes if isinstance(modes, dict) else None,
+        "teacher_info": {
+            key: metadata[key]
+            for key in (
+                "task",
+                "task_index",
+                "algorithm",
+                "source",
+                "export_kind",
+                "randomization",
+                "checkpoint_kind",
+                "best_model_mode",
+                "teacher_root",
+                "training_best_success",
+                "export_eval_success",
+            )
+            if key in metadata
+        },
+    }
+    return {key: val for key, val in compact.items() if val is not None}
+
+
 def main() -> None:
     args = tyro.cli(Args)
     merged = {}
@@ -35,7 +75,12 @@ def main() -> None:
         with open(input_path, "r") as f:
             payload = json.load(f)
         task_results = _extract_task_results(payload)
-        merged.update(task_results)
+        merged.update(
+            {
+                task_name: _compact_task_result(task_name, result)
+                for task_name, result in task_results.items()
+            }
+        )
         sources.append(str(input_path))
 
     args.output_path.parent.mkdir(parents=True, exist_ok=True)

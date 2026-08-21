@@ -11,8 +11,6 @@ import enum
 import importlib
 import contextlib
 import pickle
-import matplotlib.pyplot as plt
-import seaborn as sns
 import jax.numpy as jnp
 import numpy as np
 import wandb
@@ -1163,14 +1161,29 @@ class Run:
 
     def _load_external_best_task_success(self) -> dict[str, float]:
         """Read watcher results when they are available, without touching stage metadata."""
-        results_path = self._get_data_dir() / "checkpoint_eval_success.npy"
-        meta_path = self._get_data_dir() / "checkpoint_eval_meta.json"
-        if not results_path.exists() or not meta_path.exists():
+        data_dir = self._get_data_dir()
+        eval_meta_path = data_dir / "student_eval_meta.json"
+        legacy_eval_meta_path = data_dir / "eval_stages_meta.json"
+        legacy_results_path = data_dir / "checkpoint_eval_success.npy"
+        legacy_meta_path = data_dir / "checkpoint_eval_meta.json"
+        if eval_meta_path.exists():
+            meta_path = eval_meta_path
+        elif legacy_eval_meta_path.exists():
+            meta_path = legacy_eval_meta_path
+        elif legacy_results_path.exists() and legacy_meta_path.exists():
+            meta_path = legacy_meta_path
+        else:
             return {}
         try:
-            matrix = np.load(results_path)
             with open(meta_path, "r") as f:
                 meta = json.load(f)
+            matrix_payload = meta.get("checkpoint_eval_success")
+            if matrix_payload is not None:
+                matrix = np.asarray(matrix_payload, dtype=np.float32)
+            elif legacy_results_path.exists():
+                matrix = np.load(legacy_results_path)
+            else:
+                return {}
             tasks = list(meta.get("tasks", []))
             best_checkpoints = meta.get("best_checkpoints", {})
             scores: dict[str, float] = {}
@@ -2231,9 +2244,20 @@ class Run:
         if not task_names:
             task_names = self._get_curriculum_tasks()
         max_stage = min(len(task_names), max(stage_tasks, default=0))
-        results_path = data_dir / "checkpoint_eval_success.npy"
-        meta_path = data_dir / "checkpoint_eval_meta.json"
-        eval_stage_meta_path = data_dir / "eval_stages_meta.json"
+        eval_stage_meta_path = data_dir / "student_eval_meta.json"
+        legacy_eval_stage_meta_path = data_dir / "eval_stages_meta.json"
+        legacy_results_path = data_dir / "checkpoint_eval_success.npy"
+        legacy_meta_path = data_dir / "checkpoint_eval_meta.json"
+        if (
+            not eval_stage_meta_path.exists()
+            and legacy_eval_stage_meta_path.exists()
+        ):
+            with open(legacy_eval_stage_meta_path, "r") as f:
+                legacy_eval_meta = json.load(f)
+            tmp_path = eval_stage_meta_path.with_suffix(".tmp")
+            with open(tmp_path, "w") as f:
+                json.dump(legacy_eval_meta, f, indent=4)
+            os.replace(tmp_path, eval_stage_meta_path)
         matrix = np.full((max_stage, len(task_names)), np.nan, dtype=np.float32)
         teacher_success_rates, eval_stage_meta = self._evaluate_or_load_teacher_success_rates(
             task_names,
@@ -2241,18 +2265,26 @@ class Run:
             stage_tasks,
             eval_stage_meta_path,
         )
-        meta = {}
-        if meta_path.exists():
-            with open(meta_path, "r") as f:
-                meta = json.load(f)
+        meta = eval_stage_meta
+        matrix_payload = meta.get("checkpoint_eval_success")
+        if matrix_payload is not None:
+            saved = np.asarray(matrix_payload, dtype=np.float32)
+            if saved.shape == matrix.shape:
+                matrix = saved
+            else:
+                meta = {}
+        elif legacy_meta_path.exists():
+            with open(legacy_meta_path, "r") as f:
+                legacy_meta = json.load(f)
             if (
-                meta.get("tasks") == task_names
-                and int(meta.get("num_episodes", -1)) == num_episodes
-                and results_path.exists()
+                legacy_meta.get("tasks") == task_names
+                and int(legacy_meta.get("num_episodes", -1)) == num_episodes
+                and legacy_results_path.exists()
             ):
-                saved = np.load(results_path)
+                saved = np.load(legacy_results_path)
                 if saved.shape == matrix.shape:
                     matrix = saved.astype(np.float32)
+                    meta.update(legacy_meta)
                 else:
                     meta = {}
         best_scores = {
@@ -2383,6 +2415,15 @@ class Run:
             array = np.nan_to_num(array, nan=0.0)
             return float(np.mean(array))
 
+        def matrix_to_json(array: np.ndarray) -> list[list[float | None]]:
+            return [
+                [
+                    None if not np.isfinite(value) else float(value)
+                    for value in row
+                ]
+                for row in np.asarray(array, dtype=np.float32)
+            ]
+
         def compute_stage_metrics(stage_number: int, row: np.ndarray) -> dict[str, float]:
             current_tasks = list(stage_tasks.get(stage_number, []))
             previous_tasks = [
@@ -2512,19 +2553,6 @@ class Run:
 
         def save_progress() -> None:
             refresh_best_stage_metrics()
-            np.save(results_path, matrix)
-            payload = {
-                "tasks": task_names,
-                "num_episodes": num_episodes,
-                "evaluated_checkpoints": sorted(evaluated),
-                "best_scores": {str(key): value for key, value in best_scores.items()},
-                "best_checkpoints": {str(key): value for key, value in best_checkpoints.items()},
-                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
-            }
-            tmp_path = meta_path.with_suffix(".tmp")
-            with open(tmp_path, "w") as f:
-                json.dump(payload, f, indent=4)
-            os.replace(tmp_path, meta_path)
             eval_stage_meta.update(
                 {
                     "tasks": task_names,
@@ -2534,6 +2562,7 @@ class Run:
                     },
                     "teacher_num_episodes": int(num_episodes),
                     "teacher_success_rates": teacher_success_rates,
+                    "checkpoint_eval_success": matrix_to_json(matrix),
                     "evaluated_checkpoints": sorted(evaluated),
                     "best_scores": {
                         str(key): value
@@ -2662,54 +2691,6 @@ class Run:
 
         if self._wandb_enabled:
             flush_ordered_wandb_logs()
-
-        # Plot only the cumulative best matrix. NaN rows/cells remain visibly
-        # incomplete when the watcher is intentionally stopped mid-training.
-        num_rows, num_cols = matrix.shape
-        fig_width = max(12.0, min(36.0, 0.45 * num_cols + 4.0))
-        fig_height = max(8.0, min(36.0, 0.42 * num_rows + 3.0))
-        annot_enabled = num_rows * num_cols <= 2_500
-        annot = None
-        if annot_enabled:
-            annot = np.empty(matrix.shape, dtype=object)
-            for row_idx in range(num_rows):
-                for col_idx in range(num_cols):
-                    value = matrix[row_idx, col_idx]
-                    annot[row_idx, col_idx] = (
-                        "" if np.isnan(value) else str(int(round(float(value) * 100)))
-                    )
-        annotation_font = max(4.0, min(8.0, 220.0 / max(num_rows, num_cols, 1)))
-        heatmap_path = data_dir / "checkpoint_best_success_heatmap.png"
-        fig, ax = plt.subplots(figsize=(fig_width, fig_height))
-        sns.heatmap(
-            matrix,
-            mask=np.isnan(matrix),
-            annot=annot,
-            fmt="",
-            cmap="Blues",
-            vmin=0.0,
-            vmax=1.0,
-            square=False,
-            linewidths=0.15 if max(num_rows, num_cols) <= 50 else 0.0,
-            linecolor="white",
-            xticklabels=[str(index) for index in range(1, len(task_names) + 1)],
-            yticklabels=[str(index) for index in range(1, max_stage + 1)],
-            annot_kws={"fontsize": annotation_font},
-            cbar_kws={"shrink": 0.8, "label": "success"},
-            ax=ax,
-        )
-        ax.set_xlabel("Task")
-        ax.set_ylabel("Best checkpoint stage")
-        ax.set_title("Best checkpoint success by stage and task")
-        ax.tick_params(axis="both", labelsize=max(6.0, annotation_font))
-        fig.tight_layout()
-        fig.savefig(heatmap_path, dpi=220)
-        if self._wandb_enabled and eval_best_wandb_next_stage > max_stage:
-            wandb.log(
-                {"eval_best/success_heatmap": wandb.Image(fig)},
-                step=max_stage + 1,
-            )
-        plt.close(fig)
 
 
 

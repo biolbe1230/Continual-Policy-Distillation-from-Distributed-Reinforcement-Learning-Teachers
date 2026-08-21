@@ -6,6 +6,7 @@ from dataclasses import dataclass,field
 from typing import Literal
 from typing_extensions import Self
 from typing_extensions import override, List
+import importlib.util
 import jax
 import jax.numpy as jnp
 import jax.flatten_util
@@ -14,6 +15,7 @@ import optax
 import gymnasium as gym
 import copy
 import dataclasses
+import pathlib
 from flax.core.frozen_dict import freeze, unfreeze
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jaxtyping import Array, Float
@@ -25,7 +27,41 @@ import matplotlib.pyplot as plt
 from flax import struct
 from flax.core import FrozenDict
 from collections.abc import Callable
-# from trac_optimizer.experimental.jax.trac import start_trac
+
+def _load_trac_start_fn():
+    try:
+        from trac_optimizer.experimental.jax.trac import start_trac
+
+        return start_trac, None
+    except ImportError as error:
+        import_error = error
+
+    package_spec = importlib.util.find_spec("trac_optimizer")
+    if package_spec is None or package_spec.submodule_search_locations is None:
+        return None, import_error
+
+    for package_dir in package_spec.submodule_search_locations:
+        trac_path = pathlib.Path(package_dir) / "experimental" / "jax" / "trac.py"
+        if not trac_path.exists():
+            continue
+        module_spec = importlib.util.spec_from_file_location(
+            "_trac_optimizer_experimental_jax_trac",
+            trac_path,
+        )
+        if module_spec is None or module_spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(module_spec)
+        try:
+            module_spec.loader.exec_module(module)
+        except ImportError as error:
+            return None, error
+        return getattr(module, "start_trac", None), None
+
+    return None, import_error
+
+
+_start_trac = None
+_start_trac_import_error = None
 
 from flax.training.train_state import TrainState
 from jaxtyping import Array, Float, PRNGKeyArray, PyTree
@@ -161,6 +197,25 @@ def _match_mask_to_params(mask_tree: FrozenDict | dict | None, params: FrozenDic
     matched = unflatten_dict(matched_flat)
     return freeze(matched) if params_is_frozen else matched
 
+
+def _maybe_start_trac(
+    optimizer: optax.GradientTransformation,
+    use_trac: bool,
+    context: str,
+) -> optax.GradientTransformation:
+    global _start_trac, _start_trac_import_error
+    if not use_trac:
+        return optimizer
+    if _start_trac is None and _start_trac_import_error is None:
+        _start_trac, _start_trac_import_error = _load_trac_start_fn()
+    if _start_trac is None:
+        raise ImportError(
+            "CPDConfig.use_trac=True requires the TRAC optimizer package. "
+            "Install it with `pip install trac-optimizer`."
+        ) from _start_trac_import_error
+    print(f"\033[34m[{context}] Using TRAC optimizer.\033[0m")
+    return _start_trac(optimizer)
+
             
 @dataclass(frozen=True)
 class CPDConfig(AlgorithmConfig):
@@ -192,7 +247,7 @@ class CPDConfig(AlgorithmConfig):
     use_task_id: bool = False
     task_router_loss_coef: float = 1.0
     orthogonal_grad_projection: bool = True
-    orthogonal_grad_projection_scope: Literal["moe", "gate", "all"] = "moe"
+    orthogonal_grad_projection_scope: Literal["moe", "gate", "all"] = "all"
     orthogonal_grad_projection_eps: float = 1e-8
     router_replay_loss_coef: float = 0.0
     router_current_target_loss_coef: float = 0.0
@@ -306,10 +361,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         else:
             raise ValueError(f"Unsupported CPD policy config: {type(config.policy_config)}")
             
-        optimizer = optax.adam(learning_rate=config.learning_rate)
-        # if config.use_trac:
-        #     print("Using trac initialize")
-        #     optimizer = start_trac(optimizer)
+        optimizer = _maybe_start_trac(
+            optax.adam(learning_rate=config.learning_rate),
+            config.use_trac,
+            "CPD init",
+        )
 
         policy = TrainState.create(
             apply_fn=policy_net.apply,
@@ -480,7 +536,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         policy_kind = self.policy_kind
         dropout_key = self.stats.get("dropout_key", jax.random.PRNGKey(42))
         fisher_sum = jax.tree_util.tree_map(jnp.zeros_like, params)
-        batches = 0
+        fisher_weight = 0.0
 
         @jax.jit
         def fisher_batch(
@@ -490,44 +546,79 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             task_ids_batch: Array,
             sample_weights: Array,
         ):
-            def loss_fn(loss_params: FrozenDict) -> Array:
+            def single_loss(
+                loss_params: FrozenDict,
+                obs_sample: Array,
+                mean_sample: Array,
+                task_id_sample: Array,
+                sample_weight: Array,
+            ) -> Array:
                 rngs = {"dropout": dropout_key}
+                obs_sample = obs_sample[None, ...]
+                mean_sample = mean_sample[None, ...]
+                sample_weight = sample_weight.reshape((1,))
                 if policy_kind == "BRMoEPolicy":
                     dist, _ = apply_fn(
                         loss_params,
-                        obs_batch,
-                        task_ids=task_ids_batch,
+                        obs_sample,
+                        task_ids=task_id_sample.reshape((1,)),
                         deterministic=True,
                         rngs=rngs,
                     )
                 elif policy_kind == "SeqTransformerPolicy":
                     dist, _ = apply_fn(
                         loss_params,
-                        obs_batch,
+                        obs_sample,
                         deterministic=True,
-                        sample_weights=sample_weights,
+                        sample_weights=sample_weight,
                         rngs=rngs,
                     )
                 else:
                     dist, _ = apply_fn(
                         loss_params,
-                        obs_batch,
+                        obs_sample,
                         deterministic=True,
                         rngs=rngs,
                     )
-                values = jnp.mean(jnp.square(dist.mode() - means_batch), axis=-1)
-                return (
-                    jnp.sum(values.reshape((-1,)) * sample_weights)
-                    / jnp.maximum(jnp.sum(sample_weights), 1e-8)
+                value = jnp.mean(jnp.square(dist.mode() - mean_sample), axis=-1)
+                return jnp.nan_to_num(
+                    value.reshape(()),
+                    nan=0.0,
+                    posinf=0.0,
+                    neginf=0.0,
                 )
 
-            grads = jax.grad(loss_fn)(current_params)
-            return jax.tree_util.tree_map(
-                lambda grad: jnp.square(
-                    jnp.nan_to_num(grad, nan=0.0, posinf=0.0, neginf=0.0)
-                ),
-                grads,
+            def add_sample_fisher(carry, sample):
+                obs_sample, mean_sample, task_id_sample, sample_weight = sample
+                grads = jax.grad(single_loss)(
+                    current_params,
+                    obs_sample,
+                    mean_sample,
+                    task_id_sample,
+                    sample_weight,
+                )
+                carry = jax.tree_util.tree_map(
+                    lambda total, grad: total
+                    + sample_weight
+                    * jnp.square(
+                        jnp.nan_to_num(
+                            grad,
+                            nan=0.0,
+                            posinf=0.0,
+                            neginf=0.0,
+                        )
+                    ),
+                    carry,
+                    grads,
+                )
+                return carry, None
+
+            batch_fisher, _ = jax.lax.scan(
+                add_sample_fisher,
+                jax.tree_util.tree_map(jnp.zeros_like, current_params),
+                (obs_batch, means_batch, task_ids_batch, sample_weights),
             )
+            return batch_fisher, jnp.sum(sample_weights)
 
         for start in range(0, sample_count, batch_size):
             batch_indices = selected[start:start + batch_size]
@@ -551,7 +642,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             )
             weights = np.zeros((batch_size,), dtype=np.float32)
             weights[:valid_count] = 1.0
-            batch_fisher = fisher_batch(
+            batch_fisher, batch_weight = fisher_batch(
                 params,
                 jnp.asarray(observations[batch_indices]),
                 jnp.asarray(teacher_means[batch_indices]),
@@ -563,10 +654,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 fisher_sum,
                 batch_fisher,
             )
-            batches += 1
+            fisher_weight += float(jax.device_get(batch_weight))
 
         return jax.tree_util.tree_map(
-            lambda value: value / max(1, batches),
+            lambda value: value / max(1.0, fisher_weight),
             fisher_sum,
         )
 
@@ -819,9 +910,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         else:
             task_ids = None
 
-        distill_optimizer = optax.adam(learning_rate)
-        # if self.CPD_config_copy.use_trac:
-        #     distill_optimizer = start_trac(distill_optimizer)
+        distill_optimizer = _maybe_start_trac(
+            optax.adam(learning_rate),
+            self.CPD_config_copy.use_trac,
+            "CPD legacy update",
+        )
 
         distill_policy_state = TrainState.create(
             apply_fn=self.policy.apply_fn,
@@ -1223,7 +1316,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
 
         # Weight decay independently updates parameters even when their gradient is
         # masked to zero. Plain Adam therefore gives genuinely frozen parameters.
-        distill_optimizer = optax.adam(learning_rate=learning_rate)
+        distill_optimizer = _maybe_start_trac(
+            optax.adam(learning_rate=learning_rate),
+            self.CPD_config_copy.use_trac,
+            "CPD train",
+        )
 
         distill_policy_state = TrainState.create(
             apply_fn=self.policy.apply_fn,
@@ -1564,7 +1661,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 )
                 continual_regularization_loss = kl_lambda * kl_reg_raw
 
-            def add_router_logs(logs: dict) -> dict:
+            def add_router_logs(logs: dict, distill_loss_value: Array) -> dict:
                 if task_router_loss_enabled:
                     logs["losses/task_router_loss"] = task_router_loss_term
                 if router_full_balance_loss_coef != 0.0:
@@ -1582,6 +1679,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 if use_ewc_regularization or use_kl_regularization:
                     logs["losses/continual_regularization_loss"] = (
                         continual_regularization_loss
+                    )
+                    logs["losses/continual_regularization_to_distill_ratio"] = (
+                        continual_regularization_loss
+                        / jnp.maximum(jnp.abs(distill_loss_value), 1e-8)
                     )
                 logs["expert_assign"] = (expert_assign, expert_weight)
                 return logs
@@ -1611,7 +1712,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     "losses/aux_loss": aux_loss * aux_loss_coefficient,
                     "losses/aux_loss_raw": aux_loss,
                     "charts/aux_loss_coef": aux_loss_coefficient,
-                })
+                }, kl_loss)
             elif self.distill_loss == "pureMSE":
                 student_means = center_dist.mode()
                 mse_loss = weighted_mean(
@@ -1628,11 +1729,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     + continual_regularization_loss
                 )
                 return loss, add_router_logs({
-                    "losses/distill_mse_loss": loss, 
+                    "losses/distill_mse_loss": mse_loss,
                     "losses/aux_loss": aux_loss * aux_loss_coefficient, 
                     "losses/aux_loss_raw": aux_loss,
                     "charts/aux_loss_coef": aux_loss_coefficient,
-                })
+                }, mse_loss)
             elif self.distill_loss == "MSE":
                 student_means = center_dist.mode()
                 loss = weighted_mean(
@@ -1659,7 +1760,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     "losses/aux_loss": aux_loss * aux_loss_coefficient,
                     "losses/aux_loss_raw": aux_loss,
                     "charts/aux_loss_coef": aux_loss_coefficient,
-                })
+                }, tmp_loss)
 
         # 获取 param_mask（在 JIT 外部）
         param_mask = getattr(self, "_param_mask", None)
@@ -2471,11 +2572,26 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                     wandb_enabled=wandb_enabled,
                     prefix="experts/train_assignment",
                 )
+                regularizer_suffix = ""
+                regularizer_loss = loss_logs.get(
+                    "losses/continual_regularization_loss"
+                )
+                regularizer_ratio = loss_logs.get(
+                    "losses/continual_regularization_to_distill_ratio"
+                )
+                if regularizer_loss is not None and regularizer_ratio is not None:
+                    regularizer_loss_float = float(jax.device_get(regularizer_loss))
+                    regularizer_ratio_float = float(jax.device_get(regularizer_ratio))
+                    regularizer_suffix = (
+                        f", regularizer={regularizer_loss_float:.6f}, "
+                        f"regularizer/distill={regularizer_ratio_float:.6f}"
+                    )
                 print(
                     f"[CPD train] update_step={update_steps_done}/{total_update_steps}, "
                     f"global_step={self.stats['step']}, loss={mean_recent_loss:.6f}, "
                     f"updates/s={sps:.2f}, sample={interval_sample_time:.3f}s, "
                     f"transfer={interval_transfer_time:.3f}s, update={interval_update_time:.3f}s"
+                    f"{regularizer_suffix}"
                     + (
                         f", epoch={epoch_index + 1}/{distill_num_epochs}, "
                         f"epoch_time={epoch_seconds:.3f}s"
@@ -3032,9 +3148,11 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             element_wise_masking(param_mask)
         )
 
-        # if new_config.use_trac:
-        #     print("\033[34m[CPD Expand] Using TRAC optimizer.\033[0m")
-        #     optimizer_chain = start_trac(optimizer_chain)
+        optimizer_chain = _maybe_start_trac(
+            optimizer_chain,
+            new_config.use_trac,
+            "CPD expand",
+        )
 
         new_policy_state = TrainState.create(
             apply_fn=new_policy_net.apply,

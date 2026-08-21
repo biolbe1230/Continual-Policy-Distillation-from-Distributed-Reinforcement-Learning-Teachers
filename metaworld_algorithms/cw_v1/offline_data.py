@@ -205,6 +205,9 @@ class OfflineDataRunMixin:
     def _external_teacher_success_path(self) -> pathlib.Path:
         if self.teacher_success_path is not None:
             return pathlib.Path(self.teacher_success_path).expanduser().absolute()
+        path = self._get_data_dir() / "teacher_eval_meta.json"
+        if path.exists():
+            return path
         return self._get_data_dir() / "cw_v1_teacher_eval.json"
 
     def _evaluate_or_load_teacher_success_rates(
