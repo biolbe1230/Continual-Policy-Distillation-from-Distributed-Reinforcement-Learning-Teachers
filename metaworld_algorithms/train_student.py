@@ -20,6 +20,7 @@ import random
 import pathlib
 import multiprocessing as mp
 import gc
+import dataclasses
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from orbax.checkpoint import PyTreeCheckpointer
 from jaxtyping import Array
@@ -239,8 +240,10 @@ class Run:
     distill_total_steps: int = 2_000
     log_frequency: int = 100
     save_frequency: int = 500
+    eval_frequency: int = 0
     eval_num_episodes: int = 10
     eval_terminate_on_success: bool = False
+    ft_reference_eval_path: pathlib.Path | None = None
     plateau_threshold: float = 1e-5
     plateau_patience: int = 3
     disable_param_freeze: bool = False
@@ -248,6 +251,7 @@ class Run:
     collect_workers_per_device: int = 1
     curriculum_tasks: list[str] | None = None
     stage_group_size: int = 1
+    save_single_task_baselines: bool = True
 
     # Resume params
     resume: bool = False
@@ -322,6 +326,10 @@ class Run:
     def __post_init__(self) -> None:
         self._timestamp = str(int(time.time()))
         self._wandb_enabled = False
+        if int(self.eval_frequency) < 0:
+            raise ValueError("eval_frequency must be non-negative.")
+        if int(self.eval_frequency) > 0 and int(self.eval_num_episodes) <= 0:
+            raise ValueError("eval_num_episodes must be positive when online evaluation is enabled.")
         if getattr(self.central_algorithm_config, "use_te", False):
             raise ValueError("The CPD/CKA-CPD student pipeline does not support TE.")
         get_algorithm_for_config(self.test_worker_config)
@@ -331,6 +339,162 @@ class Run:
 
     def _get_data_dir(self) -> pathlib.Path:
         return self.data_dir.absolute() / self.run_name
+
+    def _get_online_eval_meta_path(self) -> pathlib.Path:
+        return self._get_data_dir() / "online_eval_meta.json"
+
+    def _load_online_eval_meta(self) -> dict:
+        path = self._get_online_eval_meta_path()
+        if self.resume and path.exists():
+            try:
+                with open(path, "r") as handle:
+                    payload = json.load(handle)
+                if isinstance(payload, dict):
+                    payload.setdefault("stage_curves", {})
+                    return payload
+            except (OSError, json.JSONDecodeError):
+                print(f"[OnlineEval] Could not reuse malformed metadata: {path}")
+        return {
+            "run_name": self.run_name,
+            "eval_frequency": int(self.eval_frequency),
+            "eval_num_episodes": int(self.eval_num_episodes),
+            "stage_curves": {},
+        }
+
+    def _save_online_eval_meta(self) -> None:
+        path = self._get_online_eval_meta_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(self._online_eval_meta)
+        payload["updated_at"] = time.strftime(
+            "%Y-%m-%d %H:%M:%S",
+            time.localtime(),
+        )
+        tmp_path = path.with_suffix(".tmp")
+        with open(tmp_path, "w") as handle:
+            json.dump(payload, handle, indent=4)
+        os.replace(tmp_path, path)
+
+    def _evaluate_online_stage(
+        self,
+        stage_number: int,
+        current_tasks: list[str],
+        model: Algorithm,
+        checkpoint_progress: int,
+    ) -> None:
+        """Evaluate one stage checkpoint on CPU without touching pmap state."""
+        if self.eval_frequency <= 0 or len(current_tasks) != 1:
+            return
+        cpu_devices = jax.devices("cpu")
+        if not cpu_devices:
+            raise RuntimeError("Online evaluation requires a CPU JAX device.")
+        cpu = cpu_devices[0]
+        eval_config = self._make_single_task_env_config(
+            current_tasks[0],
+            terminate_on_success=self.eval_terminate_on_success,
+        )
+        eval_env = None
+        try:
+            with jax.default_device(cpu):
+                # ``model`` is the unreplicated snapshot supplied by CPD after
+                # its multi-GPU update.  Move only policy parameters: moving
+                # the whole CPD object would also visit non-array leaves such
+                # as CPDConfig, which JAX cannot place on a device.
+                cpu_params = jax.device_put(model.policy.params, cpu)
+                eval_model = model.replace(
+                    policy=model.policy.replace(params=cpu_params),
+                )
+                stats = dict(eval_model.stats)
+                stats["current_test_envs"] = len(current_tasks)
+                eval_model = eval_model.replace(stats=stats)
+                eval_env = eval_config.spawn(
+                    seed=self.seed + stage_number * 100_000 + checkpoint_progress
+                )
+                mean_success, mean_return, mean_per_task = eval_config.evaluate(
+                    eval_env,
+                    eval_model,
+                    num_episodes=int(self.eval_num_episodes),
+                )
+        finally:
+            if eval_env is not None:
+                eval_env.close()
+
+        stage_key = f"stage{stage_number}"
+        stage_data = self._online_eval_meta.setdefault("stage_curves", {}).setdefault(
+            stage_key,
+            {
+                "task": current_tasks[0],
+                "evaluations": [],
+            },
+        )
+        stage_data["task"] = current_tasks[0]
+        evaluations = [
+            item
+            for item in stage_data.get("evaluations", [])
+            if int(item.get("epoch", -1)) != int(checkpoint_progress)
+        ]
+        evaluations.append(
+            {
+                "epoch": int(checkpoint_progress),
+                "relative_progress": float(checkpoint_progress)
+                / max(1, int(getattr(self, "distill_num_epochs", checkpoint_progress))),
+                "mean_success": float(mean_success),
+                "mean_return": float(mean_return),
+                "success_per_task": {
+                    task: float(value)
+                    for task, value in mean_per_task.items()
+                },
+            }
+        )
+        stage_data["evaluations"] = sorted(
+            evaluations,
+            key=lambda item: int(item.get("epoch", 0)),
+        )
+        self._save_online_eval_meta()
+        print(
+            f"[OnlineEval] stage={stage_number}, epoch={checkpoint_progress}, "
+            f"task={current_tasks[0]}, success={float(mean_success):.4f}"
+        )
+
+    def _finalize_online_eval(self) -> None:
+        if self.eval_frequency <= 0:
+            return
+        if not self._online_eval_meta.get("stage_curves"):
+            self._save_online_eval_meta()
+            print("[OnlineEval] No single-task stages; skipping curve/FT finalization.")
+            return
+        reference_meta = None
+        if self.ft_reference_eval_path is not None:
+            reference_path = pathlib.Path(self.ft_reference_eval_path).expanduser()
+            if not reference_path.exists():
+                raise FileNotFoundError(
+                    f"Missing FT reference online evaluation: {reference_path}"
+                )
+            with open(reference_path, "r") as handle:
+                reference_meta = json.load(handle)
+            from metaworld_algorithms.cw_v1.metrics import compute_online_auc_ft
+
+            forward_transfer = compute_online_auc_ft(
+                reference_meta,
+                self._online_eval_meta,
+            )
+            self._online_eval_meta["forward_transfer"] = forward_transfer
+            self._online_eval_meta["average_forward_transfer_raw"] = forward_transfer[
+                "average_forward_transfer_raw"
+            ]
+            self._online_eval_meta["average_forward_transfer_normalized"] = forward_transfer[
+                "average_forward_transfer_normalized"
+            ]
+            self._online_eval_meta["ft_reference_eval_path"] = str(reference_path)
+        self._save_online_eval_meta()
+        from metaworld_algorithms.cw_v1.metrics import write_online_eval_plot
+
+        plot_path = write_online_eval_plot(
+            self._get_data_dir(),
+            self._online_eval_meta,
+            reference_meta=reference_meta,
+        )
+        self._online_eval_meta["plot_path"] = str(plot_path)
+        self._save_online_eval_meta()
 
     def _get_stage_meta_path(self) -> pathlib.Path:
         return self._get_data_dir() / "stages_meta.json"
@@ -1315,27 +1479,47 @@ class Run:
             **wandb_kwargs
         )
 
-    def _save_stage_checkpoint(self, stage_number: int, update_step: int) -> None:
-        """Persist a train-only checkpoint without evaluating the model."""
+    def _save_stage_checkpoint(
+        self,
+        stage_number: int,
+        checkpoint_progress: int,
+        *,
+        model: Algorithm | None = None,
+        prefix: str = "",
+    ) -> None:
+        """Persist a train-only checkpoint without evaluating the model.
+
+        ``checkpoint_progress`` is an epoch label for epoch-mode distillation.
+        The model still retains its cumulative optimizer step in ``stats``.
+        ``prefix='base'`` is used for single-task FT reference checkpoints.
+        """
+        checkpoint_name = (
+            f"{prefix}_{int(checkpoint_progress)}"
+            if prefix
+            else str(int(checkpoint_progress))
+        )
         checkpoint_dir = (
             self._get_data_dir()
             / f"stage_{stage_number}"
             / "checkpoints"
-            / str(int(update_step))
+            / checkpoint_name
         )
         checkpoint_dir.parent.mkdir(parents=True, exist_ok=True)
         if checkpoint_dir.exists():
             shutil.rmtree(checkpoint_dir)
+        checkpoint_model = self.central_model if model is None else model
         PyTreeCheckpointer().save(
             checkpoint_dir.absolute(),
-            self.central_model.policy.params,
+            checkpoint_model.policy.params,
         )
         # The watcher only considers checkpoints with this marker. This avoids
         # restoring an Orbax directory while the training process is writing it.
         (checkpoint_dir.parent / f".{checkpoint_dir.name}.complete").touch()
         print(
-            f"\033[1;34m[Checkpoint] Saved stage {stage_number} update "
-            f"{int(update_step)} to {checkpoint_dir}\033[0m"
+            f"\033[1;34m[Checkpoint] Saved stage {stage_number} "
+            f"progress={int(checkpoint_progress)} prefix={prefix or 'student'} "
+            f"optimizer_step={int(checkpoint_model.stats.get('step', 0))} "
+            f"to {checkpoint_dir}\033[0m"
         )
 
     def _load_params(self, save_name: str | pathlib.Path) -> None:
@@ -1396,22 +1580,172 @@ class Run:
             f"from {state_path}"
         )
 
-    def _stage_checkpoint_paths(self, stage_number: int) -> list[pathlib.Path]:
+    def _stage_checkpoint_paths(
+        self,
+        stage_number: int,
+        prefix: str = "",
+    ) -> list[pathlib.Path]:
         checkpoint_dir = self._get_data_dir() / f"stage_{stage_number}" / "checkpoints"
         if not checkpoint_dir.exists():
             return []
         paths = []
         for path in checkpoint_dir.iterdir():
-            if not path.is_dir() or not path.name.isdigit():
+            if not path.is_dir():
+                continue
+            if prefix:
+                expected_prefix = f"{prefix}_"
+                if not path.name.startswith(expected_prefix):
+                    continue
+                progress_name = path.name[len(expected_prefix):]
+                if not progress_name.isdigit():
+                    continue
+            elif not path.name.isdigit():
                 continue
             marker = checkpoint_dir / f".{path.name}.complete"
             if marker.exists():
                 paths.append(path)
-        return sorted(paths, key=lambda path: int(path.name))
+        return sorted(
+            paths,
+            key=lambda path: int(path.name[len(prefix) + 1:]) if prefix else int(path.name),
+        )
 
     def _latest_stage_checkpoint(self, stage_number: int) -> pathlib.Path | None:
         paths = self._stage_checkpoint_paths(stage_number)
         return paths[-1] if paths else None
+
+    def _stage_baseline_checkpoint_paths(self, stage_number: int) -> list[pathlib.Path]:
+        return self._stage_checkpoint_paths(stage_number, prefix="base")
+
+    def _stage_progress_target(self) -> int:
+        distill_epochs = getattr(self, "distill_num_epochs", None)
+        if distill_epochs is not None:
+            return int(distill_epochs)
+        return int(self.distill_total_steps)
+
+    def _single_task_baseline_config(self) -> AlgorithmConfig:
+        """Return the same policy config without continual regularization."""
+        config = self.central_algorithm_config
+        overrides = {}
+        for field_name, value in {
+            "continual_regularization": "none",
+            "ewc_lambda": 0.0,
+            "kl_lambda": 0.0,
+            "router_replay_loss_coef": 0.0,
+            "router_current_target_loss_coef": 0.0,
+            "router_task_specialization_num_tasks": 1,
+        }.items():
+            if hasattr(config, field_name):
+                overrides[field_name] = value
+        return dataclasses.replace(config, **overrides)
+
+    def _single_task_baselines_enabled(self) -> bool:
+        return bool(getattr(self, "save_single_task_baselines", True)) and int(
+            getattr(self, "stage_group_size", 1)
+        ) == 1 and hasattr(self, "distill_num_epochs")
+
+    def _train_single_task_baseline(
+        self,
+        stage_number: int,
+        current_tasks: list[str],
+        dataset_current_stage: dict[str, Array],
+    ) -> None:
+        """Train a fresh same-architecture reference model for FT."""
+        if not self._single_task_baselines_enabled():
+            return
+        if len(current_tasks) != 1:
+            raise ValueError(
+                "Single-task FT baselines require exactly one task per stage; "
+                f"got stage {stage_number}: {current_tasks}."
+            )
+        target_progress = self._stage_progress_target()
+        existing = self._stage_baseline_checkpoint_paths(stage_number)
+        if self.resume and existing:
+            last_progress = int(existing[-1].name.split("_", maxsplit=1)[1])
+            if last_progress >= target_progress:
+                print(
+                    f"[Baseline] Reusing completed baseline checkpoints for stage "
+                    f"{stage_number}: {existing[-1]}"
+                )
+                return
+
+        baseline_config = self._single_task_baseline_config()
+        algorithm_cls = get_algorithm_for_config(baseline_config)
+        baseline_env = self._make_single_task_env_config(
+            current_tasks[0],
+            terminate_on_success=False,
+        )
+        baseline_model = algorithm_cls.initialize(
+            baseline_config,
+            baseline_env,
+            seed=self.seed + 100_000 + stage_number,
+        )
+
+        baseline_dataset = {
+            key: np.asarray(jax.device_get(value))
+            for key, value in dataset_current_stage.items()
+        }
+        for key in ("task_id", "task_ids", "replay_task_id"):
+            if key in baseline_dataset:
+                baseline_dataset[key] = np.zeros_like(baseline_dataset[key])
+        baseline_dataset.pop("is_replay", None)
+        baseline_dataset = self._flatten_dataset_to_steps(baseline_dataset)
+        stats = dict(baseline_model.stats)
+        effective_devices = max(1, min(jax.local_device_count(), 4))
+        updates_per_epoch = int(
+            np.ceil(
+                self._dataset_sample_count(baseline_dataset)
+                / max(1, int(self.distill_batch_size) * effective_devices)
+            )
+        )
+        stats.update(
+            {
+                "distill_epoch_ordered_batches": True,
+                "distill_batch_size_is_global": False,
+                "distill_num_epochs": int(getattr(self, "distill_num_epochs")),
+                "distill_updates_per_epoch": updates_per_epoch,
+            }
+        )
+        baseline_model = baseline_model.replace(stats=stats)
+
+        def save_baseline_checkpoint(model: Algorithm, checkpoint_progress: float) -> None:
+            if not np.isfinite(checkpoint_progress):
+                checkpoint_progress = float(model.stats.get("step", 0))
+            self._save_stage_checkpoint(
+                stage_number,
+                int(checkpoint_progress),
+                model=model,
+                prefix="base",
+            )
+
+        print(
+            f"[Baseline] Training stage {stage_number} single-task reference "
+            f"for {current_tasks[0]} with {self.distill_num_epochs} epochs."
+        )
+        baseline_model.train(
+            OffPolicyTrainingConfig(
+                total_steps=self.distill_total_steps,
+                batch_size=self.distill_batch_size,
+            ),
+            envs=None,
+            env_config=baseline_env,
+            seed=self.seed + 100_000 + stage_number,
+            track=False,
+            distillation_dataset=baseline_dataset,
+            learning_rate=baseline_config.learning_rate,
+            batch_size=self.distill_batch_size,
+            log_frequency=self.log_frequency,
+            save_frequency=self.save_frequency,
+            plateau_threshold=0.0,
+            plateau_patience=self.plateau_patience,
+            plateau_scale=1.0,
+            checkpoint_fn=save_baseline_checkpoint,
+            warmup_step=0,
+            post_warmup_freeze="unfreeze",
+            old_num_experts=None,
+            current_target_experts=None,
+        )
+        del baseline_model, baseline_dataset
+        gc.collect()
 
     @staticmethod
     def _get_policy_head_params(params):
@@ -1560,7 +1894,7 @@ class Run:
         for stage_number in range(1, num_stages + 1):
             checkpoint_dir = self._get_data_dir() / f"stage_{stage_number}" / "checkpoints"
             checkpoint_paths = self._stage_checkpoint_paths(stage_number)
-            if checkpoint_paths and int(checkpoint_paths[-1].name) >= int(self.distill_total_steps):
+            if checkpoint_paths and int(checkpoint_paths[-1].name) >= self._stage_progress_target():
                 completed = stage_number
             else:
                 break
@@ -1584,6 +1918,7 @@ class Run:
         # create run dir
         if not self._get_data_dir().exists():
             self._get_data_dir().mkdir(parents=True, exist_ok=True)
+        self._online_eval_meta = self._load_online_eval_meta()
         stage_meta_path = self._get_stage_meta_path()
         existing_stages_meta = {}
         if self.resume and stage_meta_path.exists():
@@ -1774,6 +2109,15 @@ class Run:
             # Collect data for current stage
             dataset_current_stage, replay_buffer_current_stage = self._collect_workers_data(
                 current_workers, sample_env_names
+            )
+
+            # Train a fresh single-task reference with the same epoch/checkpoint
+            # schedule.  This is skipped by the independent baseline, whose
+            # single multitask stage is not a continual-learning stage.
+            self._train_single_task_baseline(
+                stage_idx + 1,
+                current_tasks,
+                dataset_current_stage,
             )
             
             # Update Task Embeddings (if used)
@@ -1985,17 +2329,37 @@ class Run:
                 for stage in stages[:stage_idx + 1]
                 for task in stage
             ]
-            def save_stage_checkpoint(model: Algorithm, _unused_score: float) -> None:
+            def save_stage_checkpoint(model: Algorithm, checkpoint_progress: float) -> None:
+                if not np.isfinite(checkpoint_progress):
+                    checkpoint_progress = float(model.stats.get("step", 0))
                 self.central_model = model
                 self._save_stage_checkpoint(
                     stage_idx + 1,
-                    int(self.central_model.stats.get("step", 0)),
+                    int(checkpoint_progress),
+                    model=model,
+                )
+
+            def evaluate_stage_checkpoint(model: Algorithm, checkpoint_progress: float) -> None:
+                self._evaluate_online_stage(
+                    stage_idx + 1,
+                    current_tasks,
+                    model,
+                    int(checkpoint_progress),
                 )
 
             train_config = OffPolicyTrainingConfig(
                 total_steps=self.distill_total_steps,
                 batch_size=self.distill_batch_size,
             )
+            if self.eval_frequency > 0 and len(current_tasks) == 1:
+                # Include the stage-start point so the trapezoidal AUC covers
+                # the full normalized interval [0, 1].
+                self._evaluate_online_stage(
+                    stage_idx + 1,
+                    current_tasks,
+                    self.central_model,
+                    0,
+                )
             print(f"\n--- CPD replay merge ---")
             replay_merge_start = time.time()
             continual_regularization_method = str(
@@ -2038,6 +2402,12 @@ class Run:
                 batch_size=self.distill_batch_size,
                 log_frequency=self.log_frequency,
                 save_frequency=self.save_frequency,
+                eval_frequency=self.eval_frequency,
+                eval_fn=(
+                    evaluate_stage_checkpoint
+                    if self.eval_frequency > 0 and len(current_tasks) == 1
+                    else None
+                ),
                 plateau_threshold=(
                     0.0
                     if self.disable_param_freeze
@@ -2172,10 +2542,17 @@ class Run:
                 
 
 
-        print(
-            "\033[1;36m=== Training finished; start the independent test watcher "
-            "to evaluate saved checkpoints. ===\033[0m"
-        )
+        if self.eval_frequency > 0:
+            print(
+                "\033[1;36m=== Training finished; finalizing online evaluation "
+                "curves and FT metadata. ===\033[0m"
+            )
+            self._finalize_online_eval()
+        else:
+            print(
+                "\033[1;36m=== Training finished; start the independent test watcher "
+                "to evaluate saved checkpoints. ===\033[0m"
+            )
 
         # save meta again
         with open(self._get_data_dir() / "stages_meta.json", "r") as f:
@@ -2300,6 +2677,15 @@ class Run:
             for key, value in eval_stage_meta.get("best_stage_metrics", {}).items()
         }
         checkpoint_metrics = dict(eval_stage_meta.get("checkpoint_metrics", {}))
+        checkpoint_task_success = dict(
+            eval_stage_meta.get("checkpoint_task_success", {})
+        )
+        baseline_checkpoint_task_success = dict(
+            eval_stage_meta.get("baseline_checkpoint_task_success", {})
+        )
+        baseline_checkpoint_metrics = dict(
+            eval_stage_meta.get("baseline_checkpoint_metrics", {})
+        )
         eval_best_wandb_next_stage = int(
             eval_stage_meta.get("eval_best_wandb_next_stage", 1)
         )
@@ -2327,8 +2713,8 @@ class Run:
                     "eval_best/forward_transfer": metrics["forward_transfer"],
                     "eval_best/backward_transfer": metrics["backward_transfer"],
                     "eval_best/total_score": metrics["total_score"],
-                    "eval_best/checkpoint_update_step": metrics.get(
-                        "checkpoint_update_step",
+                    "eval_best/checkpoint_progress": metrics.get(
+                        "checkpoint_progress",
                         float("nan"),
                     ),
                 },
@@ -2363,7 +2749,13 @@ class Run:
                 return []
             checkpoint_ids = []
             for checkpoint_path in checkpoint_dir.iterdir():
-                if not checkpoint_path.is_dir() or not checkpoint_path.name.isdigit():
+                if not checkpoint_path.is_dir():
+                    continue
+                is_student = checkpoint_path.name.isdigit()
+                is_baseline = checkpoint_path.name.startswith("base_") and checkpoint_path.name[5:].isdigit()
+                if not is_student and not (
+                    is_baseline and self._single_task_baselines_enabled()
+                ):
                     continue
                 marker = checkpoint_dir / f".{checkpoint_path.name}.complete"
                 if marker.exists():
@@ -2501,11 +2893,11 @@ class Run:
                     continue
                 metrics = compute_stage_metrics(stage_number, row)
                 if checkpoint_id in checkpoint_metrics:
-                    update_step = checkpoint_metrics[checkpoint_id].get(
-                        "checkpoint_update_step"
+                    checkpoint_progress = checkpoint_metrics[checkpoint_id].get(
+                        "checkpoint_progress"
                     )
-                    if update_step is not None:
-                        metrics["checkpoint_update_step"] = update_step
+                    if checkpoint_progress is not None:
+                        metrics["checkpoint_progress"] = checkpoint_progress
                 best_stage_metrics[stage_number] = metrics
 
         def checkpoint_jobs() -> list[dict]:
@@ -2528,7 +2920,13 @@ class Run:
                     stage_number,
                 )
                 for checkpoint_path in sorted(
-                    checkpoint_dir.iterdir(), key=lambda path: int(path.name) if path.name.isdigit() else -1
+                    checkpoint_dir.iterdir(),
+                    key=lambda path: (
+                        int(path.name[5:]) if path.name.startswith("base_") and path.name[5:].isdigit()
+                        else int(path.name) if path.name.isdigit()
+                        else -1,
+                        1 if path.name.startswith("base_") else 0,
+                    ),
                 ):
                     if not checkpoint_path.is_dir() or not checkpoint_path.name.isdigit():
                         continue
@@ -2543,12 +2941,34 @@ class Run:
                         "ckpt_stage": stage_number,
                         "ckpt_path": str(checkpoint_path),
                         "tasks": task_names,
+                        "checkpoint_kind": "student",
+                        "checkpoint_progress": int(checkpoint_path.name),
                         "seed": self.seed,
                         "num_episodes": num_episodes,
                         "num_devices": max(1, min(jax.local_device_count(), 4)),
                         "target_num_experts": target_num_experts,
                         "num_experts_to_add": current_num_experts_to_add,
                     })
+                if self._single_task_baselines_enabled():
+                    baseline_tasks = list(stage_tasks.get(stage_number, []))
+                    for checkpoint_path in self._stage_baseline_checkpoint_paths(stage_number):
+                        checkpoint_id = f"{stage_number}:{checkpoint_path.name}"
+                        if checkpoint_id in evaluated:
+                            continue
+                        progress = int(checkpoint_path.name.split("_", maxsplit=1)[1])
+                        jobs.append({
+                            "checkpoint_id": checkpoint_id,
+                            "ckpt_stage": stage_number,
+                            "ckpt_path": str(checkpoint_path),
+                            "tasks": baseline_tasks,
+                            "checkpoint_kind": "baseline",
+                            "checkpoint_progress": progress,
+                            "seed": self.seed,
+                            "num_episodes": num_episodes,
+                            "num_devices": max(1, min(jax.local_device_count(), 4)),
+                            "target_num_experts": 1,
+                            "num_experts_to_add": [],
+                        })
             return jobs
 
         def save_progress() -> None:
@@ -2577,6 +2997,10 @@ class Run:
                         for key, value in best_stage_metrics.items()
                     },
                     "checkpoint_metrics": checkpoint_metrics,
+                    "checkpoint_task_success": checkpoint_task_success,
+                    "baseline_checkpoint_task_success": baseline_checkpoint_task_success,
+                    "baseline_checkpoint_metrics": baseline_checkpoint_metrics,
+                    "checkpoint_progress_target": self._stage_progress_target(),
                     "eval_best_wandb_next_stage": eval_best_wandb_next_stage,
                     "updated_at": time.strftime(
                         "%Y-%m-%d %H:%M:%S",
@@ -2593,6 +3017,30 @@ class Run:
             stage_number, task_successes = result
             evaluated.add(job["checkpoint_id"])
             row = np.asarray(task_successes, dtype=np.float32)
+            if job.get("checkpoint_kind", "student") == "baseline":
+                task = job["tasks"][0]
+                baseline_checkpoint_task_success[job["checkpoint_id"]] = {
+                    task: float(row[0]) if row.size else 0.0,
+                }
+                baseline_checkpoint_metrics[job["checkpoint_id"]] = {
+                    "stage": stage_number,
+                    "task": task,
+                    "success": float(row[0]) if row.size else 0.0,
+                    "checkpoint_progress": int(job["checkpoint_progress"]),
+                    "relative_progress": float(job["checkpoint_progress"])
+                    / max(1, self._stage_progress_target()),
+                }
+                print(
+                    f"[TestWatcher] evaluated baseline {job['checkpoint_id']} "
+                    f"task={task} success={float(row[0]) if row.size else 0.0:.4f}"
+                )
+                save_progress()
+                return
+
+            checkpoint_task_success[job["checkpoint_id"]] = [
+                None if not np.isfinite(value) else float(value)
+                for value in row
+            ]
             trained_tasks = [
                 task
                 for index in range(1, stage_number + 1)
@@ -2601,12 +3049,10 @@ class Run:
             task_indices = [task_names.index(task) for task in trained_tasks if task in task_names]
             score = float(np.mean(row[task_indices])) if task_indices else float(np.nanmean(row))
             metrics = compute_stage_metrics(stage_number, row)
-            try:
-                metrics["checkpoint_update_step"] = float(
-                    str(job["checkpoint_id"]).split(":", maxsplit=1)[1]
-                )
-            except (IndexError, ValueError):
-                metrics["checkpoint_update_step"] = float("nan")
+            metrics["checkpoint_progress"] = int(job["checkpoint_progress"])
+            metrics["relative_progress"] = float(job["checkpoint_progress"]) / max(
+                1, self._stage_progress_target()
+            )
             checkpoint_metrics[job["checkpoint_id"]] = metrics
             previous = best_scores.get(stage_number, -float("inf"))
             if score > previous:
@@ -2633,6 +3079,7 @@ class Run:
         eval_context = _serialize_eval_value({
             "use_expand": self.use_expand,
             "central_algorithm_config": self.central_algorithm_config,
+            "baseline_algorithm_config": self._single_task_baseline_config(),
             "env_config": self.env,
             "eval_terminate_on_success": self.eval_terminate_on_success,
             "num_experts": stage_dict.get("num_experts", {}),
@@ -2708,13 +3155,18 @@ def _evaluate_single_checkpoint_all_tasks(args: dict) -> tuple[int, list[float]]
     seed = args["seed"]
     num_episodes = args["num_episodes"]
     use_expand = _EVAL_CONTEXT["use_expand"]
-    central_algorithm_config = _EVAL_CONTEXT["central_algorithm_config"]
+    checkpoint_kind = args.get("checkpoint_kind", "student")
+    central_algorithm_config = (
+        _EVAL_CONTEXT.get("baseline_algorithm_config")
+        if checkpoint_kind == "baseline"
+        else _EVAL_CONTEXT["central_algorithm_config"]
+    )
     env_config_base = _EVAL_CONTEXT["env_config"]
     num_experts_to_add = args.get(
         "num_experts_to_add",
         _EVAL_CONTEXT.get("num_experts_to_add", []),
     )
-    stage_num_experts = _EVAL_CONTEXT.get("num_experts", {})
+    stage_num_experts = {} if checkpoint_kind == "baseline" else _EVAL_CONTEXT.get("num_experts", {})
 
     device_context = (
         jax.default_device(device)
@@ -2730,7 +3182,7 @@ def _evaluate_single_checkpoint_all_tasks(args: dict) -> tuple[int, list[float]]
             seed=seed,
         )
         initial_num_experts = int(getattr(central_model, "num_experts", 1))
-        target_num_experts = _target_num_experts_for_eval(
+        target_num_experts = 1 if checkpoint_kind == "baseline" else _target_num_experts_for_eval(
             ckpt_stage=ckpt_stage,
             central_algorithm_config=central_algorithm_config,
             loaded_params=loaded_params,
@@ -2806,7 +3258,7 @@ def _evaluate_single_checkpoint_all_tasks(args: dict) -> tuple[int, list[float]]
         local_time = time.localtime()
         formatted_end_time = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
         print(
-            f"\033[1;32m[SingleCkptEval] ckpt={ckpt_stage}, "
+            f"\033[1;32m[SingleCkptEval] kind={checkpoint_kind} ckpt={ckpt_stage}, "
             f"{len(tasks)} tasks success={mean_success_rate:.4f}, "
             f"start={formatted_start_time}, end={formatted_end_time}\033[0m"
         )

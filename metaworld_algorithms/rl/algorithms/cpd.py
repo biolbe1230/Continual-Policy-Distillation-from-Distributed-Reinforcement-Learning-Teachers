@@ -441,6 +441,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         plateau_patience: int = 3,
         plateau_scale: float = 0.1,
         checkpoint_fn: Callable[[Self, float], None] | None = None,
+        eval_frequency: int = 0,
+        eval_fn: Callable[[Self, float], None] | None = None,
         warmup_step: int = 0,
         post_warmup_freeze: Literal["gating", "unfreeze"] = "gating",
         old_num_experts: int | None = None,
@@ -462,6 +464,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             max_update_steps=config.total_steps,
             log_frequency=log_frequency,
             save_frequency=save_frequency,
+            eval_frequency=eval_frequency,
+            eval_fn=eval_fn,
             plateau_threshold=plateau_threshold,
             plateau_patience=plateau_patience,
             plateau_scale=plateau_scale,
@@ -1204,6 +1208,8 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         plateau_patience: int = 3,
         plateau_scale: float = 0.1,
         checkpoint_fn: Callable[[Self, float], None] | None = None,
+        eval_frequency: int = 0,
+        eval_fn: Callable[[Self, float], None] | None = None,
         warmup_step: int = 0,
         post_warmup_freeze: Literal["gating", "unfreeze"] = "gating",
         old_num_experts: int | None = None,
@@ -2231,6 +2237,7 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         def run_checkpoint(
             state: TrainState,
             current_mask: FrozenDict | None,
+            checkpoint_progress: int,
         ) -> None:
             if checkpoint_fn is None:
                 return
@@ -2239,7 +2246,23 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 key=key,
                 _param_mask=current_mask,
             )
-            checkpoint_fn(current_model, float("nan"))
+            # In epoch mode the public checkpoint label is the completed epoch,
+            # while ``self.stats['step']`` remains the cumulative optimizer step.
+            checkpoint_fn(current_model, float(checkpoint_progress))
+
+        def run_evaluation(
+            state: TrainState,
+            current_mask: FrozenDict | None,
+            progress: int,
+        ) -> None:
+            if eval_fn is None:
+                return
+            current_model = self.replace(
+                policy=self.policy.replace(params=state.params),
+                key=key,
+                _param_mask=current_mask,
+            )
+            eval_fn(current_model, float(progress))
 
         print(
             f"[CPD train] buffer_size={total_size}, sample_envs={sample_envs}, "
@@ -2658,7 +2681,30 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                 )
             )
             if should_save_checkpoint:
-                run_checkpoint(state_for_eval(), param_mask)
+                checkpoint_progress = (
+                    epoch_index + 1 if epoch_ordered_batches else update_steps_done
+                )
+                run_checkpoint(state_for_eval(), param_mask, checkpoint_progress)
+            should_evaluate = (
+                eval_fn is not None
+                and eval_frequency > 0
+                and epoch_finished
+                and (
+                    (
+                        epoch_ordered_batches
+                        and (epoch_index + 1) % eval_frequency == 0
+                    )
+                    or (
+                        not epoch_ordered_batches
+                        and update_steps_done % eval_frequency == 0
+                    )
+                )
+            )
+            if should_evaluate:
+                evaluation_progress = (
+                    epoch_index + 1 if epoch_ordered_batches else update_steps_done
+                )
+                run_evaluation(state_for_eval(), param_mask, evaluation_progress)
 
             for k, v in aux_info.items():
                 logs[k].append(v)
@@ -2688,7 +2734,23 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             stats["router_stage_usage"] = usage.astype(np.float32)
             stats["router_stage_block_usage"] = block_usage.astype(np.float32)
             updated_self = updated_self.replace(stats=stats)
-        run_checkpoint(final_policy_state, param_mask)
+        final_checkpoint_progress = (
+            distill_num_epochs if epoch_ordered_batches else update_steps_done
+        )
+        run_checkpoint(final_policy_state, param_mask, final_checkpoint_progress)
+        if eval_fn is not None and eval_frequency > 0:
+            final_evaluation_progress = (
+                distill_num_epochs if epoch_ordered_batches else update_steps_done
+            )
+            if not (
+                epoch_ordered_batches
+                and final_evaluation_progress % eval_frequency == 0
+            ):
+                run_evaluation(
+                    final_policy_state,
+                    param_mask,
+                    final_evaluation_progress,
+                )
 
         # 8. 准备最终的日志
         final_logs = {"distill/loss": logs["distill/loss"][-1] if logs["distill/loss"] else 0.0}

@@ -72,6 +72,9 @@ class Args:
     num_steps: int = 200 * 500
     distill_batch_size: int = 1024 * 8
     distill_num_epochs: int = 1000
+    eval_frequency: int = 25
+    eval_num_episodes: int = 10
+    ft_reference_eval_path: Path | None = None
     replay_ratio: float = 0.05
     replay_threshold: float = 0.5
     replay_buffer_capacity_episodes: int = 500
@@ -213,8 +216,20 @@ def build_run(args: Args) -> FixedERRun | BaselineRun | IndependentRun:
         curriculum_tasks=CW10_V1,
         distill_batch_size=args.distill_batch_size,
         distill_num_epochs=args.distill_num_epochs,
-        save_frequency=max(1, args.distill_num_epochs // 4),
-        eval_num_episodes=20,
+        save_frequency=max(1, args.distill_num_epochs // 10),
+        eval_frequency=args.eval_frequency,
+        eval_num_episodes=args.eval_num_episodes,
+        ft_reference_eval_path=(
+            args.ft_reference_eval_path
+            if args.ft_reference_eval_path is not None
+            else (
+                args.data_dir.absolute()
+                / "cw10_v1_finetune"
+                / "online_eval_meta.json"
+                if experiment == "cpd_er"
+                else None
+            )
+        ),
         eval_terminate_on_success=False,
         num_steps=args.num_steps,
         max_collect_devices=args.max_collect_devices,
@@ -228,7 +243,7 @@ def build_run(args: Args) -> FixedERRun | BaselineRun | IndependentRun:
             if experiment == "cpd_er"
             else None
         ),
-        replay_buffer_replacement="dpp",  # ["balanced_reservoir", "dpp", "balanced_k_center"]
+        replay_buffer_replacement="balanced_reservoir",  # ["balanced_reservoir", "dpp", "balanced_k_center"]
         use_expand=False,
         num_experts_to_add=1,
         max_experts=16,

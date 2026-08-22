@@ -121,11 +121,284 @@ def _assert_has_student_eval(matrix: np.ndarray, data_dir: Path) -> None:
     )
 
 
+def _compute_curve_forward_transfer(
+    eval_meta: dict[str, Any],
+    stage_tasks: dict[int, list[str]],
+    task_names: list[str],
+) -> dict[str, Any] | None:
+    """Compute ContinualWorld FT from student/base curves at equal progress.
+
+    ContinualWorld compares the current-task learning curve with an
+    independently trained single-task curve.  The test watcher stores both
+    curves in ``student_eval_meta.json`` using epoch-progress checkpoint
+    labels, so no optimizer-step conversion is needed here.
+    """
+    student_values = eval_meta.get("checkpoint_task_success", {})
+    baseline_values = eval_meta.get("baseline_checkpoint_task_success", {})
+    baseline_metrics = eval_meta.get("baseline_checkpoint_metrics", {})
+    checkpoint_metrics = eval_meta.get("checkpoint_metrics", {})
+    if not student_values or not baseline_values:
+        return None
+
+    target = int(eval_meta.get("checkpoint_progress_target", 0) or 0)
+    task_to_index = {task: index for index, task in enumerate(task_names)}
+    per_task_raw: dict[str, float] = {}
+    per_task_normalized: dict[str, float] = {}
+    curve_student_means = []
+    curve_baseline_means = []
+
+    def progress_from_key(checkpoint_id: str) -> int:
+        name = str(checkpoint_id).split(":", maxsplit=1)[-1]
+        if name.startswith("base_"):
+            name = name[5:]
+        try:
+            return int(name)
+        except ValueError:
+            return 0
+
+    for stage_number, tasks in sorted(stage_tasks.items()):
+        if len(tasks) != 1:
+            continue
+        task = tasks[0]
+        task_index = task_to_index.get(task)
+        if task_index is None:
+            continue
+        student_curve = []
+        for checkpoint_id, values in student_values.items():
+            if not str(checkpoint_id).startswith(f"{stage_number}:"):
+                continue
+            if str(checkpoint_id).split(":", maxsplit=1)[-1].startswith("base_"):
+                continue
+            values = list(values) if isinstance(values, (list, tuple)) else []
+            if task_index >= len(values) or values[task_index] is None:
+                continue
+            progress = checkpoint_metrics.get(checkpoint_id, {}).get(
+                "checkpoint_progress",
+                progress_from_key(checkpoint_id),
+            )
+            student_curve.append((int(progress), float(values[task_index])))
+
+        baseline_curve = []
+        for checkpoint_id, values in baseline_values.items():
+            if not str(checkpoint_id).startswith(f"{stage_number}:"):
+                continue
+            if isinstance(values, dict):
+                value = values.get(task)
+            else:
+                value = values[0] if values else None
+            if value is None:
+                continue
+            progress = baseline_metrics.get(checkpoint_id, {}).get(
+                "checkpoint_progress",
+                progress_from_key(checkpoint_id),
+            )
+            baseline_curve.append((int(progress), float(value)))
+
+        if not student_curve or not baseline_curve:
+            continue
+        student_curve = sorted(student_curve)
+        baseline_curve = sorted(baseline_curve)
+        if target <= 0:
+            target = max(
+                max(progress for progress, _ in student_curve),
+                max(progress for progress, _ in baseline_curve),
+            )
+        if target <= 0:
+            continue
+
+        # Interpolate only when a legacy/incomplete run has different save
+        # points.  New runs use the same four progress values on both curves.
+        progress_grid = np.asarray(
+            sorted(
+                set(progress for progress, _ in student_curve)
+                | set(progress for progress, _ in baseline_curve)
+            ),
+            dtype=np.float32,
+        )
+        student_x = np.asarray([x for x, _ in student_curve], dtype=np.float32)
+        student_y = np.asarray([y for _, y in student_curve], dtype=np.float32)
+        baseline_x = np.asarray([x for x, _ in baseline_curve], dtype=np.float32)
+        baseline_y = np.asarray([y for _, y in baseline_curve], dtype=np.float32)
+        student_mean = float(np.mean(np.interp(progress_grid, student_x, student_y)))
+        baseline_mean = float(np.mean(np.interp(progress_grid, baseline_x, baseline_y)))
+        raw = student_mean - baseline_mean
+        curve_student_means.append(student_mean)
+        curve_baseline_means.append(baseline_mean)
+        per_task_raw[task] = raw
+        per_task_normalized[task] = raw / (1.0 - baseline_mean) if baseline_mean < 1.0 else 0.0
+
+    if not per_task_raw:
+        return None
+    overall_raw = float(np.mean(curve_student_means) - np.mean(curve_baseline_means))
+    overall_baseline = float(np.mean(curve_baseline_means))
+    return {
+        "average_raw": overall_raw,
+        "average_normalized": (
+            overall_raw / (1.0 - overall_baseline)
+            if overall_baseline < 1.0
+            else 0.0
+        ),
+        "raw_per_task": per_task_raw,
+        "normalized_per_task": per_task_normalized,
+        "num_tasks": len(per_task_raw),
+    }
+
+
+def _online_stage_points(
+    eval_meta: dict[str, Any],
+    stage_number: int,
+) -> tuple[str, list[dict[str, Any]]]:
+    stage_data = eval_meta.get("stage_curves", {}).get(f"stage{stage_number}", {})
+    task = str(stage_data.get("task", ""))
+    points = stage_data.get("evaluations", [])
+    if not isinstance(points, list):
+        points = []
+    return task, [point for point in points if isinstance(point, dict)]
+
+
+def _auc_from_points(points: list[dict[str, Any]], task: str) -> float | None:
+    values = []
+    for point in points:
+        progress = point.get("relative_progress")
+        success = point.get("success_per_task", {}).get(task)
+        if isinstance(progress, (int, float)) and isinstance(success, (int, float)):
+            values.append((float(progress), float(success)))
+    if not values:
+        return None
+    values.sort(key=lambda item: item[0])
+    # Keep the last observation if a resumed run wrote the same epoch twice.
+    deduplicated: dict[float, float] = {}
+    for progress, success in values:
+        deduplicated[progress] = success
+    ordered_progress = sorted(deduplicated)
+    x = np.asarray(ordered_progress, dtype=np.float32)
+    y = np.asarray([deduplicated[value] for value in ordered_progress], dtype=np.float32)
+    if len(x) == 1:
+        return float(y[0])
+    trapezoid = getattr(np, "trapezoid", np.trapz)
+    return float(trapezoid(y, x))
+
+
+def compute_online_auc_ft(
+    reference_meta: dict[str, Any],
+    candidate_meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare online current-task learning AUCs stage by stage.
+
+    The reference and candidate must use the same normalized epoch grid and
+    evaluation protocol.  A stage's normalized FT is
+    ``(candidate_auc - reference_auc) / (1 - reference_auc)``; the final
+    normalized FT is the mean of the available stage values.
+    """
+    reference_stages = reference_meta.get("stage_curves", {})
+    candidate_stages = candidate_meta.get("stage_curves", {})
+    if not isinstance(reference_stages, dict) or not isinstance(candidate_stages, dict):
+        raise ValueError("Both evaluation files must contain stage_curves.")
+
+    stage_results: dict[str, Any] = {}
+    raw_values = []
+    normalized_values = []
+    for stage_key in sorted(set(reference_stages) & set(candidate_stages)):
+        try:
+            stage_number = int(str(stage_key).replace("stage", ""))
+        except ValueError:
+            continue
+        reference_task, reference_points = _online_stage_points(reference_meta, stage_number)
+        candidate_task, candidate_points = _online_stage_points(candidate_meta, stage_number)
+        task = candidate_task or reference_task
+        if not task or task != reference_task:
+            continue
+        reference_auc = _auc_from_points(reference_points, task)
+        candidate_auc = _auc_from_points(candidate_points, task)
+        if reference_auc is None or candidate_auc is None:
+            continue
+        raw = candidate_auc - reference_auc
+        normalized = raw / (1.0 - reference_auc) if reference_auc < 1.0 else 0.0
+        raw_values.append(raw)
+        normalized_values.append(normalized)
+        stage_results[stage_key] = {
+            "task": task,
+            "reference_auc": reference_auc,
+            "candidate_auc": candidate_auc,
+            "forward_transfer_raw": raw,
+            "forward_transfer_normalized": normalized,
+            "reference_num_evaluations": len(reference_points),
+            "candidate_num_evaluations": len(candidate_points),
+        }
+
+    if not normalized_values:
+        raise ValueError("No stage has both reference and candidate AUC data.")
+    return {
+        "metric": "online_learning_curve_auc_forward_transfer",
+        "num_matched_stages": len(normalized_values),
+        "average_forward_transfer_raw": float(np.mean(raw_values)),
+        "average_forward_transfer_normalized": float(np.mean(normalized_values)),
+        "stage_results": stage_results,
+        "reference_eval_frequency": reference_meta.get("eval_frequency"),
+        "candidate_eval_frequency": candidate_meta.get("eval_frequency"),
+        "reference_eval_num_episodes": reference_meta.get("eval_num_episodes"),
+        "candidate_eval_num_episodes": candidate_meta.get("eval_num_episodes"),
+        "definition": "trapezoidal AUC over relative epoch progress, averaged over stages",
+    }
+
+
+def write_online_eval_plot(
+    data_dir: Path,
+    eval_meta: dict[str, Any],
+    reference_meta: dict[str, Any] | None = None,
+) -> Path:
+    """Write current-task online learning curves, optionally with a reference."""
+    os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    stages = sorted(
+        eval_meta.get("stage_curves", {}),
+        key=lambda value: int(str(value).replace("stage", "")),
+    )
+    if not stages:
+        raise ValueError("No stage_curves available for plotting.")
+    columns = min(5, max(1, len(stages)))
+    rows = int(np.ceil(len(stages) / columns))
+    figure, axes = plt.subplots(rows, columns, figsize=(4.2 * columns, 3.2 * rows), squeeze=False)
+    axes_flat = axes.reshape(-1)
+
+    for axis, stage_key in zip(axes_flat, stages):
+        stage_number = int(str(stage_key).replace("stage", ""))
+        task, points = _online_stage_points(eval_meta, stage_number)
+        x = [point.get("relative_progress", 0.0) for point in points]
+        y = [point.get("success_per_task", {}).get(task, np.nan) for point in points]
+        axis.plot(x, y, marker="o", label=eval_meta.get("run_name", "candidate"))
+        if reference_meta is not None:
+            ref_task, ref_points = _online_stage_points(reference_meta, stage_number)
+            ref_x = [point.get("relative_progress", 0.0) for point in ref_points]
+            ref_y = [point.get("success_per_task", {}).get(ref_task, np.nan) for point in ref_points]
+            axis.plot(ref_x, ref_y, linestyle="--", label=reference_meta.get("run_name", "reference"))
+        axis.set_title(f"Stage {stage_number}: {task}")
+        axis.set_xlabel("relative epoch")
+        axis.set_ylabel("success")
+        axis.set_ylim(-0.05, 1.05)
+        axis.grid(alpha=0.25)
+        axis.legend(fontsize=8)
+    for axis in axes_flat[len(stages):]:
+        axis.set_visible(False)
+    figure.tight_layout()
+    output_dir = Path(data_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / "online_eval_curves.png"
+    figure.savefig(output_path, dpi=160)
+    plt.close(figure)
+    return output_path
+
+
 def compute_cw_metrics(
     success_matrix: np.ndarray,
     stage_tasks: dict[int, list[str]],
     task_names: list[str],
     teacher_success_rates: dict[str, float] | None = None,
+    eval_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute compact Continual-World-style metrics from stage-task success.
 
@@ -195,6 +468,24 @@ def compute_cw_metrics(
                     if np.isfinite(learned_value):
                         retention_ratios[task_name] = float(learned_value) / teacher_score
 
+    curve_ft = _compute_curve_forward_transfer(
+        eval_meta or {}, stage_tasks, task_names
+    )
+    if curve_ft is None:
+        forward_transfer_raw = _safe_mean(np.asarray(future_values, dtype=np.float32))
+        forward_transfer_normalized = None
+        forward_transfer_note = (
+            "Fallback stage-granularity proxy; independent single-task "
+            "learning curves were not found in student_eval_meta.json."
+        )
+    else:
+        forward_transfer_raw = curve_ft["average_raw"]
+        forward_transfer_normalized = curve_ft["average_normalized"]
+        forward_transfer_note = (
+            "ContinualWorld-style FT from equal normalized-progress points "
+            "of the student and independent single-task baseline curves."
+        )
+
     return {
         "num_stages": int(matrix.shape[0]),
         "num_tasks": int(matrix.shape[1]),
@@ -207,7 +498,15 @@ def compute_cw_metrics(
         "average_success_after_learning": _safe_mean(learned_scores_arr),
         "average_forgetting": _safe_mean(forgetting_per_task),
         "average_backward_transfer": -_safe_mean(forgetting_per_task),
-        "average_forward_transfer_raw": _safe_mean(np.asarray(future_values, dtype=np.float32)),
+        "average_forward_transfer_raw": forward_transfer_raw,
+        "average_forward_transfer_normalized": forward_transfer_normalized,
+        "forward_transfer_per_task": (
+            curve_ft["raw_per_task"] if curve_ft is not None else {}
+        ),
+        "forward_transfer_normalized_per_task": (
+            curve_ft["normalized_per_task"] if curve_ft is not None else {}
+        ),
+        "forward_transfer_note": forward_transfer_note,
         "average_retention_ratio": (
             _safe_mean(np.asarray(list(retention_ratios.values()), dtype=np.float32))
             if retention_ratios
@@ -225,13 +524,14 @@ def compute_cw_metrics(
 
 def write_cw_metrics_from_run(data_dir: Path) -> Path:
     data_dir = Path(data_dir)
-    matrix, stage_tasks, task_names, teacher_success_rates, _ = _load_eval_inputs(data_dir)
+    matrix, stage_tasks, task_names, teacher_success_rates, eval_meta = _load_eval_inputs(data_dir)
     _assert_has_student_eval(matrix, data_dir)
     metrics = compute_cw_metrics(
         matrix,
         stage_tasks=stage_tasks,
         task_names=task_names,
         teacher_success_rates=teacher_success_rates,
+        eval_meta=eval_meta,
     )
     _write_heatmap_plot(data_dir, matrix, task_names)
     output_path = data_dir / "summary.json"
@@ -964,8 +1264,9 @@ def write_all_cw_v1_outputs_from_run(
     teacher_success_rates: dict[str, float] | None = None,
 ) -> dict[str, Path]:
     data_dir = Path(data_dir)
+    eval_meta = None
     if matrix is None or stage_tasks is None or task_names is None:
-        matrix, stage_tasks, task_names, teacher_success_rates, _ = _load_eval_inputs(
+        matrix, stage_tasks, task_names, teacher_success_rates, eval_meta = _load_eval_inputs(
             data_dir
         )
     teacher_success_rates = _load_teacher_success_rates(data_dir, teacher_success_rates)
@@ -976,6 +1277,7 @@ def write_all_cw_v1_outputs_from_run(
         stage_tasks=stage_tasks,
         task_names=task_names,
         teacher_success_rates=teacher_success_rates,
+        eval_meta=eval_meta,
     )
     cw_metrics_path = data_dir / "cw_metrics.json"
     _json_dump(cw_metrics_path, cw_metrics)
