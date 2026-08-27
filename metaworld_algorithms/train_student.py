@@ -250,8 +250,13 @@ class Run:
     max_collect_devices: int = 1
     collect_workers_per_device: int = 1
     curriculum_tasks: list[str] | None = None
+    # Keys used by training metadata may identify repeated task occurrences
+    # (for example CW20's ``hammer-v1#1`` and ``hammer-v1#2``).  The values
+    # remain the concrete task names accepted by the environment factory.
+    task_instance_to_env_name: dict[str, str] | None = None
     stage_group_size: int = 1
     save_single_task_baselines: bool = True
+    save_stage_zero_checkpoint: bool = False
 
     # Resume params
     resume: bool = False
@@ -440,8 +445,12 @@ class Run:
                 "mean_success": float(mean_success),
                 "mean_return": float(mean_return),
                 "success_per_task": {
-                    task: float(value)
-                    for task, value in mean_per_task.items()
+                    current_tasks[0]: float(
+                        mean_per_task.get(
+                            self._resolve_env_task_name(current_tasks[0]),
+                            mean_success,
+                        )
+                    )
                 },
             }
         )
@@ -524,6 +533,10 @@ class Run:
             return list(task_sequence)
         return list(TRAIN_ENV_LIST_40)
 
+    def _resolve_env_task_name(self, task_name: str) -> str:
+        mapping = self.task_instance_to_env_name or {}
+        return str(mapping.get(task_name, task_name))
+
     def _make_single_task_env_config(
         self,
         task_name: str,
@@ -531,9 +544,10 @@ class Run:
         terminate_on_success: bool,
     ) -> EnvConfig:
         make_single = getattr(self.env, "make_single_task_config", None)
+        env_task_name = self._resolve_env_task_name(task_name)
         if callable(make_single):
             return make_single(
-                task_name,
+                env_task_name,
                 terminate_on_success=terminate_on_success,
             )
         if MetaworldConfig is None:
@@ -543,7 +557,7 @@ class Run:
             )
         return MetaworldConfig(
             env_id="MT1",
-            env_name=task_name,
+            env_name=env_task_name,
             terminate_on_success=terminate_on_success,
             use_one_hot=False,
         )
@@ -2003,12 +2017,17 @@ class Run:
                     "curriculum. Refusing to resume into mismatched metadata."
                 )
             stages_meta.setdefault("success_rates", baseline_success)
+            stages_meta.setdefault(
+                "task_instance_to_env_name",
+                self.task_instance_to_env_name or {},
+            )
             stages_meta.setdefault("stage_best_task_success", {})
             stages_meta.setdefault("num_experts", {})
             stages_meta.setdefault("router_expansion_decisions", {})
         else:
             stages_meta = {
                 "stage_tasks": stage_tasks,
+                "task_instance_to_env_name": self.task_instance_to_env_name or {},
                 "success_rates": baseline_success,
                 "stage_best_task_success": {},
                 "num_experts": {},
@@ -2316,6 +2335,11 @@ class Run:
                     "[Router Target] Current-task target experts: "
                     f"{current_target_experts_for_stage}"
                 )
+
+            # Preserve the pre-update policy so external CW20 evaluation can
+            # integrate each stage curve over the full [0, 1] progress range.
+            if self.save_stage_zero_checkpoint:
+                self._save_stage_checkpoint(stage_idx + 1, 0)
             
             previous_trained_tasks = [
                 task
@@ -2940,7 +2964,11 @@ class Run:
                         "checkpoint_id": checkpoint_id,
                         "ckpt_stage": stage_number,
                         "ckpt_path": str(checkpoint_path),
-                        "tasks": task_names,
+                        "tasks": [
+                            self._resolve_env_task_name(task)
+                            for task in task_names
+                        ],
+                        "task_keys": task_names,
                         "checkpoint_kind": "student",
                         "checkpoint_progress": int(checkpoint_path.name),
                         "seed": self.seed,
@@ -2960,7 +2988,11 @@ class Run:
                             "checkpoint_id": checkpoint_id,
                             "ckpt_stage": stage_number,
                             "ckpt_path": str(checkpoint_path),
-                            "tasks": baseline_tasks,
+                            "tasks": [
+                                self._resolve_env_task_name(task)
+                                for task in baseline_tasks
+                            ],
+                            "task_keys": baseline_tasks,
                             "checkpoint_kind": "baseline",
                             "checkpoint_progress": progress,
                             "seed": self.seed,
@@ -2976,6 +3008,7 @@ class Run:
             eval_stage_meta.update(
                 {
                     "tasks": task_names,
+                    "task_instance_to_env_name": self.task_instance_to_env_name or {},
                     "stage_tasks": {
                         f"stage{stage}": tasks
                         for stage, tasks in sorted(stage_tasks.items())
@@ -3144,6 +3177,7 @@ class Run:
 def _evaluate_single_checkpoint_all_tasks(args: dict) -> tuple[int, list[float]]:
     ckpt_stage = args["ckpt_stage"]
     tasks = args["tasks"]
+    task_keys = args.get("task_keys", tasks)
     num_devices = max(1, args.get("num_devices", 1))
     device_id = _EVAL_DEVICE_ID if _EVAL_DEVICE_ID is not None else 0
     device = (
@@ -3218,13 +3252,23 @@ def _evaluate_single_checkpoint_all_tasks(args: dict) -> tuple[int, list[float]]
             None,
         )
         if callable(make_task_list_config):
-            eval_env_config = make_task_list_config(
-                tasks,
-                terminate_on_success=_EVAL_CONTEXT.get(
-                    "eval_terminate_on_success",
-                    False,
-                ),
-            )
+            try:
+                eval_env_config = make_task_list_config(
+                    tasks,
+                    terminate_on_success=_EVAL_CONTEXT.get(
+                        "eval_terminate_on_success",
+                        False,
+                    ),
+                    task_keys=task_keys,
+                )
+            except TypeError:
+                eval_env_config = make_task_list_config(
+                    tasks,
+                    terminate_on_success=_EVAL_CONTEXT.get(
+                        "eval_terminate_on_success",
+                        False,
+                    ),
+                )
         else:
             if MetaworldConfig is None:
                 raise RuntimeError(
@@ -3264,8 +3308,8 @@ def _evaluate_single_checkpoint_all_tasks(args: dict) -> tuple[int, list[float]]
         )
 
     task_successes = [
-        float(mean_per_task.get(task, 0.0))
-        for task in tasks
+        float(mean_per_task.get(task_key, 0.0))
+        for task_key in task_keys
     ]
     return ckpt_stage, task_successes
 

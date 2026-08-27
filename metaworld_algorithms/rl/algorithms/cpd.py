@@ -232,6 +232,7 @@ class CPDConfig(AlgorithmConfig):
     ewc_lambda: float = 0.0
     ewc_fisher_samples: int = 4096
     ewc_fisher_batch_size: int = 256
+    ewc_fisher_floor: float = 1e-5
     kl_lambda: float = 0.0
     distill_num_epochs: int = 64
     hidden_size: int = 128
@@ -522,9 +523,10 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         distillation_dataset: dict[str, Array],
         max_samples: int,
         batch_size: int,
+        fisher_floor: float,
         seed: int,
     ):
-        observations, teacher_means, task_ids = self._flatten_regularizer_dataset(
+        observations, _, task_ids = self._flatten_regularizer_dataset(
             distillation_dataset
         )
         total_size = int(observations.shape[0])
@@ -546,20 +548,17 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
         def fisher_batch(
             current_params: FrozenDict,
             obs_batch: Array,
-            means_batch: Array,
             task_ids_batch: Array,
             sample_weights: Array,
         ):
-            def single_loss(
+            def single_fisher(
                 loss_params: FrozenDict,
                 obs_sample: Array,
-                mean_sample: Array,
                 task_id_sample: Array,
                 sample_weight: Array,
-            ) -> Array:
+            ):
                 rngs = {"dropout": dropout_key}
                 obs_sample = obs_sample[None, ...]
-                mean_sample = mean_sample[None, ...]
                 sample_weight = sample_weight.reshape((1,))
                 if policy_kind == "BRMoEPolicy":
                     dist, _ = apply_fn(
@@ -584,43 +583,73 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
                         deterministic=True,
                         rngs=rngs,
                     )
-                value = jnp.mean(jnp.square(dist.mode() - mean_sample), axis=-1)
-                return jnp.nan_to_num(
-                    value.reshape(()),
-                    nan=0.0,
-                    posinf=0.0,
-                    neginf=0.0,
-                )
+
+                # EWC uses the diagonal Fisher of the policy's pre-squash
+                # Gaussian, rather than the gradient of the distillation error.
+                if hasattr(dist, "pre_tanh_mean"):
+                    mean = dist.pre_tanh_mean()
+                    std = dist.pre_tanh_std()
+                else:
+                    mean = dist.loc
+                    std = dist.scale_diag
+                return mean[0], std[0]
 
             def add_sample_fisher(carry, sample):
-                obs_sample, mean_sample, task_id_sample, sample_weight = sample
-                grads = jax.grad(single_loss)(
+                obs_sample, task_id_sample, sample_weight = sample
+                mean, std = single_fisher(
                     current_params,
                     obs_sample,
-                    mean_sample,
                     task_id_sample,
                     sample_weight,
                 )
+                mean_grads, std_grads = jax.jacrev(single_fisher)(
+                    current_params,
+                    obs_sample,
+                    task_id_sample,
+                    sample_weight,
+                )
+
+                def fisher_leaf(mean_grad: Array, std_grad: Array) -> Array:
+                    std_shape = (std.shape[0],) + (1,) * (mean_grad.ndim - 1)
+                    inverse_variance = 1.0 / (
+                        jnp.reshape(std, std_shape) ** 2 + 1e-6
+                    )
+                    fisher = jnp.sum(
+                        inverse_variance
+                        * (jnp.square(mean_grad) + 2.0 * jnp.square(std_grad)),
+                        axis=0,
+                    )
+                    fisher = jnp.nan_to_num(
+                        fisher,
+                        nan=fisher_floor,
+                        posinf=fisher_floor,
+                        neginf=fisher_floor,
+                    )
+                    return jnp.maximum(fisher, fisher_floor)
+
+                fisher = jax.tree_util.tree_map(
+                    fisher_leaf,
+                    mean_grads,
+                    std_grads,
+                )
                 carry = jax.tree_util.tree_map(
-                    lambda total, grad: total
+                    lambda total, value: total
                     + sample_weight
-                    * jnp.square(
-                        jnp.nan_to_num(
-                            grad,
-                            nan=0.0,
-                            posinf=0.0,
-                            neginf=0.0,
-                        )
+                    * jnp.nan_to_num(
+                        value,
+                        nan=0.0,
+                        posinf=0.0,
+                        neginf=0.0,
                     ),
                     carry,
-                    grads,
+                    fisher,
                 )
                 return carry, None
 
             batch_fisher, _ = jax.lax.scan(
                 add_sample_fisher,
                 jax.tree_util.tree_map(jnp.zeros_like, current_params),
-                (obs_batch, means_batch, task_ids_batch, sample_weights),
+                (obs_batch, task_ids_batch, sample_weights),
             )
             return batch_fisher, jnp.sum(sample_weights)
 
@@ -649,7 +678,6 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             batch_fisher, batch_weight = fisher_batch(
                 params,
                 jnp.asarray(observations[batch_indices]),
-                jnp.asarray(teacher_means[batch_indices]),
                 jnp.asarray(batch_task_ids),
                 jnp.asarray(weights),
             )
@@ -702,14 +730,18 @@ class CPD(OffPolicyAlgorithm[CPDConfig]):
             if batch_size is None
             else int(batch_size)
         )
+        fisher_floor = float(
+            getattr(self.CPD_config_copy, "ewc_fisher_floor", 1e-5)
+        )
         print(
-            "[CPD regularizer] Estimating diagonal Fisher for EWC: "
-            f"samples={max_samples}, batch_size={batch_size}"
+            "[CPD regularizer] Estimating analytic Gaussian Fisher for EWC: "
+            f"samples={max_samples}, batch_size={batch_size}, floor={fisher_floor:g}"
         )
         fisher = self._estimate_ewc_fisher(
             distillation_dataset,
             max_samples=max_samples,
             batch_size=batch_size,
+            fisher_floor=fisher_floor,
             seed=seed,
         )
         if "ewc_fisher" in stats:

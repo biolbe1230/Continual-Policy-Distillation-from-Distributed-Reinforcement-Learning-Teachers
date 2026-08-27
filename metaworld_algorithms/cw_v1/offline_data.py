@@ -38,11 +38,12 @@ class OfflineDataRunMixin:
         return pathlib.Path(self.offline_data_dir).expanduser().absolute()
 
     def _get_offline_data_file(self, task_name: str) -> pathlib.Path:
+        source_task_name = self._resolve_env_task_name(task_name)
         offline_dir = self._get_offline_data_dir()
         candidates = [
-            offline_dir / task_name / "offline_data.npz",
-            offline_dir / task_name / f"{task_name}.npz",
-            offline_dir / f"{task_name}.npz",
+            offline_dir / source_task_name / "offline_data.npz",
+            offline_dir / source_task_name / f"{source_task_name}.npz",
+            offline_dir / f"{source_task_name}.npz",
         ]
         for candidate in candidates:
             if candidate.exists():
@@ -190,11 +191,18 @@ class OfflineDataRunMixin:
     def _teacher_success_rates_from_payload(
         payload: Mapping,
         task_names: list[str],
+        task_instance_to_env_name: Mapping[str, str] | None = None,
     ) -> dict[str, float]:
         results = payload.get("results", payload)
+        task_instance_to_env_name = task_instance_to_env_name or {}
         rates = {}
         for task_name in task_names:
-            item = results.get(task_name) if isinstance(results, Mapping) else None
+            source_task_name = str(task_instance_to_env_name.get(task_name, task_name))
+            item = (
+                results.get(source_task_name)
+                if isinstance(results, Mapping)
+                else None
+            )
             if isinstance(item, Mapping):
                 if "mean_success" in item:
                     rates[task_name] = float(item["mean_success"])
@@ -252,6 +260,7 @@ class OfflineDataRunMixin:
         teacher_success_rates = self._teacher_success_rates_from_payload(
             payload,
             task_names,
+            self.task_instance_to_env_name,
         )
         missing = [task for task in task_names if task not in teacher_success_rates]
         if missing:

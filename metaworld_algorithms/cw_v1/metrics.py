@@ -125,27 +125,18 @@ def _compute_curve_forward_transfer(
     eval_meta: dict[str, Any],
     stage_tasks: dict[int, list[str]],
     task_names: list[str],
+    reference_eval_meta: dict[str, Any] | None = None,
+    include_zero_anchor: bool = False,
 ) -> dict[str, Any] | None:
-    """Compute ContinualWorld FT from student/base curves at equal progress.
+    """Compute FT from checkpoint curves on a normalized epoch grid.
 
-    ContinualWorld compares the current-task learning curve with an
-    independently trained single-task curve.  The test watcher stores both
-    curves in ``student_eval_meta.json`` using epoch-progress checkpoint
-    labels, so no optimizer-step conversion is needed here.
+    With ``reference_eval_meta`` this compares a continual run to a separate
+    finetune run.  Without it, the legacy per-stage ``base_*`` checkpoints in
+    the candidate run are used as the independent reference. In both cases,
+    the curve score is a trapezoidal AUC divided by its observed progress span.
+    With ``include_zero_anchor``, a missing epoch-zero checkpoint is treated
+    as a zero-success anchor for compatibility with older finetune runs.
     """
-    student_values = eval_meta.get("checkpoint_task_success", {})
-    baseline_values = eval_meta.get("baseline_checkpoint_task_success", {})
-    baseline_metrics = eval_meta.get("baseline_checkpoint_metrics", {})
-    checkpoint_metrics = eval_meta.get("checkpoint_metrics", {})
-    if not student_values or not baseline_values:
-        return None
-
-    target = int(eval_meta.get("checkpoint_progress_target", 0) or 0)
-    task_to_index = {task: index for index, task in enumerate(task_names)}
-    per_task_raw: dict[str, float] = {}
-    per_task_normalized: dict[str, float] = {}
-    curve_student_means = []
-    curve_baseline_means = []
 
     def progress_from_key(checkpoint_id: str) -> int:
         name = str(checkpoint_id).split(":", maxsplit=1)[-1]
@@ -156,91 +147,177 @@ def _compute_curve_forward_transfer(
         except ValueError:
             return 0
 
-    for stage_number, tasks in sorted(stage_tasks.items()):
-        if len(tasks) != 1:
-            continue
-        task = tasks[0]
-        task_index = task_to_index.get(task)
-        if task_index is None:
-            continue
-        student_curve = []
-        for checkpoint_id, values in student_values.items():
+    def student_curve(
+        meta: dict[str, Any],
+        stage_number: int,
+        task: str,
+    ) -> list[tuple[float, float]]:
+        meta_tasks = list(meta.get("tasks", []))
+        if task not in meta_tasks:
+            return []
+        task_index = meta_tasks.index(task)
+        target = int(meta.get("checkpoint_progress_target", 0) or 0)
+        values_by_checkpoint = meta.get("checkpoint_task_success", {})
+        checkpoint_metrics = meta.get("checkpoint_metrics", {})
+        curve = []
+        for checkpoint_id, values in values_by_checkpoint.items():
             if not str(checkpoint_id).startswith(f"{stage_number}:"):
-                continue
-            if str(checkpoint_id).split(":", maxsplit=1)[-1].startswith("base_"):
                 continue
             values = list(values) if isinstance(values, (list, tuple)) else []
             if task_index >= len(values) or values[task_index] is None:
                 continue
-            progress = checkpoint_metrics.get(checkpoint_id, {}).get(
-                "checkpoint_progress",
-                progress_from_key(checkpoint_id),
+            progress = int(
+                checkpoint_metrics.get(checkpoint_id, {}).get(
+                    "checkpoint_progress",
+                    progress_from_key(checkpoint_id),
+                )
             )
-            student_curve.append((int(progress), float(values[task_index])))
+            if progress >= 0:
+                curve.append((float(progress), float(values[task_index])))
+        if not curve:
+            return []
+        resolved_target = target or int(max(progress for progress, _ in curve))
+        normalized = [
+            (progress / max(1, resolved_target), success)
+            for progress, success in curve
+        ]
+        if include_zero_anchor and not any(progress == 0.0 for progress, _ in normalized):
+            normalized.append((0.0, 0.0))
+        return sorted(normalized)
 
-        baseline_curve = []
-        for checkpoint_id, values in baseline_values.items():
+    def baseline_curve(
+        meta: dict[str, Any],
+        stage_number: int,
+        task: str,
+    ) -> list[tuple[float, float]]:
+        target = int(meta.get("checkpoint_progress_target", 0) or 0)
+        values_by_checkpoint = meta.get("baseline_checkpoint_task_success", {})
+        checkpoint_metrics = meta.get("baseline_checkpoint_metrics", {})
+        curve = []
+        for checkpoint_id, values in values_by_checkpoint.items():
             if not str(checkpoint_id).startswith(f"{stage_number}:"):
                 continue
-            if isinstance(values, dict):
-                value = values.get(task)
-            else:
-                value = values[0] if values else None
+            value = values.get(task) if isinstance(values, dict) else None
             if value is None:
                 continue
-            progress = baseline_metrics.get(checkpoint_id, {}).get(
-                "checkpoint_progress",
-                progress_from_key(checkpoint_id),
+            progress = int(
+                checkpoint_metrics.get(checkpoint_id, {}).get(
+                    "checkpoint_progress",
+                    progress_from_key(checkpoint_id),
+                )
             )
-            baseline_curve.append((int(progress), float(value)))
+            if progress >= 0:
+                curve.append((float(progress), float(value)))
+        if not curve:
+            return []
+        resolved_target = target or int(max(progress for progress, _ in curve))
+        normalized = [
+            (progress / max(1, resolved_target), success)
+            for progress, success in curve
+        ]
+        if include_zero_anchor and not any(progress == 0.0 for progress, _ in normalized):
+            normalized.append((0.0, 0.0))
+        return sorted(normalized)
 
-        if not student_curve or not baseline_curve:
-            continue
-        student_curve = sorted(student_curve)
-        baseline_curve = sorted(baseline_curve)
-        if target <= 0:
-            target = max(
-                max(progress for progress, _ in student_curve),
-                max(progress for progress, _ in baseline_curve),
-            )
-        if target <= 0:
-            continue
-
-        # Interpolate only when a legacy/incomplete run has different save
-        # points.  New runs use the same four progress values on both curves.
-        progress_grid = np.asarray(
-            sorted(
-                set(progress for progress, _ in student_curve)
-                | set(progress for progress, _ in baseline_curve)
-            ),
+    def merge_and_auc(
+        candidate_curve: list[tuple[float, float]],
+        reference_curve: list[tuple[float, float]],
+    ) -> tuple[float, float, list[float]] | None:
+        if not candidate_curve or not reference_curve:
+            return None
+        candidate_points = {float(progress): success for progress, success in candidate_curve}
+        reference_points = {float(progress): success for progress, success in reference_curve}
+        grid = np.asarray(
+            sorted(set(candidate_points) | set(reference_points)),
             dtype=np.float32,
         )
-        student_x = np.asarray([x for x, _ in student_curve], dtype=np.float32)
-        student_y = np.asarray([y for _, y in student_curve], dtype=np.float32)
-        baseline_x = np.asarray([x for x, _ in baseline_curve], dtype=np.float32)
-        baseline_y = np.asarray([y for _, y in baseline_curve], dtype=np.float32)
-        student_mean = float(np.mean(np.interp(progress_grid, student_x, student_y)))
-        baseline_mean = float(np.mean(np.interp(progress_grid, baseline_x, baseline_y)))
-        raw = student_mean - baseline_mean
-        curve_student_means.append(student_mean)
-        curve_baseline_means.append(baseline_mean)
+        if grid.size == 0:
+            return None
+        candidate_ordered = sorted(candidate_points.items())
+        candidate_x = np.asarray(
+            [progress for progress, _ in candidate_ordered], dtype=np.float32
+        )
+        candidate_y = np.asarray(
+            [success for _, success in candidate_ordered], dtype=np.float32
+        )
+        reference_ordered = sorted(reference_points.items())
+        reference_x = np.asarray(
+            [progress for progress, _ in reference_ordered], dtype=np.float32
+        )
+        reference_y = np.asarray(
+            [success for _, success in reference_ordered], dtype=np.float32
+        )
+        candidate_values = np.interp(grid, candidate_x, candidate_y)
+        reference_values = np.interp(grid, reference_x, reference_y)
+        if grid.size == 1:
+            return float(candidate_values[0]), float(reference_values[0]), grid.tolist()
+        width = float(grid[-1] - grid[0])
+        if width <= 0.0:
+            return float(candidate_values[-1]), float(reference_values[-1]), grid.tolist()
+        trapezoid = getattr(np, "trapezoid", np.trapz)
+        candidate_auc = float(trapezoid(candidate_values, grid) / width)
+        reference_auc = float(trapezoid(reference_values, grid) / width)
+        return candidate_auc, reference_auc, grid.tolist()
+
+    reference_source = "external_finetune" if reference_eval_meta is not None else "stage_base"
+    per_task_raw: dict[str, float] = {}
+    per_task_normalized: dict[str, float] = {}
+    stage_results: dict[str, Any] = {}
+    candidate_aucs = []
+    reference_aucs = []
+    for stage_number, tasks in sorted(stage_tasks.items()):
+        if len(tasks) != 1:
+            continue
+        task = tasks[0]
+        candidate_curve = student_curve(eval_meta, stage_number, task)
+        reference_curve = (
+            student_curve(reference_eval_meta, stage_number, task)
+            if reference_eval_meta is not None
+            else baseline_curve(eval_meta, stage_number, task)
+        )
+        result = merge_and_auc(candidate_curve, reference_curve)
+        if result is None:
+            continue
+        candidate_auc, reference_auc, grid = result
+        raw = candidate_auc - reference_auc
+        normalized = raw / (1.0 - reference_auc) if reference_auc < 1.0 else 0.0
         per_task_raw[task] = raw
-        per_task_normalized[task] = raw / (1.0 - baseline_mean) if baseline_mean < 1.0 else 0.0
+        per_task_normalized[task] = normalized
+        candidate_aucs.append(candidate_auc)
+        reference_aucs.append(reference_auc)
+        stage_results[f"stage{stage_number}"] = {
+            "task": task,
+            "candidate_auc": candidate_auc,
+            "reference_auc": reference_auc,
+            "forward_transfer_raw": raw,
+            "forward_transfer_normalized": normalized,
+            "progress_grid": grid,
+            "candidate_num_checkpoints": len(candidate_curve),
+            "reference_num_checkpoints": len(reference_curve),
+        }
 
     if not per_task_raw:
         return None
-    overall_raw = float(np.mean(curve_student_means) - np.mean(curve_baseline_means))
-    overall_baseline = float(np.mean(curve_baseline_means))
+    overall_candidate = float(np.mean(candidate_aucs))
+    overall_reference = float(np.mean(reference_aucs))
+    overall_raw = overall_candidate - overall_reference
     return {
+        "metric": "checkpoint_learning_curve_auc_forward_transfer",
+        "reference_source": reference_source,
         "average_raw": overall_raw,
         "average_normalized": (
-            overall_raw / (1.0 - overall_baseline)
-            if overall_baseline < 1.0
+            overall_raw / (1.0 - overall_reference)
+            if overall_reference < 1.0
             else 0.0
         ),
         "raw_per_task": per_task_raw,
         "normalized_per_task": per_task_normalized,
+        "stage_results": stage_results,
         "num_tasks": len(per_task_raw),
+        "definition": (
+            "trapezoidal AUC of success over normalized saved-checkpoint "
+            "progress, divided by the observed progress interval"
+        ),
     }
 
 
@@ -399,6 +476,8 @@ def compute_cw_metrics(
     task_names: list[str],
     teacher_success_rates: dict[str, float] | None = None,
     eval_meta: dict[str, Any] | None = None,
+    ft_reference_eval_meta: dict[str, Any] | None = None,
+    include_zero_anchor: bool = False,
 ) -> dict[str, Any]:
     """Compute compact Continual-World-style metrics from stage-task success.
 
@@ -469,7 +548,11 @@ def compute_cw_metrics(
                         retention_ratios[task_name] = float(learned_value) / teacher_score
 
     curve_ft = _compute_curve_forward_transfer(
-        eval_meta or {}, stage_tasks, task_names
+        eval_meta or {},
+        stage_tasks,
+        task_names,
+        reference_eval_meta=ft_reference_eval_meta,
+        include_zero_anchor=include_zero_anchor,
     )
     if curve_ft is None:
         forward_transfer_raw = _safe_mean(np.asarray(future_values, dtype=np.float32))
@@ -482,14 +565,18 @@ def compute_cw_metrics(
         forward_transfer_raw = curve_ft["average_raw"]
         forward_transfer_normalized = curve_ft["average_normalized"]
         forward_transfer_note = (
-            "ContinualWorld-style FT from equal normalized-progress points "
-            "of the student and independent single-task baseline curves."
+            "ContinualWorld-style FT from trapezoidal AUCs over equal "
+            "normalized checkpoint progress using "
+            f"{curve_ft['reference_source']} as the reference."
         )
 
     return {
         "num_stages": int(matrix.shape[0]),
         "num_tasks": int(matrix.shape[1]),
         "tasks": list(task_names),
+        "task_instance_to_env_name": dict(
+            (eval_meta or {}).get("task_instance_to_env_name", {})
+        ),
         "final_average_success": _safe_mean(final_row),
         "final_success_per_task": {
             task_name: float(final_row[task_idx])
@@ -506,6 +593,7 @@ def compute_cw_metrics(
         "forward_transfer_normalized_per_task": (
             curve_ft["normalized_per_task"] if curve_ft is not None else {}
         ),
+        "forward_transfer_curve": curve_ft,
         "forward_transfer_note": forward_transfer_note,
         "average_retention_ratio": (
             _safe_mean(np.asarray(list(retention_ratios.values()), dtype=np.float32))
@@ -522,17 +610,36 @@ def compute_cw_metrics(
     }
 
 
-def write_cw_metrics_from_run(data_dir: Path) -> Path:
+def write_cw_metrics_from_run(
+    data_dir: Path,
+    ft_reference_eval_path: Path | None = None,
+    include_zero_anchor: bool = False,
+) -> Path:
     data_dir = Path(data_dir)
     matrix, stage_tasks, task_names, teacher_success_rates, eval_meta = _load_eval_inputs(data_dir)
     _assert_has_student_eval(matrix, data_dir)
+    reference_meta = None
+    if ft_reference_eval_path is not None:
+        reference_path = Path(ft_reference_eval_path).expanduser().absolute()
+        if not reference_path.exists():
+            raise FileNotFoundError(
+                f"Missing external FT reference evaluation: {reference_path}"
+            )
+        with open(reference_path, "r") as f:
+            reference_meta = json.load(f)
     metrics = compute_cw_metrics(
         matrix,
         stage_tasks=stage_tasks,
         task_names=task_names,
         teacher_success_rates=teacher_success_rates,
         eval_meta=eval_meta,
+        ft_reference_eval_meta=reference_meta,
+        include_zero_anchor=include_zero_anchor,
     )
+    if ft_reference_eval_path is not None:
+        metrics["ft_reference_eval_path"] = str(
+            Path(ft_reference_eval_path).expanduser().absolute()
+        )
     _write_heatmap_plot(data_dir, matrix, task_names)
     output_path = data_dir / "summary.json"
     _json_dump(output_path, metrics)

@@ -36,7 +36,27 @@ def main() -> None:
         poll_interval=args.poll_interval,
         wait_for_training=args.wait_for_training,
     )
-    summary_path = write_cw_metrics_from_run(args.data_dir.absolute() / run.run_name)
+    # All sequential CW methods use the same finetune curve. The finetune run
+    # itself is compared to itself, making its relative FT explicitly zero.
+    ft_reference_eval_path = None
+    if args.experiment != "independent":
+        if args.ft_reference_eval_path is not None:
+            ft_reference_eval_path = args.ft_reference_eval_path
+        elif args.experiment == "finetune":
+            ft_reference_eval_path = (
+                args.data_dir.absolute() / run.run_name / "student_eval_meta.json"
+            )
+        else:
+            ft_reference_eval_path = (
+                args.data_dir.absolute()
+                / "cw10_v1_finetune"
+                / "student_eval_meta.json"
+            )
+    summary_path = write_cw_metrics_from_run(
+        args.data_dir.absolute() / run.run_name,
+        ft_reference_eval_path=ft_reference_eval_path,
+        include_zero_anchor=True,
+    )
     print(f"[CW-v1 Test] wrote summary: {summary_path}")
 
 

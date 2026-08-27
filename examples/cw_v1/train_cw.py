@@ -27,7 +27,7 @@ from metaworld_algorithms.config.nn import (
 )
 from metaworld_algorithms.config.optim import OptimizerConfig
 from metaworld_algorithms.config.rl import KickstartConfig
-from metaworld_algorithms.cw_v1.tasks import CW10_V1
+from metaworld_algorithms.cw_v1.tasks import CW10_V1, CW20_V1, task_instance_keys
 from metaworld_algorithms.envs.continual_world_v1 import ContinualWorldV1Config
 from metaworld_algorithms.rl.algorithms import CPDConfig, WorkerPPOConfig
 from metaworld_algorithms.cw_v1.train_student import Run as FixedERRun
@@ -46,6 +46,7 @@ from examples.cw_v1.train_ppo_teachers_cw10 import (
 class Args:
     seed: int = 42
     run_name: str | None = None
+    benchmark: Literal["cw10", "cw20"] = "cw10"
     experiment: Literal["cpd_er", "finetune", "ewc", "kl", "independent"] = "cpd_er"
     data_dir: Path = Path("./run_results")
     teacher_dir: Path = Path("./run_results/cw_v1_gsde_ppo_teachers")
@@ -72,15 +73,17 @@ class Args:
     num_steps: int = 200 * 500
     distill_batch_size: int = 1024 * 8
     distill_num_epochs: int = 1000
-    eval_frequency: int = 25
+    num_stage_checkpoints: int = 10
+    eval_frequency: int = 0
     eval_num_episodes: int = 10
     ft_reference_eval_path: Path | None = None
     replay_ratio: float = 0.05
     replay_threshold: float = 0.5
     replay_buffer_capacity_episodes: int = 500
-    ewc_lambda: float = 1e3
-    ewc_fisher_samples: int = 1024
-    ewc_fisher_batch_size: int = 64
+    ewc_lambda: float = 1
+    ewc_fisher_samples: int = 2560
+    ewc_fisher_batch_size: int = 256
+    ewc_fisher_floor: float = 1e-5
     kl_lambda: float = 0.1
     use_trac: bool = False
 
@@ -115,7 +118,11 @@ def _test_worker_config() -> WorkerPPOConfig:
     )
 
 
-def _central_algorithm_config(args: Args, experiment: str) -> CPDConfig:
+def _central_algorithm_config(
+    args: Args,
+    experiment: str,
+    num_curriculum_tasks: int,
+) -> CPDConfig:
     continual_regularization = {
         "cpd_er": "none",
         "finetune": "none",
@@ -150,13 +157,14 @@ def _central_algorithm_config(args: Args, experiment: str) -> CPDConfig:
         ewc_lambda=args.ewc_lambda if experiment == "ewc" else 0.0,
         ewc_fisher_samples=args.ewc_fisher_samples,
         ewc_fisher_batch_size=args.ewc_fisher_batch_size,
+        ewc_fisher_floor=args.ewc_fisher_floor,
         kl_lambda=args.kl_lambda if experiment == "kl" else 0.0,
         aux_loss_coef=0.01,
         aux_loss_min_coef=0.0,
         aux_loss_decay_per_1000_steps=2e-3,
         router_full_balance_loss_coef=0.01,
         router_task_specialization_loss_coef=0.1,
-        router_task_specialization_num_tasks=len(CW10_V1),
+        router_task_specialization_num_tasks=num_curriculum_tasks,
     )
 
 
@@ -169,7 +177,28 @@ def build_run(args: Args) -> FixedERRun | BaselineRun | IndependentRun:
     experiment = str(args.experiment).lower()
     if experiment not in {"cpd_er", "finetune", "ewc", "kl", "independent"}:
         raise ValueError(f"Unsupported CW-v1 experiment: {args.experiment}")
-    run_name = args.run_name or f"cw10_v1_{experiment}"
+    benchmark = str(args.benchmark).lower()
+    if benchmark not in {"cw10", "cw20"}:
+        raise ValueError(f"Unsupported CW-v1 benchmark: {args.benchmark}")
+    benchmark_id = benchmark.upper()
+    raw_curriculum_tasks = list(CW10_V1 if benchmark == "cw10" else CW20_V1)
+    if benchmark == "cw20":
+        curriculum_tasks, task_instance_to_env_name = task_instance_keys(
+            raw_curriculum_tasks
+        )
+    else:
+        curriculum_tasks = list(raw_curriculum_tasks)
+        task_instance_to_env_name = {
+            task: task for task in raw_curriculum_tasks
+        }
+    if args.num_stage_checkpoints <= 0:
+        raise ValueError("num_stage_checkpoints must be positive.")
+    if args.distill_num_epochs % args.num_stage_checkpoints != 0:
+        raise ValueError(
+            "distill_num_epochs must be divisible by num_stage_checkpoints so "
+            "every stage has the requested number of saved checkpoints."
+        )
+    run_name = args.run_name or f"{benchmark}_v1_{experiment}"
     teacher_success_path = (
         args.teacher_success_path
         if args.teacher_success_path is not None
@@ -189,8 +218,9 @@ def build_run(args: Args) -> FixedERRun | BaselineRun | IndependentRun:
         data_dir=args.data_dir,
         teacher_dir=args.teacher_dir,
         env=ContinualWorldV1Config(
-            env_id="CW10",
-            tasks=CW10_V1,
+            env_id=benchmark_id,
+            tasks=raw_curriculum_tasks,
+            task_keys=curriculum_tasks,
             continual_world_root=args.continual_world_root,
             randomization=args.randomization,
             vector_strategy="sync",
@@ -198,7 +228,11 @@ def build_run(args: Args) -> FixedERRun | BaselineRun | IndependentRun:
             terminate_on_success=True,
             use_one_hot=False,
         ),
-        central_algorithm_config=_central_algorithm_config(args, experiment),
+        central_algorithm_config=_central_algorithm_config(
+            args,
+            experiment,
+            len(curriculum_tasks),
+        ),
         test_worker_config=_test_worker_config(),
         teacher_configs={"DEFAULT": teacher_config},
         teacher_source=args.teacher_source,
@@ -213,10 +247,11 @@ def build_run(args: Args) -> FixedERRun | BaselineRun | IndependentRun:
             else None
         ),
         offline_data_required=args.teacher_source in {"offline", "continual_world_sac"},
-        curriculum_tasks=CW10_V1,
+        curriculum_tasks=curriculum_tasks,
+        task_instance_to_env_name=task_instance_to_env_name,
         distill_batch_size=args.distill_batch_size,
         distill_num_epochs=args.distill_num_epochs,
-        save_frequency=max(1, args.distill_num_epochs // 10),
+        save_frequency=args.distill_num_epochs // args.num_stage_checkpoints,
         eval_frequency=args.eval_frequency,
         eval_num_episodes=args.eval_num_episodes,
         ft_reference_eval_path=(
@@ -224,7 +259,7 @@ def build_run(args: Args) -> FixedERRun | BaselineRun | IndependentRun:
             if args.ft_reference_eval_path is not None
             else (
                 args.data_dir.absolute()
-                / "cw10_v1_finetune"
+                / f"{benchmark}_v1_finetune"
                 / "online_eval_meta.json"
                 if experiment == "cpd_er"
                 else None
@@ -234,7 +269,12 @@ def build_run(args: Args) -> FixedERRun | BaselineRun | IndependentRun:
         num_steps=args.num_steps,
         max_collect_devices=args.max_collect_devices,
         collect_workers_per_device=args.collect_workers_per_device,
-        stage_group_size=len(CW10_V1) if experiment == "independent" else 1,
+        stage_group_size=len(curriculum_tasks) if experiment == "independent" else 1,
+        # FT compares every sequential method to an external finetune curve,
+        # so legacy per-stage base_* models are redundant.
+        save_single_task_baselines=False,
+        # Include the actual pre-update state in each checkpoint AUC curve.
+        save_stage_zero_checkpoint=experiment != "independent",
         use_replay=experiment == "cpd_er",
         replay_ratio=args.replay_ratio if experiment == "cpd_er" else 0.0,
         replay_threshold=args.replay_threshold if experiment == "cpd_er" else 0.0,

@@ -29,11 +29,13 @@ class _OldGymToGymnasium(gym.Env):
         self,
         env: Any,
         task_name: str,
+        task_key: str | None,
         terminate_on_success: bool,
         target_observation_dim: int | None = None,
     ) -> None:
         self.env = env
         self.task_name = task_name
+        self.task_key = task_key or task_name
         self.terminate_on_success = bool(terminate_on_success)
         self.target_observation_dim = target_observation_dim
         obs_low = np.asarray(env.observation_space.low, dtype=np.float32)
@@ -118,6 +120,9 @@ class ContinualWorldV1Config(EnvConfig):
     env_id: str = "CW10"
     task_name: str | None = None
     tasks: list[str] | None = None
+    # Optional stable identities for repeated tasks.  ``tasks`` remains the
+    # concrete Continual World task sequence used to create environments.
+    task_keys: list[str] | None = None
     continual_world_root: Path | None = None
     randomization: str = "random_init_all"
     vector_strategy: str = "sync"
@@ -172,6 +177,7 @@ class ContinualWorldV1Config(EnvConfig):
             env_id="CW1",
             task_name=task_name,
             tasks=[task_name],
+            task_keys=[task_name],
             continual_world_root=self.continual_world_root,
             randomization=self.randomization,
             vector_strategy=self.vector_strategy,
@@ -186,11 +192,13 @@ class ContinualWorldV1Config(EnvConfig):
         tasks: list[str],
         *,
         terminate_on_success: bool,
+        task_keys: list[str] | None = None,
     ) -> "ContinualWorldV1Config":
         return ContinualWorldV1Config(
             env_id=self.env_id,
             task_name=None,
             tasks=list(tasks),
+            task_keys=(list(task_keys) if task_keys is not None else list(tasks)),
             continual_world_root=self.continual_world_root,
             randomization=self.randomization,
             vector_strategy=self.vector_strategy,
@@ -218,6 +226,7 @@ class ContinualWorldV1Config(EnvConfig):
     def _make_env_fn(
         self,
         task_name: str,
+        task_key: str,
         one_hot_idx: int,
         one_hot_len: int,
         target_observation_dim: int,
@@ -233,6 +242,7 @@ class ContinualWorldV1Config(EnvConfig):
             return _OldGymToGymnasium(
                 old_env,
                 task_name=task_name,
+                task_key=task_key,
                 terminate_on_success=self.terminate_on_success,
                 target_observation_dim=target_observation_dim,
             )
@@ -249,16 +259,24 @@ class ContinualWorldV1Config(EnvConfig):
         tasks = self.task_sequence
         if self.task_name is not None and num_envs is not None:
             tasks = [self.task_name for _ in range(max(1, int(num_envs)))]
+        task_keys = list(self.task_keys) if self.task_keys is not None else list(tasks)
+        if self.task_name is not None and num_envs is not None:
+            task_keys = [task_keys[0] for _ in range(max(1, int(num_envs)))]
+        if len(task_keys) != len(tasks):
+            raise ValueError(
+                "task_keys must have the same length as the concrete task sequence."
+            )
         one_hot_len = len(tasks) if self.use_one_hot else 1
         target_observation_dim = int(self.observation_space.shape[-1])
         env_fns = [
             self._make_env_fn(
                 task_name,
+                task_key,
                 one_hot_idx=(idx if self.use_one_hot else 0),
                 one_hot_len=one_hot_len,
                 target_observation_dim=target_observation_dim,
             )
-            for idx, task_name in enumerate(tasks)
+            for idx, (task_name, task_key) in enumerate(zip(tasks, task_keys))
         ]
         strategy = vector_strategy or self.vector_strategy
         vector_cls = gym.vector.AsyncVectorEnv if strategy == "async" else gym.vector.SyncVectorEnv
@@ -282,10 +300,10 @@ class ContinualWorldV1Config(EnvConfig):
         obs, _ = envs.reset()
         agent.reset(np.ones(envs.num_envs, dtype=np.bool_))
 
-        task_names = list(envs.get_attr("task_name"))
-        successes = {task_name: 0 for task_name in set(task_names)}
+        task_keys = list(envs.get_attr("task_key"))
+        successes = {task_key: 0 for task_key in set(task_keys)}
         episodic_returns: dict[str, list[float]] = {
-            task_name: [] for task_name in set(task_names)
+            task_key: [] for task_key in set(task_keys)
         }
 
         while any(len(values) < num_episodes for values in episodic_returns.values()):
@@ -298,17 +316,17 @@ class ContinualWorldV1Config(EnvConfig):
             for env_idx, done in enumerate(dones):
                 if not done:
                     continue
-                task_name = task_names[env_idx]
+                task_key = task_keys[env_idx]
                 episode_info = final_info.get("episode", {})
                 returns = episode_info.get("r", np.zeros((envs.num_envs,)))
                 success = final_info.get("success", np.zeros((envs.num_envs,), dtype=bool))
-                episodic_returns[task_name].append(float(returns[env_idx]))
-                if len(episodic_returns[task_name]) <= num_episodes:
-                    successes[task_name] += int(success[env_idx])
+                episodic_returns[task_key].append(float(returns[env_idx]))
+                if len(episodic_returns[task_key]) <= num_episodes:
+                    successes[task_key] += int(success[env_idx])
 
         success_rate_per_task = {
-            task_name: task_successes / num_episodes
-            for task_name, task_successes in successes.items()
+            task_key: task_successes / num_episodes
+            for task_key, task_successes in successes.items()
         }
         mean_success_rate = float(np.mean(list(success_rate_per_task.values())))
         mean_returns = float(
